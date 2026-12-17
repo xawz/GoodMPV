@@ -1,0 +1,1461 @@
+"""GoodMPV library: scans the library folder and works out what each file is.
+
+- TV episodes:  Show.S01E02.Title..., Show 1x02, "Show - S01E02"
+- Anime:        "[Group] Show - 04 [v3]", "Show - 04", or anything under a folder named Anime
+- Specials:     files in a show folder with no episode number (season 0)
+- Movies:       "Title (2023)", "Title.2007.1080p...", with editions (Extended, Director's Cut, IMAX...)
+                and several versions of one movie grouped together.
+
+Watch progress (resume point, watched) is kept in history.json next to the settings.
+"""
+from __future__ import annotations
+
+from .console import log as _log
+import ctypes
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from ctypes import wintypes
+
+from PySide6.QtCore import Property, QObject, QStandardPaths, QTimer, Signal, Slot
+
+VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".wmv", ".flv", ".mpg", ".mpeg", ".ogv"}
+SKIP_DIRS = {"$recycle.bin", "system volume information", "sample", "samples", "featurettes", "extras", "trailers", ".git"}
+# only skipped right at the top of a drive, for someone who picks a whole drive as their library
+SKIP_TOP = {"windows", "windows.old", "program files", "program files (x86)", "programdata", "recovery", "perflogs", "$windows.~bt", "$winreagent"}
+ART_NAMES = ("poster.jpg", "poster.png", "folder.jpg", "folder.png", "cover.jpg", "cover.png")
+
+
+def _online_only(attrs):
+    """OneDrive and the like: the file is listed here but lives online, and reading it would download it."""
+    return bool(attrs & (0x1000 | 0x40000 | 0x400000))      # OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+
+
+def _gentle_disk(process=False):
+    """Low disk priority for this thread (or this whole process): everything else on the PC goes first."""
+    try:
+        nt, k = ctypes.windll.ntdll, ctypes.windll.kernel32
+        low = wintypes.ULONG(1)
+        if process:
+            k.GetCurrentProcess.restype = wintypes.HANDLE
+            nt.NtSetInformationProcess(wintypes.HANDLE(k.GetCurrentProcess()), 33, ctypes.byref(low), 4)
+        else:
+            k.GetCurrentThread.restype = wintypes.HANDLE
+            nt.NtSetInformationThread(wintypes.HANDLE(k.GetCurrentThread()), 22, ctypes.byref(low), 4)
+    except Exception:
+        pass
+
+_QUALITY = re.compile(r"\b(2160p|1080p|720p|576p|480p|4k|uhd)\b", re.I)
+_EDITIONS = [
+    ("Director's Cut", r"director'?s[ ._-]?cut|\bdc\b"), ("Extended", r"\bextended\b"), ("Theatrical", r"\btheatrical\b"),
+    ("Unrated", r"\bunrated\b"), ("IMAX", r"\bimax\b"), ("Final Cut", r"final[ ._-]?cut"), ("Ultimate", r"\bultimate\b"),
+    ("Remastered", r"\bremaster(ed)?\b"), ("Criterion", r"\bcriterion\b"), ("Special Edition", r"special[ ._-]?edition"),
+]
+_JUNK = re.compile(
+    r"[ ._\-\[(](2160p|1080p|720p|576p|480p|4k|uhd|bluray|blu-ray|bdrip|brrip|bdremux|web-?dl|webrip|web|hdtv|dvdrip|remux|"
+    r"hdr10\+?|hdr|dv|dovi|sdr|x26[45]|h\.?26[45]|hevc|avc|vc-1|aac|ac3|e-?ac-?3|ddp?\d?|dts(-hd)?|truehd|atmos|flac|"
+    r"10bit|8bit|proper|repack|internal|amzn|nf|hmax|dsnp|atvp|multi|dual[ ._-]?audio|extended|unrated|imax|"
+    r"director'?s[ ._-]?cut|theatrical|remaster(ed)?|criterion|complete|stabilized)\b.*$", re.I)
+_GENERIC_DIR = re.compile(r"^(new folder( \(\d+\))?|season ?\d+|s\d+|specials?|extras?|movies?|tv ?shows?|shows|series|anime|"
+                          r"downloads?|videos?|torrents?|complete|disc ?\d+|cd ?\d+)$", re.I)
+
+SE = re.compile(r"(?:^|[ ._\-\[(])[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})(?:[-Ee]+(\d{1,3}))?(?=$|[ ._\-\])])")
+XE = re.compile(r"(?:^|[ ._\-\[(])(\d{1,2})x(\d{2,3})(?=$|[ ._\-\])])")
+ANIME_EP = re.compile(r"\s-\s(?:E|Ep|EP)?(\d{1,4})(?:v\d)?(?=\s|$|\[|\(|\.)")
+BARE_EP = re.compile(r"(?:^|[ ._\-\[(])(?:E|Ep|Episode|#)[ ._]?(\d{1,4})(?:v\d)?(?=$|[ ._\-\])\[(])", re.I)
+TAIL_EP = re.compile(r"[ ._\-](\d{1,4})(?:v\d)?(?:[ ._\-]*(?:[\[(][^\])]*[\])]|(?i:\d{3,4}p|4k|uhd|hdr\d*|dv|x26[45]|h\.?26[45]|hevc|avc|web-?dl|web-?rip|web|blu-?ray|bdrip|aac|flac|10bit)))*$")   # "Show 9 [1080p]"
+GROUP = re.compile(r"^\[([^\]]+)\]\s*")
+YEAR = re.compile(r"(?:^|[ ._(\[])((?:19|20)\d{2})(?=$|[ ._)\]])")
+
+
+def _clean(s):
+    s = re.sub(r"\[[^\]]*\]|\{[^}]*\}", " ", s)
+    s = _JUNK.sub("", s)
+    s = re.sub(r"[._]+", " ", s)
+    s = re.sub(r"\s*\(\s*\)\s*", " ", s)
+    return re.sub(r"\s+", " ", s).strip(" -–()[]")
+
+
+def _key(title):
+    return re.sub(r"[^a-z0-9]+", "", title.lower().replace("&", "and"))
+
+
+_ROMAN = re.compile(r"(?i)^(ii|iii|iv|vi|vii|viii|ix|xi|xii)$")
+
+
+def _title_case(s):
+    if s and (s.islower() or s.isupper()):
+        s = " ".join(w.capitalize() if len(w) > 2 or i == 0 else w for i, w in enumerate(s.lower().split()))
+    # sequel numbers stay upper case: "Edgerunners ii" -> "Edgerunners II"
+    return " ".join(w.upper() if _ROMAN.match(w) else w for w in s.split(" ")) if s else s
+
+
+def parse(path, root="", meta=None):
+    """Work out what one file is. Returns a dict with kind 'episode' or 'movie'.
+
+    `meta` is what the file says about itself (metatags.read): its own title, and for TV
+    files the show, season and episode. That wins over the file name wherever it is there;
+    the name (and the folders) fill in the rest."""
+    info = _parse_name(path, root)
+    name = _meta_name(meta or {})
+    if not name:
+        return info
+    m = _parse_name(path, root, name)
+    out = dict(info)
+    out["fromMeta"] = True
+    if m["kind"] == "episode" and (SE.search(name) or XE.search(name) or m.get("show") not in (None, "", "Unknown")):
+        show = m["show"] if m.get("show") not in ("", "Unknown") else info.get("show", "Unknown")
+        out.update(kind="episode", season=m["season"], episode=m["episode"], show=show,
+                   epTitle=m.get("epTitle") or info.get("epTitle", ""),
+                   category=info["category"] if info["kind"] == "episode" else m["category"])
+        if _key(out["epTitle"]) == _key(out["show"]):
+            out["epTitle"] = ""
+    elif info["kind"] == "episode":
+        # the file's title is just the episode's name
+        t = _clean(name)
+        if t and _key(t) != _key(info["show"]) and not re.fullmatch(r"(episode|ep|e)?\s*\d+", t, re.I):
+            out["epTitle"] = t
+    elif info["kind"] == "movie":
+        out["title"] = m.get("title") or info["title"]
+        out["year"] = m.get("year") or info.get("year") or 0
+        if meta.get("year", "").isdigit() and not out["year"]:
+            out["year"] = int(meta["year"])
+        eds = [e for e in (info.get("edition") or "").split(" · ") + (m.get("edition") or "").split(" · ") if e]
+        out["edition"] = " · ".join(dict.fromkeys(eds))
+    else:
+        return info
+    return out
+
+
+def _meta_name(meta):
+    """The file's own title as a name the parser understands ("Show S01E02 Title", "Movie (2010)")."""
+    t = (meta.get("title") or "").strip()
+    t = re.sub(r"\.(nfo|mkv|mp4|m4v|avi|mov)$", "", t, flags=re.I)
+    # "Boardwalk.Empire.Season.2.Episode.01.21" -> "Boardwalk.Empire S02E01 21"
+    t = re.sub(r"[ ._-]*\bseason[ ._-]*(\d{1,2})[ ._-]*(?:episode|ep)[ ._-]*(\d{1,3})\b",
+               lambda m: f" S{int(m.group(1)):02d}E{int(m.group(2)):02d} ", t, flags=re.I).strip()
+    show, se, ep = (meta.get("show") or "").strip(), meta.get("season", ""), meta.get("episode", "")
+    if show and str(ep).isdigit() and not (SE.search(t) or XE.search(t)):
+        code = f"S{int(se):02d}E{int(ep):02d}" if str(se).isdigit() else f"S01E{int(ep):02d}"
+        t = f"{show} {code} {t}".strip() if _key(t) != _key(show) else f"{show} {code}"
+    if t and meta.get("year", "").isdigit() and not (SE.search(t) or XE.search(t)) and not YEAR.search(t):
+        t = f"{t} ({meta['year']})"
+    return t
+
+
+def _parse_name(path, root="", name=None):
+    """parse() from the file name alone (or from `name`, the file's own title, in its place)."""
+    name = name or os.path.splitext(os.path.basename(path))[0]
+    rel = os.path.relpath(os.path.dirname(path), root) if root else os.path.dirname(path)
+    parts = [p for p in re.split(r"[\\/]", rel) if p not in ("", ".")]
+    in_anime = any("anime" in p.lower() for p in parts)
+    in_movies = any(re.fullmatch(r"movies?|films?", p, re.I) for p in parts)
+    group = GROUP.match(name)
+    info = {"path": path, "file": os.path.basename(path)}
+    q = _QUALITY.search(name)
+    info["quality"] = q.group(1).lower().replace("4k", "2160p").replace("uhd", "2160p") if q else ""
+    hdr = re.search(r"\b(dv|dovi|dolby[ ._]?vision)\b", name, re.I) and "Dolby Vision" or (re.search(r"\bhdr", name, re.I) and "HDR") or ""
+    info["hdr"] = hdr
+    info["remux"] = bool(re.search(r"\bremux\b", name, re.I))
+
+    m = SE.search(name) or XE.search(name)
+    if m:
+        season, ep = int(m.group(1)), int(m.group(2))
+        show = _clean(name[:m.start()])
+        after = name[m.end():]
+        epname = _clean(after)
+        info.update(kind="episode", season=season, episode=ep, epTitle=epname if not YEAR.fullmatch(epname or "x") else "")
+    else:
+        am = ANIME_EP.search(GROUP.sub("", name)) if (group or in_anime) else None
+        if am:
+            base = GROUP.sub("", name)
+            show = _clean(base[:am.start()])
+            info.update(kind="episode", season=1, episode=int(am.group(1)), epTitle=_clean(base[am.end():]))
+        elif (BARE_EP.search(GROUP.sub("", name)) or (_season_dir(parts) and not re.match(r"(?i)^(?:e|ep|episode)?[ ._-]?\d{1,3}(?:[ ._-]|$)", name) and TAIL_EP.search(GROUP.sub("", name)))) and \
+                _clean(GROUP.sub("", name)[:(BARE_EP.search(GROUP.sub("", name)) or TAIL_EP.search(GROUP.sub("", name))).start()]):
+            # "Show ii E09" / "Show #9" / "Show 9" (that one only in a season folder): no season in
+            # the name -> the folder's ("Show S02", "Season 2"), else 1
+            base = GROUP.sub("", name)
+            bm = BARE_EP.search(base) or TAIL_EP.search(base)
+            show = _clean(base[:bm.start()])
+            fs = next((int(m.group(1)) for m in (re.search(r"(?:^|[ ._-])(?:s|season)[ ._-]?(\d{1,2})$", p.strip(), re.I) for p in reversed(parts)) if m), 1)
+            info.update(kind="episode", season=fs, episode=int(bm.group(1)), epTitle=_clean(base[bm.end():]))
+        else:
+            show = ""
+            info["kind"] = "movie"
+            # "01 Title.mkv" inside a season folder (Show/S01, Show/Season 1): numbered episode
+            sm = next((re.fullmatch(r"(?:season|s)[ ._-]?(\d{1,2})", p.strip(), re.I) for p in reversed(parts)
+                       if re.fullmatch(r"(?:season|s)[ ._-]?(\d{1,2})", p.strip(), re.I)), None)
+            nm = re.match(r"^(?:e|ep|episode)?[ ._-]?(\d{1,3})(?:[ ._-]+(.*))?$", name, re.I)
+            if sm and nm:
+                info.update(kind="episode", season=int(sm.group(1)), episode=int(nm.group(1)), epTitle=_clean(nm.group(2) or ""))
+
+    if info["kind"] == "episode":
+        if not show:
+            show = _show_from_dirs(parts)
+        ym = re.search(r"[ (]+((?:19|20)\d{2})\)?$", show)       # "The Grand Tour 2016" -> "The Grand Tour"
+        if ym and 1930 <= int(ym.group(1)) <= 2030:              # (but keep "Blade Runner 2099")
+            show = show[:ym.start()].strip()
+        info["show"] = _title_case(show) or "Unknown"
+        info["category"] = "anime" if (in_anime or group) else "tv"
+        return info
+
+    # movie, or a special that lives in a show folder
+    y = None
+    for y_m in YEAR.finditer(name):
+        if y_m.start() > 0 and 1930 <= int(y_m.group(1)) <= 2030:
+            y = y_m
+    title = _clean(name[:y.start()]) if y else _clean(name)
+    info["year"] = int(y.group(1)) if y else 0
+    info["title"] = _title_case(title) or name
+    eds = [label for label, rx in _EDITIONS if re.search(rx, name, re.I)]
+    info["edition"] = " · ".join(eds)
+    info["category"] = "movie"
+    if in_anime and not in_movies and not y:
+        # e.g. "Initial D - Battle Stage" inside an anime show folder: a special of that show
+        info.update(kind="special", category="anime", show=_title_case(_show_from_dirs(parts) or title.split(" - ")[0]),
+                    epTitle=title.split(" - ", 1)[-1] if " - " in title else title)
+    return info
+
+
+def _season_dir(parts):
+    return any(re.search(r"(?:^|[ ._-])(?:s|season)[ ._-]?(\d{1,2})$", p.strip(), re.I) for p in parts)
+
+
+def _show_from_dirs(parts):
+    for p in reversed(parts):
+        if not _GENERIC_DIR.match(p.strip()):
+            return _clean(p)
+    return ""
+
+
+def _len(sec):
+    sec = int(max(0, sec or 0))
+    if not sec:
+        return ""
+    h, m = sec // 3600, round(sec % 3600 / 60)
+    if m == 60:
+        h, m = h + 1, 0
+    return f"{h} h {m} min" if h else f"{max(1, m)} min"
+
+
+def _q(it):
+    return " · ".join(b for b in (it.get("quality") or "", it.get("hdr") or "") if b)
+
+
+def _posterColor(key):
+    h = int(hashlib.md5(key.encode()).hexdigest()[:6], 16)
+    palettes = [("#1F3A5F", "#F59A23"), ("#3B1F2B", "#E5484D"), ("#1E3B33", "#3DD68C"), ("#2B2350", "#B48CFF"),
+                ("#3A2A14", "#FFB347"), ("#16333F", "#4DA3FF"), ("#3D1F1F", "#FF7A59"), ("#26303A", "#9EE7FF")]
+    return palettes[h % len(palettes)]
+
+
+def _find_art(folder):
+    for n in ART_NAMES:
+        p = os.path.join(folder, n)
+        if os.path.isfile(p):
+            return "file:///" + p.replace("\\", "/")
+    return ""
+
+
+def make_thumb(video, out, at="25%", height=540, info=None):
+    """make_thumb_here in a separate, lowest-priority process: decoding 4K frames and
+    trimming black bars is heavy, and in-process it would stutter playback and freeze the UI."""
+    import subprocess
+    import sys
+    from .paths import HERE as here, helper
+    try:
+        if _online_only(os.stat(video).st_file_attributes):
+            return False
+        r = subprocess.run(helper("goodmpv.library", "--thumb", video, out, at, str(height)),
+                           cwd=here, capture_output=True, text=True, timeout=180,
+                           creationflags=0x08000000 | 0x00000040)      # no window, idle priority
+        d = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except Exception as e:
+        print("GoodMPV: thumbnail failed for", video, e)
+        return False
+    if info is not None and d.get("dur"):
+        info["dur"] = d["dur"]
+    return bool(d.get("ok"))
+
+
+def make_thumb_here(video, out, at="25%", height=540, info=None):
+    """Try a couple of spots until the frame isn't too dark. `info` (a dict) gets the duration."""
+    ok = False
+    for spot in (at, "40%", "60%"):
+        ok, light = _grab(video, out, spot, height, info)
+        if ok and light >= 45:
+            return True
+    return ok
+
+
+def _grab(video, out, at, height=540, info=None):
+    """Grab one frame with a hidden mpv, trim black bars, save as JPEG. Returns True on success."""
+    import tempfile
+    import mpv
+    from PySide6.QtGui import QImage
+    tmp = tempfile.mkdtemp(prefix="goodmpv-thumb-")
+    try:
+        m = mpv.MPV(vo="image", vo_image_outdir=tmp, vo_image_format="png", frames="1", start=at, audio="no", sub="no",
+                    hwdec="no", vf=f"scale=-2:{height}", idle="no", input_default_bindings="no", ytdl="no", tone_mapping="auto",
+                    # one frame: the nearest keyframe will do, and more decoding threads only cost memory
+                    # (a 4K film took 1 GB and five cores this way)
+                    hr_seek="no", vd_lavc_threads="2", zimg_threads="1", cache="no", demuxer_max_bytes="16MiB", demuxer_readahead_secs="0")
+        try:
+            if info is not None:
+                m.observe_property("duration", lambda _n, v: info.__setitem__("dur", v) if v else None)
+            m.play(video)
+            m.wait_for_playback(timeout=60)
+        finally:
+            m.terminate()
+        files = os.listdir(tmp)
+        if not files:
+            return False, 0
+        img = QImage(os.path.join(tmp, files[0]))
+        if img.isNull():
+            return False, 0
+        w, h = img.width(), img.height()
+
+        def dark_row(y):
+            return all(QImage.pixelColor(img, x, y).lightness() < 24 for x in range(0, w, max(1, w // 24)))
+        top, bot = 0, h - 1
+        while top < h // 3 and dark_row(top):
+            top += 1
+        while bot > h * 2 // 3 and dark_row(bot):
+            bot -= 1
+        img = img.copy(0, top, w, bot - top + 1)
+        sm = img.scaled(16, 16)
+        light = sum(sm.pixelColor(x, y).lightness() for x in range(16) for y in range(16)) / 256
+        # write under another name first: the library may be reading this picture right now
+        ok = img.save(out + ".part", "JPG", 88)
+        if ok:
+            os.replace(out + ".part", out)
+        return ok, light
+    except Exception as e:
+        print("GoodMPV: thumbnail failed for", video, e)
+        return False, 0
+    finally:
+        for f in os.listdir(tmp):
+            os.remove(os.path.join(tmp, f))
+        os.rmdir(tmp)
+
+
+# ---------------------------------------------------------------------- Recycle Bin
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL), ("hNameMappings", ctypes.c_void_p),
+                ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+
+def recycle(paths):
+    """Move files to the Recycle Bin (never a permanent delete). Returns True on success."""
+    paths = [os.path.abspath(p) for p in paths if os.path.exists(p)]
+    if not paths:
+        return True
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_NOERRORUI = 3, 0x40, 0x10, 0x4, 0x400
+    op = _SHFILEOPSTRUCTW(None, FO_DELETE, "\0".join(paths) + "\0\0", None,
+                          FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI, False, None, None)
+    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
+    return res == 0 and not op.fAnyOperationsAborted
+
+
+SUB_EXT = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup")
+# what can be left in a folder once its videos are gone, without the folder being worth keeping
+LEFTOVER_EXT = SUB_EXT + (".nfo", ".txt", ".jpg", ".jpeg", ".png", ".webp", ".sfv", ".md5", ".url", ".nzb", ".torrent")
+
+
+def companions(paths, root, extra_dirs=()):
+    """What goes to the Recycle Bin along with these videos: their subtitle files (same name,
+    any language: "Show S01E01.ar.srt"), and folders that are left with only leftovers in them
+    (never the library folder itself). Returns (files, folders)."""
+    gone = {os.path.normcase(os.path.abspath(p)) for p in paths}
+    files = []
+    for p in paths:
+        folder, name = os.path.split(os.path.abspath(p))
+        base = os.path.splitext(name)[0].lower()
+        for d in (folder,) + tuple(extra_dirs):
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for n in names:
+                low = n.lower()
+                if low.endswith(SUB_EXT) and (low.startswith(base + ".") or os.path.splitext(low)[0] == base):
+                    f = os.path.join(d, n)
+                    if os.path.normcase(f) not in gone:
+                        files.append(f)
+                        gone.add(os.path.normcase(f))
+    rootn = os.path.normcase(os.path.abspath(root)) if root else ""
+
+    def leftover_only(d, removing):
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            return False
+        for e in entries:
+            fp = os.path.normcase(os.path.abspath(e.path))
+            if fp in removing:
+                continue
+            if e.is_dir(follow_symlinks=False):
+                if not leftover_only(e.path, removing):
+                    return False
+            elif not e.name.lower().endswith(LEFTOVER_EXT):
+                return False
+        return True
+
+    folders = []
+    if rootn:
+        seen = set()
+        for p in paths:
+            d = os.path.dirname(os.path.abspath(p))
+            while True:
+                dn = os.path.normcase(d)
+                if dn == rootn or not dn.startswith(rootn + os.sep) or dn in seen:
+                    break
+                if not leftover_only(d, gone | {os.path.normcase(x) for x in folders}):
+                    break
+                seen.add(dn)
+                folders.append(d)
+                d = os.path.dirname(d)
+    # a folder that goes takes its files with it
+    folders = [f for f in folders if not any(os.path.normcase(f).startswith(os.path.normcase(o) + os.sep) for o in folders)]
+    files = [f for f in files if not any(os.path.normcase(f).startswith(os.path.normcase(o) + os.sep) for o in folders)]
+    return files, folders
+
+
+# ---------------------------------------------------------------------- library object
+class Library(QObject):
+    changed = Signal()
+    scanningChanged = Signal()
+    historyChanged = Signal()
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self._settings = settings
+        self._items = {"movies": [], "tv": [], "anime": []}
+        self._byPath = {}
+        self._scanning = False
+        self._lastFound = -1
+        self._newCount = 0
+        self._scanned = False
+        self.histPath = os.path.join(settings.folder, "history.json")
+        try:
+            with open(self.histPath, encoding="utf-8") as f:
+                self._hist = json.load(f)
+        except (OSError, ValueError):
+            self._hist = {}
+        self._histDirty = False
+        # With hundreds of titles, rebuilding the library list is the expensive part, and several
+        # parts of the page ask for it after every change: build it once per change and share it.
+        self._memo = {}
+        self._artDirs = {}            # folder -> poster.jpg / folder.jpg in it ("" if none)
+        self._dirFiles = {}           # thumbs / posters folder -> set of file names in it
+        self.changed.connect(self._forget)
+        self._soonT = QTimer(self); self._soonT.setSingleShot(True); self._soonT.setInterval(1500)
+        self._soonT.timeout.connect(self.changed.emit)
+        self._scanDone.connect(self._onScanDone)
+        self._progress.connect(self._onProgress)
+        self.scanningChanged.connect(self.scanTextChanged)
+        self.progressChanged.connect(self.scanTextChanged)
+        settings.valueChanged.connect(self._onSetting)
+
+    watchedNow = Signal(str)     # a file just crossed the "counts as watched" point
+
+    @Slot()
+    def _forget(self):
+        self._memo = {}
+
+    def _soon(self):
+        """A batch of pictures arrived: refresh the page at most every 1.5 s, not per picture."""
+        self._dirFiles = {}
+        # (every 4 s while a whole library is being fetched: redrawing the page is work too)
+        self._soonT.setInterval(4000 if self._postersBusy or self._thumbsBusy else 1500)
+        if not self._soonT.isActive():
+            self._soonT.start()
+
+    def _has(self, path):
+        """os.path.isfile, from memory for GoodMPV's own picture folders (thousands of checks per refresh)."""
+        d, n = os.path.split(path)
+        if d not in (os.path.join(self._settings.folder, "thumbs"), os.path.join(self._settings.folder, "posters")):
+            return os.path.isfile(path)
+        names = self._dirFiles.get(d)
+        if names is None:
+            try:
+                names = set(os.listdir(d))
+            except OSError:
+                names = set()
+            self._dirFiles[d] = names
+        return n in names
+
+    def _folderArt(self, folder):
+        a = self._artDirs.get(folder)
+        if a is None:
+            a = self._artDirs[folder] = _find_art(folder)
+        return a
+
+    @Slot(str, "QVariant")
+    def _onSetting(self, key, value):
+        if key == "secOrder":
+            self.changed.emit()
+        elif key == "libPath":
+            self.scan()
+        elif key == "firstRun" and not value:       # setup is finished: now the pictures can start
+            self.startPosters()
+            self._startThumbs()
+
+    playing = staticmethod(lambda: False)           # set in main: is a video open?
+    _frameLock = threading.Lock()
+
+    def _frame(self, *a):
+        """make_thumb, one at a time in the whole app, and never while a video is open."""
+        with self._frameLock:
+            while self.playing():
+                time.sleep(1)
+            return make_thumb(*a)
+
+    _scanDone = Signal(object, int)
+
+    # ---- how far the scan is: (videos read, videos found, what is being looked at)
+    progressChanged = Signal()
+    _progress = Signal(int, int, str)
+    _prog = (0, 0, "")
+
+    @Slot(int, int, str)
+    def _onProgress(self, done, total, what):
+        self._prog = (done, total, what)
+        self.progressChanged.emit()
+
+    scanDone = Property(int, lambda self: self._prog[0], notify=progressChanged)
+    scanFound = Property(int, lambda self: self._prog[1], notify=progressChanged)
+    scanItem = Property(str, lambda self: self._prog[2], notify=progressChanged)
+    # 0..1, or -1 while it is still looking for videos and can't know how many there are
+    scanFraction = Property(float, lambda self: self._prog[0] / self._prog[1] if self._prog[1] and self._prog[0] >= 0 else -1.0, notify=progressChanged)
+
+    # ------------------------------------------------------------ scanning
+    def _isScanning(self): return self._scanning
+    scanning = Property(bool, _isScanning, notify=scanningChanged)
+
+    def _scanText(self):
+        if self._scanning:
+            f = self.scanFraction
+            return "Scanning " + os.path.basename(self.root().rstrip("\\/")) + (f" · {int(f * 100)}%" if f >= 0 else "…")
+        if not self.root():
+            return "No library folder"
+        if self._newCount > 0:
+            return f"Up to date · {self._newCount} new"
+        return "Up to date" + (" · nothing new" if self._scanned and self._lastFound >= 0 and self._newCount == 0 and self._manual else "")
+    scanTextChanged = Signal()
+    scanText = Property(str, _scanText, notify=scanTextChanged)
+    _manual = False
+
+    def root(self):
+        return str(self._settings.get("libPath") or "")
+
+    @Slot()
+    def rescan(self):
+        self._manual = True
+        self.scan()
+
+    @Slot()
+    def scan(self):
+        root = self.root()
+        if self._scanning:
+            if root != self._scanRoot:              # another folder was picked: stop this one, then start that
+                self._scanAgain = True
+            return
+        self._scanning = True
+        self._scanAgain = False
+        self._scanRoot = root
+        self._prog = (-1, 0, "")
+        self.progressChanged.emit()
+        self.scanningChanged.emit()
+        self._scanT0 = time.time()
+        _log("library", f"Scanning {root}")
+        threading.Thread(target=self._scanThread, args=(root,), daemon=True).start()
+
+    # ------------------------------------------------------------ cache + thumbnails
+    def _cachePath(self):
+        return os.path.join(self._settings.folder, "library.json")
+
+    def _saveCache(self, parsed, root=None, art=None):
+        try:
+            with open(self._cachePath() + ".tmp", "w", encoding="utf-8") as f:
+                json.dump({"root": root or self.root(), "items": parsed, "art": dict(self._artDirs if art is None else art)}, f)
+            os.replace(self._cachePath() + ".tmp", self._cachePath())
+        except OSError:
+            pass
+
+    def loadCache(self):
+        """Show the last scan straight away while a fresh scan runs."""
+        try:
+            with open(self._cachePath(), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        if data.get("root") != self.root():
+            return False
+        self._artDirs = {k: v for k, v in (data.get("art") or {}).items()}
+        self._build(data.get("items", []))
+        self._lastRoot = self.root()
+        self._scanned = True
+        self.changed.emit()
+        self._startThumbs()
+        self.startPosters()
+        return True
+
+    # ---- per-file extras: episode stills and lengths (thumbs/meta.json)
+    _meta = None
+    _metaDirty = False
+
+    def _metaGet(self, path):
+        if self._meta is None:
+            try:
+                with open(os.path.join(self._settings.folder, "thumbs", "meta.json"), encoding="utf-8") as f:
+                    self._meta = json.load(f)
+            except (OSError, ValueError):
+                self._meta = {}
+        return self._meta.get(os.path.normcase(path), {})
+
+    def _metaSave(self):
+        if self._meta is None or not self._metaDirty:
+            return
+        os.makedirs(os.path.join(self._settings.folder, "thumbs"), exist_ok=True)
+        p = os.path.join(self._settings.folder, "thumbs", "meta.json")
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(dict(self._meta), f)        # a copy: picture threads may be adding to it
+        os.replace(p + ".tmp", p)
+        self._metaDirty = False
+
+    def stillFor(self, video):
+        d = os.path.join(self._settings.folder, "thumbs")
+        return os.path.join(d, "s_" + hashlib.md5(os.path.normcase(video).encode("utf-8")).hexdigest() + ".jpg")
+
+    _stillsBusy = False
+    _stillDone = Signal()
+
+    @Slot(str)
+    def wantStills(self, item_id):
+        """Make the small episode/version pictures (and learn lengths) for one show or movie page."""
+        x = self._find(item_id)
+        if not x or self._stillsBusy:
+            return
+        files = x["eps"] if "eps" in x else x["versions"]
+        jobs = [f["path"] for f in files if not self._has(self.stillFor(f["path"])) or not self._metaGet(f["path"]).get("dur")]
+        if not jobs:
+            return
+        self._metaGet("")                       # load
+        self._stillsBusy = True
+        os.makedirs(os.path.join(self._settings.folder, "thumbs"), exist_ok=True)
+        if not getattr(self, "_stillConnected", False):
+            self._stillDone.connect(self._onStill)
+            self._stillConnected = True
+
+        def work():
+            for i, v in enumerate(jobs):
+                info = {}
+                self._frame(v, self.stillFor(v), "20%", 180, info)
+                if info.get("dur"):
+                    self._meta[os.path.normcase(v)] = {"dur": round(float(info["dur"]), 1)}
+                    self._metaDirty = True
+                if i % 2 == 1 or i == len(jobs) - 1:
+                    self._stillDone.emit()
+            self._stillsBusy = False
+            self._stillDone.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot()
+    def _onStill(self):
+        self._metaSave()
+        self._dirFiles = {}
+        self.changed.emit()          # the show page is waiting for these: show them now
+
+    def _dur(self, path):
+        return self._h(path).get("dur") or self._metaGet(path).get("dur") or 0
+
+    _ctimes = {}
+
+    def _added(self, path):
+        t = self._ctimes.get(path)
+        if t is None:
+            try:
+                t = os.path.getctime(path)
+            except OSError:
+                t = 0
+            self._ctimes[path] = t
+        return t
+
+    # ------------------------------------------------------------ official posters
+    posterSource = None            # set in main: (kind, title, year) -> image URL or None (Simkl, else posters.py)
+    _postersBusy = False
+    _posterDone = Signal()
+
+    def _prunePictures(self):
+        """Pictures of files that are gone (deleted here or in Explorer): removed from GoodMPV's own
+        thumbs and posters folders. Never while the library folder can't be reached (a drive that
+        isn't plugged in would look empty), and never with nothing found."""
+        root = self.root()
+        if not root or not os.path.isdir(root) or not self._byPath:
+            return
+        keep = set()
+        for pth in self._byPath:
+            keep.add(os.path.basename(self.thumbFor(pth)))
+            keep.add(os.path.basename(self.stillFor(pth)))
+        for lst in self._items.values():
+            for x in lst:
+                try:
+                    keep.add(os.path.basename(self.posterFor(x)))
+                except (KeyError, TypeError):
+                    pass
+        gone = 0
+        for sub in ("thumbs", "posters"):
+            d = os.path.join(self._settings.folder, sub)
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for n in names:
+                if n.endswith(".jpg") and n not in keep:
+                    try:
+                        os.remove(os.path.join(d, n))
+                        gone += 1
+                    except OSError:
+                        pass
+        if gone:
+            self._dirFiles = {}
+            print("GoodMPV: removed", gone, "pictures of files no longer in the library")
+
+    def posterFor(self, x):
+        key = f"{x.get('category', '')}|{x['title'].lower()}|{x.get('year') or ''}"
+        return os.path.join(self._settings.folder, "posters", hashlib.md5(key.encode("utf-8")).hexdigest() + ".jpg")
+
+    @Slot()
+    def startPosters(self):
+        """Download missing official posters in the background, one at a time."""
+        if self._postersBusy or not self.posterSource or not self._settings.get("posters") or self._settings.get("firstRun"):
+            return
+        self._metaGet("")
+        now = time.time()
+        jobs = []
+        for lst in self._items.values():
+            for x in lst:
+                if self._folderArt(x["folder"]) or self._has(self.posterFor(x)):
+                    continue
+                miss = self._meta.get("posterMiss:" + self.posterFor(x), {}).get("miss", 0)
+                if now - miss < 7 * 86400:                 # Simkl had nothing last week: don't ask every start
+                    continue
+                kind = "movie" if "versions" in x else ("anime" if x.get("category") == "anime" else "tv")
+                jobs.append((kind, x["title"], x.get("year") or 0, self.posterFor(x)))
+        if not jobs:
+            return
+        self._postersBusy = True
+        os.makedirs(os.path.join(self._settings.folder, "posters"), exist_ok=True)
+        if not getattr(self, "_posterConnected", False):
+            self._posterDone.connect(self._onPoster)
+            self._posterConnected = True
+        src = self.posterSource
+
+        # three at a time: a library of hundreds of titles fills in within a few minutes
+        q = list(jobs)
+        lock = threading.Lock()
+        left = [3]
+
+        def fetch(kind, title, year, out):
+            import urllib.request
+            try:
+                url = src(kind, title, year)
+                if url:
+                    req = urllib.request.Request(url, headers={"User-Agent": "GoodMPV/1.0 (desktop media player; posters)"})
+                    data = urllib.request.urlopen(req, timeout=20).read()
+                    if len(data) > 2000:
+                        with open(out + ".part", "wb") as f:
+                            f.write(data)
+                        os.replace(out + ".part", out)
+                if not os.path.isfile(out):
+                    self._meta["posterMiss:" + out] = {"miss": time.time()}
+                    self._metaDirty = True
+            except Exception as e:
+                print("GoodMPV: poster failed for", title, e)
+
+        def work():
+            while True:
+                with lock:
+                    if not q:
+                        left[0] -= 1
+                        if left[0] == 0:
+                            self._postersBusy = False
+                            self._posterDone.emit()
+                        return
+                    job = q.pop(0)
+                fetch(*job)
+                time.sleep(0.3)                     # still gentle with the free poster sites
+                self._posterDone.emit()
+        for _ in range(3):
+            threading.Thread(target=work, daemon=True).start()
+
+    @Slot()
+    def _onPoster(self):
+        self._metaSave()
+        self._soon()
+        if not self._postersBusy:
+            self._startThumbs()      # frames only for what got no poster
+
+    def thumbFor(self, video):
+        d = os.path.join(self._settings.folder, "thumbs")
+        return os.path.join(d, hashlib.md5(os.path.normcase(video).encode("utf-8")).hexdigest() + ".jpg")
+
+    _thumbsBusy = False
+    _thumbDone = Signal()
+
+    def _startThumbs(self):
+        if self._settings.get("firstRun"):          # not while someone is still setting the app up
+            return
+        if self._thumbsBusy:
+            self._thumbsAgain = True
+            return
+        jobs = []
+        posters = bool(self.posterSource and self._settings.get("posters"))
+        self._metaGet("")
+        for lst in self._items.values():
+            for x in lst:
+                src = (x["eps"] if "eps" in x else x["versions"])
+                if not src or self._folderArt(x["folder"]):
+                    continue
+                if posters and (self._has(self.posterFor(x)) or "posterMiss:" + self.posterFor(x) not in self._meta):
+                    continue            # has an official poster, or one may still come: no need for a frame yet
+                v = src[0]["path"]
+                t = self.thumbFor(v)
+                if not self._has(t):
+                    jobs.append((v, t, "25%" if "eps" in x else "30%"))
+        if not jobs:
+            return
+        self._thumbsBusy, self._thumbsAgain = True, False
+        os.makedirs(os.path.join(self._settings.folder, "thumbs"), exist_ok=True)
+        if not getattr(self, "_thumbConnected", False):
+            self._thumbDone.connect(self._onThumb)
+            self._thumbConnected = True
+
+        # one at a time: two 4K films at once could fill the memory of a smaller PC
+        def work():
+            for v, t, at in jobs:
+                self._frame(v, t, at)
+                self._thumbDone.emit()
+            self._thumbsBusy = False
+            self._thumbDone.emit()
+        threading.Thread(target=work, daemon=True).start()
+
+    @Slot()
+    def _onThumb(self):
+        self._soon()
+        if not self._thumbsBusy and getattr(self, "_thumbsAgain", False):
+            self._startThumbs()
+
+    def _art(self, x):
+        a = self._folderArt(x["folder"])
+        if a:
+            return a
+        if self._settings.get("posters"):
+            pp = self.posterFor(x)
+            if self._has(pp):
+                return "file:///" + pp.replace("\\", "/")
+        src = x["eps"] if "eps" in x else x["versions"]
+        if src:
+            t = self.thumbFor(src[0]["path"])
+            if self._has(t):
+                return "file:///" + t.replace("\\", "/")
+        return ""
+
+    def _scanThread(self, root):
+        _gentle_disk()
+        parsed, files, art = [], [], {}
+        try:
+            files = self._walk(root, art) if root and os.path.isdir(root) else []
+            tags, times = self._readTags(files, root)
+            if not self._scanAgain:
+                for i, f in enumerate(files):
+                    parsed.append(parse(f, root, tags.get(f)))
+                    if i % 25 == 24:
+                        time.sleep(0)               # let the interface in between
+                self._scanArt, self._scanTimes = art, times
+                self._saveCache(parsed, root, art)
+        except Exception as e:
+            print("GoodMPV: scanning stopped:", repr(e))
+            parsed = None
+        self._scanDone.emit(parsed, len(files))
+
+    _scanAgain = False
+    _scanRoot = None
+    _scanArt = {}
+    _scanTimes = {}
+    _toldAt = 0.0
+
+    def _tell(self, done, total, what, now=False):
+        """Progress for the interface, at most a few times a second."""
+        t = time.monotonic()
+        if now or t - self._toldAt >= 0.15:
+            self._toldAt = t
+            self._progress.emit(done, total, what)
+
+    def _walk(self, root, art):
+        """Every video under root. `art` gets each video folder's own poster picture, so the page doesn't
+        have to look for them on the disk later. Links to folders are followed once, never in circles."""
+        files, todo, linked = [], [root], set()
+        whole_drive = os.path.dirname(os.path.abspath(root)) == os.path.abspath(root)
+        while todo and not self._scanAgain:
+            d = todo.pop()
+            self._tell(-1, len(files), os.path.relpath(d, root) if d != root else "")
+            names, dirs, found = {}, [], False
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            if e.is_dir():
+                                low = e.name.lower()
+                                if low in SKIP_DIRS or low.startswith(".") or (whole_drive and d == root and low in SKIP_TOP):
+                                    continue
+                                if e.stat(follow_symlinks=False).st_reparse_tag in (0xA0000003, 0xA000000C):
+                                    real = os.path.normcase(os.path.realpath(e.path))
+                                    top = os.path.normcase(os.path.realpath(root))
+                                    if real in linked or (top + os.sep).startswith(real.rstrip(os.sep) + os.sep) or real.startswith(top.rstrip(os.sep) + os.sep):
+                                        continue
+                                    linked.add(real)
+                                dirs.append(e.path)
+                            else:
+                                names[e.name.lower()] = e.name
+                                if os.path.splitext(e.name)[1].lower() in VIDEO_EXT and "sample" not in e.name.lower():
+                                    files.append(e.path)
+                                    found = True
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+            if found:
+                a = next((names[n] for n in ART_NAMES if n in names), "")
+                art[d] = "file:///" + os.path.join(d, a).replace("\\", "/") if a else ""
+            todo.extend(reversed(dirs))
+        return files
+
+    def _readTags(self, files, root):
+        """Each file's own title (metadata), read only for new or changed files."""
+        from . import metatags
+        p = os.path.join(self._settings.folder, "tags.json")
+        try:
+            with open(p, encoding="utf-8") as f:
+                cache = json.load(f)
+        except (OSError, ValueError):
+            cache = {}
+        out, fresh, changed, times = {}, {}, False, {}
+
+        def save(d):
+            try:
+                with open(p + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump(d, f)
+                os.replace(p + ".tmp", p)
+            except OSError:
+                pass
+        saved = time.monotonic()
+        for i, path in enumerate(files):
+            if self._scanAgain:
+                break
+            self._tell(i, len(files), os.path.relpath(path, root))
+            k = os.path.normcase(path)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            times[path] = st.st_ctime
+            sig = [st.st_size, int(st.st_mtime)]
+            c = cache.get(k)
+            if c and c[0] == sig:
+                meta = c[1]
+            elif _online_only(st.st_file_attributes):
+                continue
+            else:
+                meta = metatags.read(path)
+                changed = True
+                if time.monotonic() - saved > 20:       # a long first scan that gets closed carries on from here
+                    saved = time.monotonic()
+                    save(dict(cache, **fresh))
+            fresh[k] = [sig, meta]
+            if meta:
+                out[path] = meta
+        if self._scanAgain:
+            save(dict(cache, **fresh))
+        elif changed or len(fresh) != len(cache):
+            save(fresh)
+        self._tell(len(files), len(files), "", True)
+        return out, times
+
+    @Slot(object, int)
+    def _onScanDone(self, parsed, count):
+        if self._scanAgain or parsed is None:      # another folder was picked meanwhile, or it failed
+            again, self._scanAgain = self._scanAgain, False
+            self._scanning = False
+            self.scan() if again else self.scanningChanged.emit()
+            return
+        old = set(self._byPath)
+        self._artDirs = dict(self._scanArt)
+        self._ctimes = dict(self._scanTimes)
+        self._build(parsed)
+        same_root = getattr(self, "_lastRoot", None) == self.root()
+        self._newCount = len(set(self._byPath) - old) if (self._scanned and same_root and old) else 0
+        _log("library", f"Scan done: {count} files, {self._newCount} new, {time.time() - getattr(self, '_scanT0', time.time()):.1f} s")
+        self._lastRoot = self.root()
+        self._prunePictures()
+        self._startThumbs()
+        self.startPosters()
+        self._lastFound = count
+        self._scanned = True
+        self._scanning = False
+        self.scanningChanged.emit()
+        self.changed.emit()
+
+    def _build(self, parsed):
+        self._dirFiles = {}
+        self._memo = {}
+        shows, movies = {}, {}
+        self._byPath = {}
+        for it in parsed:
+            self._byPath[it["path"]] = it
+            if it["kind"] in ("episode", "special"):
+                cat = it["category"]
+                k = cat + ":" + _key(it["show"])
+                s = shows.setdefault(k, {"id": k, "title": it["show"], "category": cat, "eps": [], "folder": os.path.dirname(it["path"])})
+                s["eps"].append(it)
+            else:
+                k = _key(it["title"]) + str(it.get("year") or "")
+                m = movies.setdefault(k, {"id": "movie:" + k, "title": it["title"], "year": it.get("year", 0), "category": "movie",
+                                          "versions": [], "folder": os.path.dirname(it["path"])})
+                m["versions"].append(it)
+        out = {"movies": [], "tv": [], "anime": []}
+        for s in shows.values():
+            s["eps"].sort(key=lambda e: (e.get("season", 0) if e["kind"] == "episode" else 999, e.get("episode", 0), e["file"]))
+            out["anime" if s["category"] == "anime" else "tv"].append(s)
+        for m in movies.values():
+            m["versions"].sort(key=lambda v: (-int((v["quality"] or "0p")[:-1] or 0), v["edition"]))
+            out["movies"].append(m)
+        for k in out:
+            out[k].sort(key=lambda x: x["title"].lower())
+        self._items = out
+
+    # ------------------------------------------------------------ history
+    def _h(self, path):
+        return self._hist.get(os.path.normcase(path), {})
+
+    DONE = 0.92          # from here on only the credits are left
+
+    def _stopped(self, h, dur):
+        """Stopped partway: there is still something to see, also when it already counts as watched
+        (that happens before the end, see "Mark as watched at")."""
+        return bool(dur) and 0.01 < h.get("pos", 0) / dur < self.DONE
+
+    def _placeIn(self, path, h):
+        """Remember how far you are in this show. Episodes are often deleted once watched, and their
+        history goes with them; this still knows which one comes next."""
+        it = self._byPath.get(path)
+        if it and it["kind"] == "episode" and h.get("watched"):
+            self._hist["show:" + it["category"] + ":" + _key(it["show"])] = {"season": it["season"], "episode": it["episode"], "last": h.get("last", 0)}
+
+    @Slot(str, float, float)
+    def progress(self, path, pos, dur):
+        """Called by the player every few seconds and when a file ends."""
+        if not path or dur <= 0:
+            return
+        k = os.path.normcase(path)
+        h = self._hist.setdefault(k, {})
+        h.update(pos=round(pos, 1), dur=round(dur, 1), last=time.time())
+        pct = float(self._settings.get("skPct") or 70) / 100.0
+        if pos / dur >= pct and not h.get("watched") and self._settings.get("skAuto") and k not in self._noAuto:
+            h["watched"] = True
+            self.watchedNow.emit(path)
+            self.historyChanged.emit()
+            self.changed.emit()
+        self._placeIn(path, h)
+        self._histDirty = True
+
+    @Slot()
+    def saveHistory(self):
+        if not self._histDirty:
+            return
+        tmp = self.histPath + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self._hist, f)
+        os.replace(tmp, self.histPath)
+        self._histDirty = False
+        self.changed.emit()       # Continue watching / progress bars
+
+    _noAuto = set()
+
+    @Slot(str)
+    def holdAuto(self, path):
+        """Don't auto-mark this file again this session (after 'Mark as not watched')."""
+        self._noAuto.add(os.path.normcase(path))
+
+    def item(self, path):
+        return self._byPath.get(path) or parse(path, "")
+
+    _sure = {}
+
+    def applyRemote(self, remote, picks, matches=None, anime=True):
+        """Simkl's watched progress -> watched ticks here, episode by episode (people skip seasons).
+        Ticks you made by watching or by hand stay; a TV episode's tick that only came from an account
+        goes again when Simkl says you haven't seen it.
+        `matches` is what Simkl said each file is (path -> its answer): that pairs files with the
+        right Simkl entry and numbering even when titles or seasons differ (sequels on Simkl).
+        anime=False: the anime is MyAnimeList's (a TV show on Simkl can have the same name)."""
+        by_title, by_id = {}, {}
+        for r in remote:
+            by_title.setdefault((r["kind"] == "movies", _key(r["title"])), r)
+            if r["ids"].get("simkl"):
+                by_id[r["ids"]["simkl"]] = r
+        changed = False
+        sure = self._sure            # file -> what Simkl says about exactly this one
+        for pth, m in (matches or {}).items():
+            try:
+                ids = (m or {}).get("show", {}).get("ids") or {}
+                r = by_id.get(ids.get("simkl") or ids.get("simkl_id"))
+                ep = (m or {}).get("episode") or {}
+                if not r or not ep.get("episode"):
+                    continue
+                key = (int(ep.get("season") or 1), int(ep["episode"]))
+                sure[os.path.normcase(pth)] = r["status"] == "completed" or key in {tuple(w) for w in r.get("watched") or []}
+                if sure[os.path.normcase(pth)]:
+                    h = self._hist.setdefault(os.path.normcase(pth), {})
+                    if not h.get("watched"):
+                        h["watched"] = True
+                        h.setdefault("last", 0)
+                        changed = True
+            except (TypeError, ValueError, AttributeError):
+                continue
+        for cat, lst in self._items.items():
+            if cat == "anime" and not anime:
+                continue
+            for x in lst:
+                movie = "versions" in x
+                pick = picks.get(x["title"])
+                r = by_id.get((pick or {}).get("ids", {}).get("simkl")) if pick else None
+                r = r or by_title.get((movie, _key(x["title"])))
+                if not r:
+                    continue
+                if movie:
+                    targets = [v["path"] for v in x["versions"]] if r["status"] == "completed" else []
+                else:
+                    if r["status"] == "completed":
+                        targets = [e["path"] for e in x["eps"]]
+                    else:
+                        seen = {tuple(w) for w in r.get("watched") or []}
+                        eps = [e for e in x["eps"] if e["kind"] == "episode"]
+                        targets = [e["path"] for e in eps if (e["season"], e["episode"]) in seen
+                                   and sure.get(os.path.normcase(e["path"])) is not False]
+                        if r["kind"] == "shows" and (seen or not r.get("count")):
+                            for e in eps:
+                                k = os.path.normcase(e["path"])
+                                h = self._hist.get(k) or {}
+                                if (e["season"], e["episode"]) not in seen and not sure.get(k) \
+                                        and h.get("watched") and not h.get("last") and not h.get("pos"):
+                                    h["watched"] = False
+                                    changed = True
+                for pth in targets:
+                    h = self._hist.setdefault(os.path.normcase(pth), {})
+                    if not h.get("watched"):
+                        h["watched"] = True
+                        h.setdefault("last", 0)
+                        changed = True
+        if changed:
+            self._histDirty = True
+            self.saveHistory()
+            self.changed.emit()
+
+    def tick(self, paths):
+        """Mark files as watched because an account says so. Only ever adds ticks."""
+        new = [p for p in paths if not self._h(p).get("watched")]
+        for p in new:
+            h = self._hist.setdefault(os.path.normcase(p), {})
+            h["watched"] = True
+            h.setdefault("last", 0)
+        if new:
+            self._histDirty = True
+            self.saveHistory()
+
+    @Slot(str, result=bool)
+    def isWatched(self, path):
+        return bool(self._h(path).get("watched"))
+
+    @Slot(str, bool)
+    def setWatched(self, path, on):
+        h = self._hist.setdefault(os.path.normcase(path), {})
+        h["watched"] = bool(on)
+        if not on:
+            h["pos"] = 0
+        h["last"] = time.time()
+        it = self._byPath.get(path)
+        if on:
+            self._placeIn(path, h)
+        elif it and it["kind"] == "episode":
+            k = "show:" + it["category"] + ":" + _key(it["show"])
+            if (self._hist.get(k, {}).get("season"), self._hist.get(k, {}).get("episode")) == (it["season"], it["episode"]):
+                del self._hist[k]
+        self._histDirty = True
+        self.saveHistory()
+        self.changed.emit()
+
+    # ------------------------------------------------------------ models for QML
+    def _epRow(self, e):
+        h = self._h(e["path"])
+        dur = self._dur(e["path"])
+        pos = h.get("pos", 0)
+        frac = (pos / dur) if dur else 0
+        if e["kind"] == "special":
+            label, code = e.get("epTitle") or e["file"], "Special"
+        else:
+            code = f"S{e['season']:02d}E{e['episode']:02d}"
+            label = e.get("epTitle") or f"Episode {e['episode']}"
+        still = self.stillFor(e["path"])
+        watched = bool(h.get("watched"))
+        partial = self._stopped(h, dur) if watched else frac > 0.01
+        return {"path": e["path"], "code": code, "label": label, "season": e.get("season", 0) if e["kind"] == "episode" else 0,
+                "episode": e.get("episode", 0), "watched": watched, "progress": frac if partial else 0, "partial": partial,
+                "last": h.get("last", 0), "info": " · ".join(b for b in (code, _q(e)) if b),
+                "len": _len(dur), "left": (_len(dur - pos) + " left") if partial and dur else "",
+                "still": ("file:///" + still.replace("\\", "/")) if self._has(still) else ""}
+
+    def _card(self, x):
+        bg, fg = _posterColor(x["id"])
+        art = self._art(x)
+        if x["category"] == "movie":
+            vs = x["versions"]
+            h = [self._h(v["path"]) for v in vs]
+            watched = any(hh.get("watched") for hh in h)
+            sub = str(x["year"]) if x["year"] else ""
+            if len(vs) > 1:
+                sub += (" · " if sub else "") + f"{len(vs)} versions"
+            elif vs[0]["quality"]:
+                sub += (" · " if sub else "") + vs[0]["quality"]
+            last = max((hh.get("last", 0) for hh in h), default=0)
+            ed = next((v["edition"] for v in vs if v["edition"]), "")
+            return {"id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "movie",
+                    "watched": watched, "badge": ed.upper(), "isNew": False, "last": last}
+        eps = [self._epRow(e) for e in x["eps"]]
+        seasons = sorted({e["season"] for e in eps if e["season"] > 0})
+        unwatched = [e for e in eps if not e["watched"]]
+        n = len([e for e in eps if e["season"] > 0]) or len(eps)
+        sub = (f"{len(seasons)} seasons · " if len(seasons) > 1 else (f"Season {seasons[0]} · " if seasons else "")) + f"{n} episode" + ("s" if n != 1 else "")
+        newest = max((e["last"] for e in eps), default=0)
+        # NEW EPISODE: something you haven't watched arrived after you last watched this show
+        is_new = bool(newest) and any(self._added(e["path"]) > newest for e in unwatched)
+        return {"id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "show",
+                "watched": not unwatched, "badge": "", "isNew": is_new, "last": newest}
+
+    def _sections(self):
+        if "sections" not in self._memo:
+            self._memo["sections"] = self._sectionsNow()
+        return self._memo["sections"]
+
+    def _sectionsNow(self):
+        order = [x.strip() for x in str(self._settings.get("secOrder") or "TV shows, Movies, Anime").split(",")]
+        names = {"TV shows": "tv", "Movies": "movies", "Anime": "anime"}
+        out = []
+        for label in order:
+            k = names.get(label)
+            if k and self._items[k]:
+                out.append({"label": label, "items": [self._card(x) for x in self._items[k]]})
+        return out
+
+    sections = Property("QVariantList", _sections, notify=changed)
+
+    def _counts(self):
+        return {k: len(v) for k, v in self._items.items()}
+    counts = Property("QVariantMap", _counts, notify=changed)
+
+    def _find(self, item_id):
+        for lst in self._items.values():
+            for x in lst:
+                if x["id"] == item_id:
+                    return x
+        return None
+
+    def _continue(self):
+        if "continue" not in self._memo:
+            self._memo["continue"] = self._continueNow()
+        return self._memo["continue"]
+
+    def _continueNow(self):
+        """Most recent thing to keep watching: an unfinished file, or the next episode."""
+        best = None
+        for lst in self._items.values():
+            for x in lst:
+                files = x["eps"] if "eps" in x else x["versions"]
+                for i, f in enumerate(files):
+                    h = self._h(f["path"])
+                    if not h.get("last"):
+                        continue
+                    target, pos = f, h.get("pos", 0)
+                    if h.get("watched") and not self._stopped(h, self._dur(f["path"])):
+                        if "eps" not in x or i + 1 >= len(files):
+                            continue
+                        target, pos = files[i + 1], self._h(files[i + 1]["path"]).get("pos", 0)
+                        if self._h(target["path"]).get("watched"):
+                            continue
+                    if best is None or h["last"] > best[0]:
+                        best = (h["last"], x, target, pos)
+                # the episode you watched last is deleted: the next one you have
+                at = self._hist.get("show:" + x["id"]) if "eps" in x else None
+                if at and (best is None or at["last"] > best[0]):
+                    here = (at["season"], at["episode"])
+                    eps = [f for f in files if f["kind"] == "episode"]
+                    if not any((f["season"], f["episode"]) == here for f in eps):
+                        f = next((f for f in eps if (f["season"], f["episode"]) > here and not self._h(f["path"]).get("watched")), None)
+                        if f:
+                            best = (at["last"], x, f, self._h(f["path"]).get("pos", 0))
+        if not best:
+            return {}
+        _, x, f, pos = best
+        dur = self._dur(f["path"])
+        frac = pos / dur if dur else 0
+        bg, fg = _posterColor(x["id"])
+        left = max(0, dur - pos)
+        t = int(left)
+        left_txt = (f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}" if t >= 3600 else f"{t // 60}:{t % 60:02d}") + " left" if dur else ""
+        if "eps" in x and f["kind"] == "episode":
+            bits = [f"S{f['season']:02d}", f"E{f['episode']:02d}"]
+        elif "eps" in x:
+            bits = ["Special"]
+        else:
+            bits = [str(x["year"])] if x["year"] else []
+            if f["edition"]:
+                bits.append(f["edition"])
+        bits.append(left_txt if frac > 0.01 else "Up next")
+        still = self.stillFor(f["path"])
+        return {"id": x["id"], "title": x["title"], "sub": " · ".join(bits), "path": f["path"], "progress": frac, "bg": bg, "fg": fg,
+                "art": self._art(x), "still": ("file:///" + still.replace("\\", "/")) if self._has(still) else "",
+                "left": int(left / 60), "kind": "show" if "eps" in x else "movie"}
+
+    continueItem = Property("QVariantMap", _continue, notify=changed)
+
+    @Slot(str, result="QVariantMap")
+    def detail(self, item_id):
+        x = self._find(item_id)
+        if not x:
+            return {}
+        card = self._card(x)
+        card["kindLabel"] = {"movie": "Movie", "anime": "Anime"}.get(x["category"], "TV show")
+        if x["category"] == "movie":
+            vers = []
+            for v in x["versions"]:
+                h = self._h(v["path"])
+                dur = self._dur(v["path"])
+                pos = h.get("pos", 0)
+                watched = bool(h.get("watched"))
+                partial = self._stopped(h, dur) if watched else dur and pos / dur > 0.01
+                still = self.stillFor(v["path"])
+                name = (v["edition"] + (" Edition" if v["edition"] and "edition" not in v["edition"].lower() and "cut" not in v["edition"].lower() else "")) if v["edition"] else "Theatrical"
+                vers.append({"path": v["path"], "label": name, "name": name, "file": v["file"],
+                             "info": _q(v) + (" · Remux" if v["remux"] else ""), "len": _len(dur),
+                             "watched": watched, "partial": bool(partial), "progress": pos / dur if partial else 0,
+                             "left": (_len(dur - pos) + " left") if partial else "",
+                             "still": ("file:///" + still.replace("\\", "/")) if self._has(still) else ""})
+            n = len(vers)
+            card["versions"] = vers
+            card["paths"] = [v["path"] for v in x["versions"]]
+            card["count"] = n
+            card["summary"] = (f"{x['year']} · " if x["year"] else "") + f"{n} version" + ("s" if n != 1 else "") + " in your folder"
+            card["resume"] = {"path": vers[0]["path"], "label": ("Resume " if vers[0]["partial"] else "Play ") + vers[0]["name"]}
+            return card
+        eps = [self._epRow(e) for e in x["eps"]]
+        seasons = {}
+        for e in eps:
+            seasons.setdefault(e["season"], []).append(e)
+        card["seasons"] = [{"label": f"Season {s}" if s > 0 else "Specials", "eps": seasons[s]} for s in sorted(seasons, key=lambda s: (s == 0, s))]
+        nxt = None
+        played = [e for e in eps if e["last"]]
+        if played:                                   # carry on from the episode you watched most recently
+            last = max(played, key=lambda e: e["last"])
+            i = eps.index(last)
+            if not last["watched"] or last["partial"]:
+                nxt = last
+            elif i + 1 < len(eps) and not eps[i + 1]["watched"]:
+                nxt = eps[i + 1]
+        nxt = nxt or next((e for e in eps if not e["watched"] and e["season"] > 0), None) or next((e for e in eps if not e["watched"]), None)
+        card["resume"] = ({"path": nxt["path"], "label": ("Resume " if nxt["progress"] > 0 else "Play ") + nxt["code"]} if nxt else
+                          {"path": eps[0]["path"], "label": "Watch again"} if eps else {})
+        card["paths"] = [e["path"] for e in eps]
+        card["count"] = len(eps)
+        yr = next((e.get("year") for e in x["eps"] if e.get("year")), 0)
+        ns = len([s for s in seasons if s > 0]) or 1
+        card["summary"] = (f"{yr} · " if yr else "") + f"{ns} season" + ("s" if ns != 1 else "") + f" · {len(eps)} episode" + ("s" if len(eps) != 1 else "") + " in your folder"
+        return card
+
+    @Slot(str, result="QVariantList")
+    def playlistFor(self, path):
+        """The files that should follow `path`: the rest of its show, in order."""
+        it = self._byPath.get(path)
+        if it and it["kind"] in ("episode", "special"):
+            k = it["category"] + ":" + _key(it["show"])
+            x = self._find(k)
+            if x:
+                return [e["path"] for e in x["eps"]]
+        return [path]
+
+    @Slot(str, result=str)
+    def showOf(self, path):
+        it = self._byPath.get(path)
+        return it["show"] if it and it["kind"] in ("episode", "special") else ""
+
+    @Slot(str, result="QVariantMap")
+    def describe(self, path):
+        """Title pieces for the player: show / code / episode title, or movie title."""
+        it = self._byPath.get(path) or parse(path, "")
+        if it["kind"] == "episode":
+            return {"title": it["show"], "code": f"S{it['season']:02d}E{it['episode']:02d}", "ep": it.get("epTitle", ""),
+                    "category": it["category"]}
+        if it["kind"] == "special":
+            return {"title": it["show"], "code": "Special", "ep": it.get("epTitle", ""), "category": it["category"]}
+        t = it["title"] + (f" ({it['year']})" if it.get("year") else "")
+        return {"title": t, "code": "", "ep": it.get("edition", ""), "category": "movie"}
+
+    # ------------------------------------------------------------ deleting (Recycle Bin)
+    @Slot("QVariantList", result=bool)
+    def recycleFiles(self, paths):
+        paths = [str(p) for p in paths]
+        # the videos, their subtitles (next to them, and the ones GoodMPV downloaded for them),
+        # and folders left with nothing worth keeping: all to the Recycle Bin
+        try:
+            subs, folders = companions(paths, self.root(), (os.path.join(self._settings.folder, "subs"),))
+        except Exception as e:
+            print("GoodMPV: delete clean-up skipped:", e)
+            subs, folders = [], []
+        top = [p for p in paths if not any(os.path.normcase(os.path.abspath(p)).startswith(os.path.normcase(f) + os.sep) for f in folders)]
+        ok = recycle(top + subs + folders)
+        if ok:
+            for p in paths:
+                self._byPath.pop(p, None)
+                self._hist.pop(os.path.normcase(p), None)
+            self._histDirty = True
+            self.saveHistory()
+            self._build(list(self._byPath.values()))
+            self._saveCache(list(self._byPath.values()))
+            self._prunePictures()
+            self.changed.emit()
+            self._startThumbs()          # a show's poster came from the file that was just deleted
+        return ok
+
+
+def worker(argv):                   # worker for make_thumb: argv = ["--thumb", video, out, at, height]
+    import sys
+    sys.argv = [""] + list(argv)
+    if len(sys.argv) == 6 and sys.argv[1] == "--thumb":
+        from .paths import use_lib
+        use_lib()
+        import locale
+        locale.setlocale(locale.LC_NUMERIC, "C")
+        info = {}
+        _gentle_disk(process=True)
+        ok = make_thumb_here(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]), info)
+        print(json.dumps({"ok": bool(ok), "dur": float(info["dur"]) if info.get("dur") else None}))
+
+
+if __name__ == "__main__":
+    import sys
+    worker(sys.argv[1:])

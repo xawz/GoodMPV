@@ -1,0 +1,11 @@
+[
+ {"version": "1.1.0", "date": "2026-12-17", "items": [
+  "GoodMPV updates itself: a button in the library tells you when there is a new version and what changed.",
+  "The library refreshes by itself when files arrive or go, and when your Simkl or MyAnimeList changes.",
+  "Watch together shows everyone's exact time and how far apart you are.",
+  "Watch together tells you when someone joins, disconnects, gets ready or falls behind, in the same style as the volume message.",
+  "Playback no longer stays slightly slow for a whole episode in Watch together.",
+  "Change the playback speed: W faster, S slower, R normal. Screenshot moved to Shift+S.",
+  "Skipping a season no longer marks its episodes as watched."
+ ]}
+]

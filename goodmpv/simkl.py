@@ -1,0 +1,920 @@
+"""Simkl: connect with a device code (OAuth 2.0 device flow), mark episodes/movies watched, drop shows.
+
+Uses the Simkl API (https://api.simkl.org). Network calls run on worker threads;
+results come back to the GUI thread through queued signals. Anything that fails
+(offline, Simkl down) is queued in simkl_queue.json and retried later.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
+
+API = os.environ.get("GOODMPV_SIMKL_API", "https://api.simkl.com")
+APP_NAME, APP_VERSION = "goodmpv", "1.0"
+UA = f"GoodMPV/{APP_VERSION}"
+
+
+class SimklError(Exception):
+    def __init__(self, msg, code="", status=0):
+        super().__init__(msg)
+        self.code, self.status = code, status
+
+
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+
+
+
+def _request(method, path, client_id, token="", body=None, params=None, timeout=15, form=None):
+    q = {"client_id": client_id, "app-name": APP_NAME, "app-version": APP_VERSION}
+    q.update(params or {})
+    url = API + path + "?" + urllib.parse.urlencode(q)
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+    else:
+        data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("User-Agent", UA)
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/x-www-form-urlencoded" if form is not None else "application/json")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            err = json.loads(raw)
+        except ValueError:
+            err = {}
+        if not isinstance(err, dict):
+            err = {}
+        raise SimklError(err.get("error_description") or err.get("message") or err.get("error") or f"HTTP {e.code}",
+                         str(err.get("error") or ""), e.code) from None
+    except (urllib.error.URLError, OSError) as e:
+        raise SimklError(f"Can't reach Simkl ({getattr(e, 'reason', e)})") from None
+    return json.loads(raw) if raw.strip() else None
+
+
+def _refresh(client_id, refresh_token):
+    """Swap a refresh token for a new access token. Returns the token answer."""
+    res = _request("POST", "/oauth2/token", client_id, form={
+        "grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": client_id})
+    if not isinstance(res, dict) or not res.get("access_token"):
+        raise SimklError("Simkl didn't renew the sign-in", "refresh", 401)
+    return res
+
+
+class Simkl(QObject):
+    changed = Signal()
+    toast = Signal(str)
+    handOver = Signal(object)          # a job about an anime, while MyAnimeList has the anime (tracker.py)
+    _done = Signal(object, object)     # (callback, result) back on the GUI thread
+
+    # set by tracker.py: is this file MyAnimeList's? / is this Simkl id an anime that belongs there?
+    elsewhere = staticmethod(lambda path: False)
+    foundAnime = staticmethod(lambda sid: False)
+
+    def animeIds(self):
+        """Simkl ids on your list that Simkl calls anime."""
+        raw = self.remote
+        if raw is not self.__dict__.get("_animeOf"):
+            self._animeOf = raw
+            self._animeSet = {(x.get("ids") or {}).get("simkl") for x in raw or [] if x.get("kind") == "anime"} - {None}
+        return self._animeSet
+    _animeSet = frozenset()
+
+    def queue(self, op, path, at=None):
+        if not self._connected() or not path:
+            return
+        self._queue.append({"op": op, "path": path, "at": at or time.time()})
+        self._saveQueue()
+        self.flush()
+
+    def __init__(self, settings, library, parent=None):
+        super().__init__(parent)
+        self._st = settings
+        self._lib = library
+        self._pin = ""
+        self._pinUrl = ""
+        self._pinLink = ""
+        self._device = ""
+        self._state = "idle"           # idle | waiting | error
+        self._msg = ""
+        self._pollTimer = QTimer(self, interval=5000)
+        self._pollTimer.timeout.connect(self._poll)
+        self._pinDeadline = 0
+        self._done.connect(lambda cb, res: cb(res))
+        self.queuePath = os.path.join(settings.folder, "simkl_queue.json")
+        try:
+            with open(self.queuePath, encoding="utf-8") as f:
+                self._queue = json.load(f)
+        except (OSError, ValueError):
+            self._queue = []
+        self._retry = QTimer(self, interval=5 * 60 * 1000)
+        self._retry.timeout.connect(self.flush)
+        self._retry.start()
+        library.watchedNow.connect(self.markWatched)
+        library.changed.connect(self._refreshCur)
+        settings.valueChanged.connect(self._onSetting)
+        QTimer.singleShot(4000, self.flush)
+        self._pullTimer = QTimer(self, interval=60 * 60 * 1000)
+        self._pullTimer.timeout.connect(self.pullWatched)
+        self._pullTimer.start()
+        QTimer.singleShot(6000, self.pullWatched)
+        # your list from last time, shown at once; the network is only asked whether it changed
+        self.listPath = os.path.join(settings.folder, "simkl_list.json")
+        self._seen = ""
+        if self._connected():
+            try:
+                with open(self.listPath, encoding="utf-8") as f:
+                    c = json.load(f)
+                if c.get("user") == self._user():
+                    self._seen = c.get("activity", "")
+                    QTimer.singleShot(0, lambda c=c: self._useRemote(c.get("items") or [], c.get("at", 0)))
+            except (OSError, ValueError, AttributeError):
+                pass
+
+    # ------------------------------------------------------------ status icon (no pop-ups)
+    statusChanged = Signal()
+    _status = ""
+    _statusText = ""
+
+    def _setStatus(self, status, text):
+        self._status, self._statusText = status, text
+        self.statusChanged.emit()
+
+    def _statusP(self): return self._status
+    status = Property(str, _statusP, notify=statusChanged)
+    def _statusTextP(self): return self._statusText
+    statusText = Property(str, _statusTextP, notify=statusChanged)
+
+    # ------------------------------------------------------------ helpers
+    def _cid(self):
+        return str(self._st.get("skClient") or os.environ.get("GOODMPV_SIMKL_CLIENT", "")).strip()
+
+    def _token(self):
+        return str(self._st.get("simklToken") or "")
+
+    def _bg(self, fn, cb):
+        def run():
+            try:
+                res = fn()
+            except SimklError as e:
+                res = e
+            except Exception as e:  # never let a thread exception kill the player
+                res = SimklError(str(e))
+            self._done.emit(cb, res)
+        threading.Thread(target=run, daemon=True).start()
+
+    # ------------------------------------------------------------ properties
+    def _connected(self): return bool(self._token())
+    connected = Property(bool, _connected, notify=changed)
+    def _user(self): return str(self._st.get("simklUser") or "")
+    user = Property(str, _user, notify=changed)
+    def _pinP(self): return self._pin
+    pin = Property(str, _pinP, notify=changed)
+    def _pinUrlP(self): return self._pinUrl
+    pinUrl = Property(str, _pinUrlP, notify=changed)
+    def _pinLinkP(self): return self._pinLink or self._pinUrl
+    pinLink = Property(str, _pinLinkP, notify=changed)
+    def _stateP(self): return self._state
+    state = Property(str, _stateP, notify=changed)
+    def _msgP(self): return self._msg
+    message = Property(str, _msgP, notify=changed)
+    def _hasClient(self): return bool(self._cid())
+    hasClient = Property(bool, _hasClient, notify=changed)
+    def _pending(self): return len(self._queue)
+    pending = Property(int, _pending, notify=changed)
+
+    @Slot(str, result=str)
+    def matchLine(self, title):
+        return f"Tracked on Simkl as {self._user()}" if self._connected() else ""
+
+    # ------------------------------------------------------------ connect with a device code
+    @Slot()
+    def connectAccount(self):
+        cid = self._cid()
+        if not cid:
+            self._state, self._msg = "error", "Paste your Simkl client ID in the box above first."
+            self.changed.emit()
+            return
+        self._pollTimer.stop()
+        self._state, self._msg, self._pin, self._device = "waiting", "Getting a code…", "", ""
+        self.changed.emit()
+        self._bg(lambda: _request("POST", "/oauth2/device", cid,
+                                  form={"client_id": cid, "scope": "media:read media:write"}), self._gotPin)
+
+    def _gotPin(self, res):
+        if self._state != "waiting":
+            return
+        if isinstance(res, SimklError) or not isinstance(res, dict) or not res.get("user_code") or not res.get("device_code"):
+            msg = str(res) if isinstance(res, SimklError) else "Simkl didn't return a code."
+            if isinstance(res, SimklError) and res.code == "invalid_client":
+                msg = "Simkl doesn't accept this client ID. Check you copied the Client ID (not the secret)."
+            self._state, self._msg = "error", msg
+            self.changed.emit()
+            return
+        self._device = res["device_code"]
+        self._pin = res["user_code"]
+        self._pinUrl = res.get("verification_uri") or "https://simkl.com/pin"
+        self._pinLink = res.get("verification_uri_complete") or ""
+        self._pinDeadline = time.time() + float(res.get("expires_in", 900))
+        self._pollTimer.setInterval(int(float(res.get("interval", 5)) * 1000))
+        self._msg = "Waiting for you to enter the code…"
+        self._pollTimer.start()
+        self.changed.emit()
+
+    _polling = False
+
+    def _poll(self):
+        if self._polling:
+            return
+        if time.time() > self._pinDeadline:
+            self.cancelConnect()
+            self._state, self._msg = "error", "The code expired. Try again."
+            self.changed.emit()
+            return
+        self._polling = True
+        dev, cid = self._device, self._cid()
+        self._bg(lambda: _request("POST", "/oauth2/token", cid, form={
+            "grant_type": DEVICE_GRANT, "client_id": cid, "device_code": dev}), self._polled)
+
+    def _polled(self, res):
+        self._polling = False
+        if self._state != "waiting":
+            return
+        if isinstance(res, SimklError):
+            if res.code == "authorization_pending":
+                return
+            if res.code == "slow_down":
+                self._pollTimer.setInterval(self._pollTimer.interval() + 5000)
+                self._pollTimer.start()          # restart so we really wait
+                return
+            if res.code in ("expired_token", "invalid_grant", "access_denied", "invalid_client"):
+                self.cancelConnect()
+                self._state = "error"
+                self._msg = {"expired_token": "The code expired. Try again.",
+                             "invalid_client": "Simkl doesn't accept this client ID. If you made a \"Server\" app, "
+                                               "make a new one of type \"TV, devices & command line\"."}.get(
+                    res.code, "Simkl refused the sign-in: " + str(res))
+                self.changed.emit()
+            return                               # offline for a moment: keep polling
+        if isinstance(res, dict) and res.get("access_token"):
+            self._pollTimer.stop()
+            self._saveTokens(res)
+            self._state, self._pin, self._device, self._msg = "idle", "", "", ""
+            self.changed.emit()
+            self._bg(lambda: _request("GET", "/users/settings", self._cid(), self._token()), self._gotUser)
+            self.flush()
+            QTimer.singleShot(1500, self.pullWatched)
+
+    def _saveTokens(self, res):
+        self._st.set("simklToken", res["access_token"])
+        if res.get("refresh_token"):
+            self._st.set("simklRefresh", res["refresh_token"])
+        self._st.set("simklExpires", time.time() + float(res.get("expires_in", 604800)))
+        self._st.save()
+
+    def _gotUser(self, res):
+        if isinstance(res, dict):
+            self._st.set("simklUser", (res.get("user") or {}).get("name", ""))
+            self._st.save()
+            self._setStatus("ok", "Connected to Simkl as " + self._user())
+
+    @Slot()
+    def cancelConnect(self):
+        self._pollTimer.stop()
+        self._state, self._pin, self._device, self._msg = "idle", "", "", ""
+        self.changed.emit()
+
+    @Slot()
+    def disconnect(self):
+        self._matches.clear()
+        self._st.set("simklToken", "")
+        self._st.set("simklRefresh", "")
+        self._st.set("simklExpires", 0)
+        self._st.set("simklUser", "")
+        self._st.save()
+        self._seen = ""
+        try:
+            os.remove(self.listPath)
+        except OSError:
+            pass
+        self.changed.emit()
+
+    # ------------------------------------------------------------ tracking
+    def _onSetting(self, k, v):
+        if k == "malOn" and self.remote is not None and self._connected():      # anime moved to the other account, or back
+            self._useRemote(self.remote, time.time())
+        if k in ("simklToken", "simklUser", "skClient"):
+            self.changed.emit()
+            self._identifyCur()
+            if self._connected():
+                self._lib.startPosters()
+        elif k == "posters" and v:
+            self._lib.startPosters()
+
+    def posterUrl(self, kind, title, year):
+        """Official poster for a show/movie: a title picked by hand wins, else an exact title match."""
+        if not self._connected():
+            return None
+        norm = lambda t: re.sub(r"[^a-z0-9]+", "", (t or "").lower())
+        pick = (self._st.get("simklPicks") or {}).get(title)
+        want_id = (pick or {}).get("ids", {}).get("simkl_id") or (pick or {}).get("ids", {}).get("simkl")
+        kinds = (kind,) if kind == "movie" else ((kind, "anime" if kind == "tv" else "tv"))
+        for k in kinds:
+            q = pick["title"] if pick else title
+            rs = _request("GET", "/search/" + k, self._cid(), self._token(), params={"q": q, "limit": 10})
+            for r in rs if isinstance(rs, list) else []:
+                ids = r.get("ids") or {}
+                if want_id:
+                    if (ids.get("simkl_id") or ids.get("simkl")) != want_id:
+                        continue
+                elif norm(r.get("title")) != norm(title):
+                    continue
+                elif year and r.get("year") and abs(int(r["year"]) - int(year)) > 1:
+                    continue
+                if r.get("poster"):
+                    return f"https://simkl.in/posters/{r['poster']}_m.jpg"
+        return None
+
+    def _picked(self, path):
+        """A title the user chose with 'Pick the right title…', as a /search/file style answer."""
+        it = self._lib.item(path)
+        key = it.get("show") if it["kind"] in ("episode", "special") else it.get("title")
+        pick = (self._st.get("simklPicks") or {}).get(key or "")
+        if not pick:
+            return None
+        if pick["kind"] == "movie":
+            return {"type": "movie", "movie": {"title": pick["title"], "ids": pick["ids"]}}
+        if it["kind"] != "episode":
+            return None
+        return {"type": "episode", "show": {"title": pick["title"], "ids": pick["ids"]},
+                "episode": {"season": it["season"], "episode": it["episode"]}}
+
+    def _identify(self, path, call=None):
+        """What is this file on Simkl? A picked title wins, else Simkl's /search/file."""
+        found = self._picked(path)
+        if found:
+            return found
+        body = {"file": os.path.basename(path)}
+        res = call("POST", "/search/file", body) if call else _request("POST", "/search/file", self._cid(), self._token(), body)
+        if not res or not isinstance(res, dict) or not res.get("type"):
+            res = self._byTitle(path)
+        if not res:
+            raise SimklError("Simkl didn't recognise " + os.path.basename(path))
+        return res
+
+    def _byTitle(self, path):
+        """Fallback when Simkl's filename matcher doesn't know a title yet (new shows): search the
+        parsed show/movie name and take only an exact title match (and year, when known)."""
+        it = self._lib.item(path)
+        norm = lambda t: re.sub(r"[^a-z0-9]+", "", (t or "").lower())
+        if it.get("kind") == "episode":
+            name, kinds = it.get("show"), (("anime", "tv") if it.get("category") == "anime" else ("tv", "anime"))
+        elif it.get("kind") == "movie":
+            name, kinds = it.get("title"), ("movie",)
+        else:
+            return None
+        if not name:
+            return None
+        for kind in kinds:
+            try:
+                rs = _request("GET", "/search/" + kind, self._cid(), self._token(), params={"q": name, "limit": 10})
+            except Exception:
+                continue
+            for r in rs if isinstance(rs, list) else []:
+                if norm(r.get("title")) != norm(name) or not r.get("ids"):
+                    continue
+                if it.get("year") and r.get("year") and abs(int(r["year"]) - int(it["year"])) > 1:
+                    continue
+                ids = dict(r["ids"])
+                if "simkl_id" in ids:
+                    ids.setdefault("simkl", ids["simkl_id"])
+                if kind == "movie":
+                    return {"type": "movie", "movie": {"title": r["title"], "year": r.get("year"), "ids": ids}}
+                return {"type": "episode", "show": {"title": r["title"], "year": r.get("year"), "ids": ids},
+                        "episode": {"season": it["season"], "episode": it["episode"]}}
+        return None
+
+    # ------------------------------------------------------------ the video playing now (bar button)
+    curChanged = Signal()
+    _cur = ""
+    _curState = "off"          # off | checking | none | watching | watched
+    _curTitle = ""
+    _curCode = ""
+    _matches = {}              # path -> found answer, or None when Simkl has no match
+    _asked = set()
+    _results = []
+    _searching = False
+
+    _rev = 0
+    _ctx = ""                  # file the Simkl search/pick is about (show page), else the one playing
+
+    def _bump(self):
+        self._rev += 1
+        self.curChanged.emit()
+
+    def _revP(self): return self._rev
+    rev = Property(int, _revP, notify=curChanged)
+
+    @Slot(str, result=str)
+    def matchFor(self, path):
+        """'Title (year)' Simkl matched for this file, '' while unknown or with no match. Looks it up once."""
+        if not path or not self._connected():
+            return ""
+        if path not in self._matches:
+            picked = self._picked(path)
+            if picked:
+                self._matches[path] = picked
+            elif path not in self._asked:
+                self._asked.add(path)
+
+                def done(res, p=path):
+                    if isinstance(res, SimklError):
+                        if "recognise" in str(res) or "not the episode" in str(res):
+                            self._matches[p] = None
+                    else:
+                        self._matches[p] = res
+                        if self.remote and self._st.get("skLib") and not self.elsewhere(p):      # tick it if Simkl says you've seen it
+                            self._lib.applyRemote(self.remote, dict(self._st.get("simklPicks") or {}), {p: res}, anime=not self._st.get("malOn"))
+                    self._refreshCur()
+                self._bg(lambda: self._identify(path), done)
+                return ""
+        m = self._matches.get(path)
+        if not m:
+            return ""
+        o = m.get("show") or m.get("movie") or {}
+        return o.get("title", "") + (f" ({o['year']})" if o.get("year") else "")
+
+    @Slot(str, result=bool)
+    def noMatch(self, path):
+        return path in self._matches and self._matches[path] is None
+
+    @Slot(str)
+    def setContext(self, path):
+        self._ctx = path or ""
+        self._results = []
+        self._bump()
+
+    @Slot(str)
+    def watch(self, path):
+        path = path or ""
+        if path == self._cur:
+            return
+        self._cur = path
+        if path:
+            d = self._lib.describe(path)
+            self._curTitle, self._curCode = d.get("title", ""), d.get("code", "")
+        else:
+            self._curTitle = self._curCode = ""
+        self._results = []
+        self._identifyCur()
+
+    def _identifyCur(self):
+        path = self._cur
+        if path and self._connected() and path not in self._matches:
+            picked = self._picked(path)
+            if picked:
+                self._matches[path] = picked
+            else:
+                self._curState = "checking"
+                self._bump()
+
+                def done(res, p=path):
+                    if isinstance(res, SimklError):
+                        if "recognise" in str(res) or "not the episode" in str(res):
+                            self._matches[p] = None
+                    else:
+                        self._matches[p] = res
+                        if self.remote and self._st.get("skLib") and not self.elsewhere(p):      # tick it if Simkl says you've seen it
+                            self._lib.applyRemote(self.remote, dict(self._st.get("simklPicks") or {}), {p: res}, anime=not self._st.get("malOn"))
+                    self._refreshCur()
+                self._bg(lambda: self._identify(path), done)
+                return
+        self._refreshCur()
+
+    def _refreshCur(self):
+        p = self._cur
+        if not p or not self._connected():
+            st = "off"
+        elif p not in self._matches:
+            st = "checking" if self._curState == "checking" else "watching"
+        elif self._matches[p] is None:
+            st = "none"
+        elif self._lib.isWatched(p):
+            st = "watched"
+        else:
+            st = "watching"
+        self._curState = st
+        self._bump()
+
+    def _curStateP(self): return self._curState
+    curState = Property(str, _curStateP, notify=curChanged)
+    def _curTitleP(self):
+        m = self._matches.get(self._cur)
+        if m:
+            t = (m.get("show") or m.get("movie") or {}).get("title")
+            if t:
+                return t
+        return self._curTitle
+    curTitle = Property(str, _curTitleP, notify=curChanged)
+    def _curCodeP(self): return self._curCode
+    curCode = Property(str, _curCodeP, notify=curChanged)
+    def _fileTitleP(self): return self._curTitle
+    fileTitle = Property(str, _fileTitleP, notify=curChanged)
+    def _resultsP(self): return self._results
+    results = Property("QVariantList", _resultsP, notify=curChanged)
+    def _searchingP(self): return self._searching
+    searching = Property(bool, _searchingP, notify=curChanged)
+    _searchErr = ""
+    def _searchErrP(self): return self._searchErr
+    searchError = Property(str, _searchErrP, notify=curChanged)
+
+    @Slot()
+    def watchNow(self):
+        """'Mark as watched' for the video playing now, without waiting for the end."""
+        p = self._cur
+        if not p:
+            return
+        self._lib.setWatched(p, True)
+        self.markWatched(p)
+        self._refreshCur()
+
+    @Slot()
+    def unwatch(self):
+        """'Mark as not watched' for the video playing now."""
+        p = self._cur
+        if not p:
+            return
+        self._lib.holdAuto(p)
+        self._lib.setWatched(p, False)
+        if self._connected():
+            self._queue.append({"op": "unwatch", "path": p, "at": time.time()})
+            self._saveQueue()
+            self.flush()
+        self._refreshCur()
+
+    @Slot(str)
+    def unwatchPath(self, path):
+        """'Mark as not watched' for an episode file in the library."""
+        if not path:
+            return
+        self._lib.holdAuto(path)
+        self._lib.setWatched(path, False)
+        if self._connected():
+            self._queue.append({"op": "unwatch", "path": path, "at": time.time()})
+            self._saveQueue()
+            self.flush()
+        if path == self._cur:
+            self._refreshCur()
+
+    def find(self, text, cat):
+        """Search Simkl (worker thread). Raises SimklError when nothing could be asked."""
+        kind = {"anime": "anime", "movie": "movie"}.get(cat, "tv")
+        out, err = [], None
+        for k in (kind,) if kind == "movie" else (kind, "anime" if kind == "tv" else "tv"):
+            try:
+                rs = _request("GET", "/search/" + k, self._cid(), self._token(), params={"q": text, "limit": 8})
+            except SimklError as e:
+                err = e
+                continue
+            out += [{"title": r.get("title", "?"), "year": str(r.get("year") or "") + (" · anime" if k == "anime" and kind != "anime" else ""),
+                     "kind": "movie" if kind == "movie" else "show", "ids": r["ids"]} for r in (rs if isinstance(rs, list) else []) if isinstance(r, dict) and r.get("ids")]
+        if not out and err is not None:
+            raise err
+        return out[:12]
+
+    def choose(self, path, result):
+        """A title picked by hand for this file's show or movie."""
+        self._ctx, self._results = path, [result]
+        self.pick(0)
+        self._ctx = ""
+
+    @Slot(str)
+    def search(self, text):
+        text = (text or "").strip()
+        if not text or not self._cid():
+            return
+        ctx = self._ctx or self._cur
+        cat = self._lib.describe(ctx).get("category", "tv") if ctx else "tv"
+        kind = {"anime": "anime", "movie": "movie"}.get(cat, "tv")
+        self._searching, self._results, self._searchErr = True, [], ""
+        self._bump()
+        cid, tok = self._cid(), self._token()
+        kinds = (kind,) if kind == "movie" else ((kind, "anime" if kind == "tv" else "tv"))
+
+        def work():
+            found, err = [], None
+            for k in kinds:
+                try:
+                    rs = _request("GET", "/search/" + k, cid, tok, params={"q": text, "limit": 8})
+                except SimklError as e:
+                    err = e
+                    continue
+                for r in rs if isinstance(rs, list) else []:
+                    if isinstance(r, dict) and r.get("ids"):
+                        found.append((k, r))
+            if not found and err is not None:
+                raise err
+            return found
+
+        def done(res):
+            self._searching = False
+            out = []
+            if isinstance(res, Exception):
+                self._searchErr = str(res)
+            else:
+                for k, r in res[:12]:
+                    out.append({"title": r.get("title", "?"),
+                                "year": str(r.get("year") or "") + (" · anime" if k == "anime" and kind != "anime" else ""),
+                                "kind": "movie" if kind == "movie" else "show", "ids": r["ids"]})
+            self._results = out
+            self._bump()
+        self._bg(work, done)
+
+    @Slot(int)
+    def pick(self, index):
+        """Use search result `index` for this show/movie from now on."""
+        ctx = self._ctx or self._cur
+        if not (0 <= index < len(self._results)) or not ctx:
+            return
+        r = self._results[index]
+        it = self._lib.item(ctx)
+        key = it.get("show") if it["kind"] in ("episode", "special") else it.get("title")
+        picks = dict(self._st.get("simklPicks") or {})
+        picks[key] = {"kind": r["kind"], "title": r["title"], "ids": r["ids"]}
+        self._st.set("simklPicks", picks)
+        self._st.save()
+        for p in [p for p in self._matches if self._lib.item(p).get("show" if r["kind"] == "show" else "title") == key]:
+            del self._matches[p]
+        self._asked.clear()
+        self._results = []
+        self._identifyCur()
+        self._bump()
+        if self._lib.isWatched(ctx):
+            self.markWatched(ctx)
+
+    def _historyBody(self, found):
+        if found["type"] == "movie":
+            return {"movies": [{"ids": found["movie"]["ids"]}]}
+        if found["type"] == "episode":
+            ep = found["episode"]
+            return {"shows": [{"ids": found["show"]["ids"],
+                               "seasons": [{"number": ep.get("season", 1), "episodes": [{"number": ep["episode"]}]}]}]}
+        raise SimklError("Simkl matched the show but not the episode")
+
+    def _tracks(self, path):
+        if self.elsewhere(path):
+            return False
+        cat = self._lib.describe(path).get("category", "tv")
+        if cat == "anime" and not self._st.get("skAnime"):
+            return False
+        if cat == "movie" and not self._st.get("skMovies"):
+            return False
+        return True
+
+    # ------------------------------------------------------------ library progress from Simkl
+    _pulling = False
+    remote = None
+    _synced = ""
+    _syncLine = ""
+    _syncCounts = ""
+
+    def _syncedP(self): return self._syncLine
+    syncLine = Property(str, _syncedP, notify=changed)
+
+    @Slot()
+    def refreshAfterWatching(self):
+        """Back in the library after a video: fetch your list again. A watched mark still being
+        sent goes first, so the refresh already includes what you just finished."""
+        if not self._connected() or not self._cid():
+            return
+        print("Back in the library: refreshing from Simkl")
+        if self._flushing or self._queue:
+            self._pullAfterFlush = True
+            self.flush()
+        else:
+            self.pullWatched()
+
+    _pullAfterFlush = False
+    _pullAgain = False
+
+    @Slot()
+    def pullWatched(self):
+        if not self._connected() or not self._cid():
+            return
+        if self._pulling:
+            self._pullAgain = True        # asked again while busy: one more pull right after
+            return
+        self._pulling = True
+        cid, tok = self._cid(), self._token()
+
+        last = self._seen
+
+        def work():
+            # a few hundred bytes: when your Simkl list last changed. Same as last time = nothing to download.
+            act = _request("GET", "/sync/activities", cid, tok, timeout=15)
+            mark = json.dumps(act, sort_keys=True) if act else ""
+            if mark and mark == last:
+                return ("same", mark)
+            out = []
+            for kind in ("shows", "anime", "movies"):
+                r = _request("GET", f"/sync/all-items/{kind}", cid, tok, params={"extended": "full"}, timeout=30)
+                for it in ((r or {}).get(kind) or []) if isinstance(r, dict) else []:
+                    o = it.get("show") or it.get("movie") or {}
+                    seen = [[se.get("number") or 1, ep.get("number")] for se in it.get("seasons") or []
+                            for ep in se.get("episodes") or [] if ep.get("number")]
+                    out.append({"kind": kind, "title": o.get("title", ""), "year": o.get("year"), "ids": o.get("ids") or {},
+                                "status": it.get("status") or "", "last": it.get("last_watched") or "",
+                                "count": int(it.get("watched_episodes_count") or 0),
+                                "next": it.get("next_to_watch") or "", "watched": seen, "rating": it.get("user_rating"),
+                                "added": it.get("added_to_watchlist_at") or "", "notAired": int(it.get("not_aired_episodes_count") or 0),
+                                "poster": o.get("poster") or "", "lastAt": it.get("last_watched_at") or "",
+                                "total": int(it.get("total_episodes_count") or 0), "animeType": it.get("anime_type") or "",
+                                "runtime": o.get("runtime") or 0})
+            return (out, mark)
+
+        def done(res):
+            self._pulling = False
+            if self._pullAgain:
+                self._pullAgain = False
+                QTimer.singleShot(1500, self.pullWatched)
+            if isinstance(res, SimklError):
+                if res.status == 401:
+                    self.flush()           # renews the sign-in if it can
+                return
+            if isinstance(res, Exception):
+                print("GoodMPV: Simkl sync failed:", res)
+                return
+            items, mark = res
+            if items == "same":           # nothing new on Simkl: keep what's shown, just note the check
+                self._syncLine = f"Last synced {time.strftime('%H:%M')}{self._syncCounts}"
+                self.changed.emit()
+                return
+            self._seen = mark
+            try:
+                with open(self.listPath + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump({"user": self._user(), "activity": mark, "at": time.time(), "items": items}, f)
+                os.replace(self.listPath + ".tmp", self.listPath)
+            except OSError:
+                pass
+            self._useRemote(items, time.time())
+        self._bg(work, done)
+
+    def _useRemote(self, res, at):
+        everything, mal = res, bool(self._st.get("malOn"))
+        if mal:
+            res = [x for x in res if x["kind"] != "anime"]
+        eps = sum(x["count"] for x in res if x["kind"] != "movies")
+        movies = sum(1 for x in res if x["kind"] == "movies" and x["status"] == "completed")
+        self._syncCounts = f" · {eps} episodes, {movies} movies"
+        self._syncLine = f"Last synced {time.strftime('%H:%M', time.localtime(at))}{self._syncCounts}"
+        if self._st.get("skLib"):
+            self._lib.applyRemote(res, dict(self._st.get("simklPicks") or {}), {p: m for p, m in self._matches.items() if not self.elsewhere(p)}, anime=not mal)
+        self.remote = everything       # for the show pages and "Coming up"
+        self.changed.emit()
+
+    @Slot(str)
+    def markWatched(self, path):
+        if not self._connected() or not self._tracks(path):
+            return
+        self._queue.append({"op": "watched", "path": path, "at": time.time()})
+        self._saveQueue()
+        self.flush()
+
+    @Slot(str)
+    def drop(self, path):
+        """Mark the show that `path` belongs to as Dropped."""
+        if not self._connected() or not path:
+            return
+        self._queue.append({"op": "drop", "path": path, "at": time.time()})
+        self._saveQueue()
+        self.flush()
+
+    _flushing = False
+
+    @Slot()
+    def flush(self):
+        if self._flushing or not self._queue or not self._connected() or not self._cid():
+            return
+        self._flushing = True
+        jobs = list(self._queue)
+        self._setStatus("busy", "Updating Simkl…")
+        cid, tok = self._cid(), self._token()
+        ref = str(self._st.get("simklRefresh") or "")
+        exp = float(self._st.get("simklExpires") or 0)
+        renewed = {}
+
+        def renew():
+            nonlocal tok
+            if not ref:
+                raise SimklError("Simkl sign-in expired · connect again in Settings", "expired", 401)
+            got = _refresh(cid, ref)
+            renewed.update(got)
+            tok = got["access_token"]
+
+        def call(method, path, body):
+            try:
+                return _request(method, path, cid, tok, body)
+            except SimklError as e:
+                if e.status != 401 or renewed:
+                    raise
+                renew()
+                return _request(method, path, cid, tok, body)
+
+        def work():
+            done, msgs, moved = [], [], []
+            if ref and exp and time.time() > exp - 86400:
+                try:
+                    renew()
+                except SimklError as e:
+                    if e.status == 401:
+                        return e
+            for job in jobs:
+                try:
+                    found = self._identify(job["path"], call)
+                    fi = (found.get("show") or {}).get("ids") or {}
+                    if self.foundAnime(fi.get("simkl") or fi.get("simkl_id")):
+                        moved.append(job)
+                        done.append(job)
+                        continue
+                    if job["op"] == "watched":
+                        body = self._historyBody(found)
+                        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(job["at"]))
+                        for group in body.values():
+                            for it in group:
+                                if "seasons" in it:
+                                    for s in it["seasons"]:
+                                        for e in s["episodes"]:
+                                            e["watched_at"] = when
+                                else:
+                                    it["watched_at"] = when
+                        call("POST", "/sync/history", body)
+                    elif job["op"] == "unwatch":
+                        call("POST", "/sync/history/remove", self._historyBody(found))
+                        t = (found.get("show") or found.get("movie") or {}).get("title", "")
+                        msgs.append(f"{t} marked as not watched on Simkl")
+                    else:
+                        show = found.get("show") or found.get("movie")
+                        key = "shows" if found.get("show") else "movies"
+                        call("POST", "/sync/add-to-list", {key: [{"to": "dropped", "ids": show["ids"]}]})
+                        msgs.append(f"{show.get('title', 'Show')} marked as Dropped on Simkl")
+                    if job["op"] == "watched":
+                        t = (found.get("show") or found.get("movie") or {}).get("title", "")
+                        ep = found.get("episode") or {}
+                        msgs.append(f"{t}{' · S%02dE%02d' % (ep.get('season', 1), ep['episode']) if ep.get('episode') else ''} marked as watched on Simkl")
+                    done.append(job)
+                except SimklError as e:
+                    if "recognise" in str(e) or "not the episode" in str(e):
+                        done.append(job)     # never going to work: don't retry forever
+                        msgs.append(str(e))
+                    elif e.status == 401:
+                        return e             # sign-in no longer valid
+                    else:
+                        break                # offline: keep the rest for later
+            return done, msgs, moved
+
+        def finished(res):
+            self._flushing = False
+            if self._pullAfterFlush and not (isinstance(res, tuple) and res[0] and self._queue):
+                self._pullAfterFlush = False
+                QTimer.singleShot(1500, self.pullWatched)   # Simkl needs a moment to count the new mark
+            if renewed.get("access_token"):
+                self._saveTokens(renewed)
+            if isinstance(res, SimklError):
+                if res.status == 401 and not renewed:
+                    self.disconnect()
+                self._setStatus("error", str(res))
+                return
+            done, msgs, moved = res
+            self._queue = [j for j in self._queue if j not in done]
+            self._saveQueue()
+            for j in moved:
+                self.handOver.emit(j)
+            self.changed.emit()
+            if self._queue:
+                self._setStatus("error", "Couldn't reach Simkl · will try again")
+            else:
+                self._setStatus("ok", msgs[-1] if msgs else "Simkl is up to date")
+            if done and self._queue:          # more arrived while we were busy
+                self.flush()
+
+        self._bg(work, finished)
+
+    def _saveQueue(self):
+        tmp = self.queuePath + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self._queue, f)
+        os.replace(tmp, self.queuePath)
+        self.changed.emit()

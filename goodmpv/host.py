@@ -1,0 +1,898 @@
+"""The GoodMPV main window: a plain native window that mpv draws the video into
+(like mpv.net), with the QML interface as a see-through window glued on top.
+
+Why two windows: mpv's gpu-next renderer (Vulkan / D3D11) needs a real window of
+its own; Qt Quick can't draw on top of another program's swapchain inside the
+same window. So the interface lives in a frameless, transparent window owned by
+this one. It is kept exactly over our client area (moved synchronously from the
+window procedure, so it never lags behind while you drag), and our title bar
+stays drawn as active while you use the interface.
+"""
+from __future__ import annotations
+
+from .console import log as _log
+import ctypes
+import os
+from ctypes import wintypes
+
+from PySide6.QtCore import Property, QAbstractNativeEventFilter, QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QRasterWindow
+
+_u = ctypes.windll.user32
+try:
+    _dwm = ctypes.windll.dwmapi
+except OSError:
+    _dwm = None
+_g32 = ctypes.windll.gdi32
+WM_DWMSENDICONICTHUMBNAIL, WM_DWMSENDICONICLIVEPREVIEWBITMAP = 0x0323, 0x0326
+_THUMBLOG = bool(__import__("os").environ.get("GOODMPV_THUMBLOG"))    # test copies: log taskbar / Alt+Tab requests
+
+
+class _BMI(ctypes.Structure):
+    _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32), ("biHeight", ctypes.c_int32),
+                ("biPlanes", ctypes.c_uint16), ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32), ("biYPelsPerMeter", ctypes.c_int32),
+                ("biClrUsed", ctypes.c_uint32), ("biClrImportant", ctypes.c_uint32)]
+
+
+def _hbitmap(img):
+    """QImage -> a 32-bit top-down DIB section, what DWM wants for taskbar pictures."""
+    from PySide6.QtGui import QImage
+    img = img.convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    w, h = img.width(), img.height()
+    bmi = _BMI(ctypes.sizeof(_BMI), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = ctypes.c_void_p()
+    _g32.CreateDIBSection.restype = ctypes.c_void_p
+    hb = _g32.CreateDIBSection(None, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+    if not hb or not bits.value:
+        return None
+    src = img.constBits()
+    stride = img.bytesPerLine()
+    if stride == w * 4:
+        ctypes.memmove(bits.value, bytes(src)[: w * h * 4], w * h * 4)
+    else:
+        raw = bytes(src)
+        for y in range(h):
+            ctypes.memmove(bits.value + y * w * 4, raw[y * stride: y * stride + w * 4], w * 4)
+    return hb
+_u.DefWindowProcW.restype = ctypes.c_ssize_t
+_u.DefWindowProcW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_u.SendMessageW.restype = ctypes.c_ssize_t
+_u.SendMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_u.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT)
+_u.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+_u.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+
+WM_MOUSEACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK = 0x0021, 0x0201, 0x0203
+WM_MOVE, WM_SIZE, WM_ACTIVATE, WM_NCACTIVATE, WM_WINDOWPOSCHANGED = 0x0003, 0x0005, 0x0006, 0x0086, 0x0047
+WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SYSCOMMAND = 0x0083, 0x0084, 0x00A1, 0x0112
+HTCAPTION, HTTRANSPARENT = 2, -1
+GWL_STYLE = -16
+WS_CAPTION, WS_THICKFRAME, WS_MINIMIZEBOX, WS_MAXIMIZEBOX, WS_SYSMENU = 0x00C00000, 0x00040000, 0x00020000, 0x00010000, 0x00080000
+_u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+_u.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
+_u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+_u.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+_u.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+_u.IsZoomed.argtypes = (wintypes.HWND,)
+
+
+class _NCCALCSIZE_PARAMS(ctypes.Structure):
+    _fields_ = [("rgrc", wintypes.RECT * 3), ("lppos", ctypes.c_void_p)]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+_u.MonitorFromWindow.restype = wintypes.HANDLE
+_u.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+_u.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_MONITORINFO))
+SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOOWNERZORDER = 0x0004, 0x0010, 0x0200
+
+
+class _EdgeFilter(QAbstractNativeEventFilter):
+    def __init__(self, host):
+        super().__init__()
+        self.host = host
+
+    def nativeEventFilter(self, eventType, message):
+        return self.host.nativeEventFilter(eventType, message)
+
+
+class _DragToMove(QObject):
+    """Hold the left button and drag anywhere in the interface to move the window, unless the
+    press started on something that drags by itself (sliders, the seek bar, text, scroll lists)."""
+    SKIP = ("Slider", "ScrollBar", "TextInput", "TextEdit", "TextField", "SpinBox", "Dial", "TextArea")
+
+    def __init__(self, host, overlay):
+        super().__init__(overlay)
+        self.host, self.ov = host, overlay
+        self.start = None
+
+    def _blocked(self, item):
+        while item is not None:
+            name = item.metaObject().className()
+            if any(k in name for k in self.SKIP) or item.property("noWindowDrag"):
+                return True
+            if "Flickable" in name or "ListView" in name or "GridView" in name:
+                if item.property("interactive"):
+                    return True
+            item = item.parentItem() if hasattr(item, "parentItem") else None
+        return bool(self.ov.property("noWindowDrag"))
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+            self.start = ev.globalPosition()
+        elif t in (QEvent.MouseButtonRelease, QEvent.Wheel):      # hold left + scroll is a shortcut, not a drag
+            self.start = None
+        elif t == QEvent.MouseMove and self.start is not None and ev.buttons() & Qt.LeftButton:
+            d = ev.globalPosition() - self.start
+            if abs(d.x()) + abs(d.y()) >= 6:
+                grab = None
+                try:
+                    grab = ev.exclusiveGrabber(ev.point(0))
+                except Exception:
+                    pass
+                self.start = None
+                if not self._blocked(grab) and not self.host._fs():
+                    self.host.startMove()
+                    return True
+        return False
+
+
+class _Curtain(QRasterWindow):
+    """Covers the window while it changes size (see Host._smooth)."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                      | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
+        self._img = None
+        self._bg = QColor(0, 0, 0)
+        self._then = None
+        self._rect = None
+
+    # It stays shown but see-through and tiny between uses: a window that is shown again first
+    # puts its old picture on screen for a frame (the frame from the last switch).
+    def show_at(self, l, t, w, h, img, bg, then, fit=True):
+        self._img, self._bg, self._then, self._rect, self._fit = img, bg, then, (l, t, w, h), fit
+        if not self.isVisible():
+            self.setOpacity(0.0)
+            self.setVisible(True)
+        self.setOpacity(0.0)
+        # physical pixels, straight through Win32 (Qt would convert them for the screen's scaling)
+        _u.SetWindowPos(int(self.winId()), wintypes.HWND(-1), l, t, w, h, 0x0010 | 0x0040)   # TOPMOST, NOACTIVATE | SHOWWINDOW
+        self.update()
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(QRect(0, 0, self.width(), self.height()), self._bg)
+        if self._img is not None and not getattr(self, "_fit", True):
+            self._img.setDevicePixelRatio(self.devicePixelRatio())
+            p.drawImage(0, 0, self._img)
+        elif self._img is not None:
+            sz = self._img.size().scaled(self.size(), Qt.KeepAspectRatio)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(QRect((self.width() - sz.width()) // 2, (self.height() - sz.height()) // 2, sz.width(), sz.height()), self._img)
+        p.end()
+        if self._then is not None and self._img is not None:
+            then, self._then = self._then, None
+            QTimer.singleShot(0, lambda: self._reveal(then))
+
+    def _reveal(self, then):
+        flush = _dwm.DwmFlush if _dwm is not None else (lambda: None)
+        flush()                                   # the new picture is in the window
+        self.setOpacity(1.0)
+        flush()                                   # ...and on screen: now change the window behind it
+        then()
+
+    def lift(self):
+        self.setOpacity(0.0)
+        self._img = None
+        _u.SetWindowPos(int(self.winId()), wintypes.HWND(-1), -32000, -32000, 1, 1, 0x0010)
+
+
+class Host(QRasterWindow):
+    closing = Signal()
+    stateChanged = Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.setTitle("GoodMPV")
+        # No Windows title bar: the interface draws its own (like the mockups). The window keeps
+        # its resize frame and caption style underneath, so Snap, Aero shake, the minimise /
+        # maximise animations and the drop shadow all still work; WM_NCCALCSIZE below just
+        # gives that frame's space to the client area.
+        self.setFlags(Qt.Window | Qt.FramelessWindowHint)
+        self.setMinimumSize(self.minimumSize().expandedTo(self.minimumSize()))
+        self._overlay = None
+        self._ovHwnd = 0
+        self._appActive = True
+        self.windowStateChanged.connect(lambda *_: self._stateChanged())
+        self.activeChanged.connect(self._forwardFocus)
+        QGuiApplication.instance().applicationStateChanged.connect(self._appState)
+
+    # ------------------------------------------------------------ hiding the mouse pointer while you watch
+    # The video and the interface are separate windows, so a hidden pointer is set app-wide.
+    _cursorHidden = False
+    _focusPending = False
+    _focusClick = False
+
+    @Slot(result=bool)
+    def focusClick(self):
+        """True while handling the press that brought GoodMPV to the front."""
+        return self._focusClick
+
+    @Slot(bool)
+    def setCursorHidden(self, hide):
+        if hide == self._cursorHidden:
+            return
+        self._cursorHidden = hide
+        if hide:
+            QGuiApplication.setOverrideCursor(Qt.BlankCursor)
+        else:
+            QGuiApplication.restoreOverrideCursor()
+
+    # ------------------------------------------------------------ playback progress on the taskbar button
+    # Windows' own progress bar under the taskbar icon (ITaskbarList3), green while playing,
+    # yellow while paused, none in the library.
+    _tb = None
+    _tbLast = None
+
+    def _taskbar(self):
+        if self._tb is None:
+            self._tb = False
+            try:
+                ole = ctypes.windll.ole32
+                class GUID(ctypes.Structure):
+                    _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+                def guid(s):
+                    g = GUID(); ole.CLSIDFromString(ctypes.c_wchar_p(s), ctypes.byref(g)); return g
+                clsid, iid = guid("{56FDF344-FD6D-11d0-958A-006097C9A090}"), guid("{ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf}")
+                p = ctypes.c_void_p()
+                if ole.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(p)) == 0 and p.value:
+                    vt = ctypes.cast(ctypes.cast(p, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                    fn = lambda i, *args: ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *args)(vt[i])
+                    fn(3)(p)                                                         # HrInit
+                    self._tb = (p, fn(9, wintypes.HWND, ctypes.c_ulonglong, ctypes.c_ulonglong),   # SetProgressValue
+                                fn(10, wintypes.HWND, ctypes.c_int),                 # SetProgressState
+                                fn(8, wintypes.HWND, ctypes.c_int))                  # MarkFullscreenWindow
+            except Exception as e:
+                print("GoodMPV: taskbar progress unavailable:", e)
+        return self._tb or None
+
+    @Slot(float, bool)
+    def setTaskProgress(self, frac, paused):
+        """frac < 0 clears the bar."""
+        tb = self._taskbar()
+        if tb is None or not self._myHwnd:
+            return
+        p, setValue, setState = tb[:3]
+        state = 0 if frac < 0 else (8 if paused else 2)       # NOPROGRESS / PAUSED / NORMAL
+        val = 0 if frac < 0 else int(max(0.0, min(1.0, frac)) * 1000)
+        if self._tbLast == (state, val):
+            return
+        if self._tbLast is None or self._tbLast[0] != state:
+            setState(p, self._myHwnd, state)
+        if state:
+            setValue(p, self._myHwnd, val, 1000)
+        self._tbLast = (state, val)
+
+    # ------------------------------------------------------------ painting: black under the video
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        p.fillRect(ev.rect(), QColor(0, 0, 0))
+        if self._still is not None:
+            sz = self._still.size().scaled(self.size(), Qt.KeepAspectRatio)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(QRect((self.width() - sz.width()) // 2, (self.height() - sz.height()) // 2, sz.width(), sz.height()), self._still)
+        p.end()
+
+    # ------------------------------------------------------------ the interface window
+    # One-window mode (Settings > Advanced > Experimental): the interface is a see-through CHILD
+    # window inside this one, above mpv's own child. Windows then sees one window with video and
+    # interface together, so Alt+Tab and the taskbar show the real thing.
+    oneWindow = False
+
+    def attach(self, overlay):
+        self._overlay = overlay
+        if self.oneWindow:
+            self._attachChild(overlay)
+            return
+        overlay.setFlags(Qt.Tool | Qt.FramelessWindowHint)
+        overlay.setTransientParent(self)
+        overlay.show()
+        self._ovHwnd = int(overlay.winId())
+        self._myHwnd = int(self.winId())
+        # Make it a real Win32 owned window (Qt only does that when the parent is set before the
+        # window exists): owned windows always stay above their owner, minimise and restore with
+        # it, and have no taskbar button of their own.
+        _u.SetWindowLongPtrW(self._ovHwnd, -8, self._myHwnd)          # GWLP_HWNDPARENT = owner
+        self._drag = _DragToMove(self, overlay)
+        overlay.installEventFilter(self._drag)
+        self._filter = _EdgeFilter(self)
+        QGuiApplication.instance().installNativeEventFilter(self._filter)
+        self._sync()
+        overlay.requestActivate()
+
+    def _attachChild(self, overlay):
+        self._myHwnd = int(self.winId())
+        overlay.setFlags(Qt.Window | Qt.FramelessWindowHint)
+        self._newChild()
+        self._drag = _DragToMove(self, overlay)
+        overlay.installEventFilter(self._drag)
+        self._filter = _EdgeFilter(self)
+        QGuiApplication.instance().installNativeEventFilter(self._filter)
+        # mpv makes its own video window inside ours when playback starts, on top of ours:
+        # put the interface back on top the moment it appears (and check now and then).
+        self._winHookCb = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG,
+                                             wintypes.LONG, wintypes.DWORD, wintypes.DWORD)(self._onWinEvent)
+        import os
+        _u.SetWinEventHook.restype = ctypes.c_void_p
+        _u.UnhookWinEvent.argtypes = [ctypes.c_void_p]
+        self._winHook = _u.SetWinEventHook(0x8000, 0x8002, None, self._winHookCb, os.getpid(), 0, 0)  # CREATE..SHOW, out of context
+        self._topT = QTimer(self); self._topT.setInterval(500); self._topT.timeout.connect(self._keepOnTop); self._topT.start()
+        self._resizeT = QTimer(self); self._resizeT.setSingleShot(True); self._resizeT.setInterval(0)
+        self._resizeT.timeout.connect(self._renewChild)
+        overlay.requestActivate()
+
+    def _newChild(self):
+        """(Re)make the interface's native window as a child of ours, covering our client area."""
+        ov = self._overlay
+        hadFocus = ov.isActive() if self._ovHwnd else True
+        self._ovHwnd = 0
+        ov.destroy()
+        ov.setParent(self)
+        ov.setGeometry(0, 0, self.width(), self.height())
+        ov.show()
+        self._ovHwnd = int(ov.winId())
+        self._childSize = (self.width(), self.height())
+        _log("window", f"Interface window made at {self._childSize[0]}×{self._childSize[1]}")
+        self._keepOnTop()
+        if hadFocus and self.isActive():
+            ov.requestActivate()
+
+    def _renewChild(self):
+        # Qt's see-through child window stops being see-through after a size change (the video
+        # turns black under it): a fresh native window fixes that.
+        if self._overlay is not None and self._ovHwnd and self._childSize != (self.width(), self.height()):
+            self._newChild()
+
+    def _onWinEvent(self, hook, event, hwnd, idObject, idChild, thread, time):
+        if idObject == 0 and hwnd and self._ovHwnd and hwnd != self._ovHwnd and _u.GetParent(hwnd) == self._myHwnd:
+            QTimer.singleShot(0, self._keepOnTop)
+
+    def _keepOnTop(self):
+        if self._ovHwnd and _u.GetWindow(self._myHwnd, 5) != self._ovHwnd:         # GW_CHILD: the topmost child
+            _u.SetWindowPos(self._ovHwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | SWP_NOACTIVATE)   # HWND_TOP
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if self.oneWindow and self._ovHwnd:
+            self._overlay.setGeometry(0, 0, self.width(), self.height())
+            self._resizeT.start()
+
+    _myHwnd = 0
+
+    def _hwnd(self):
+        # cached: asking Qt for winId() after the window closed would make it create a new one
+        return self._myHwnd or int(self.winId())
+
+    def _sync(self):
+        """Put the interface exactly over our client area, in physical pixels."""
+        if not self._ovHwnd or self.oneWindow:
+            return
+        h = self._hwnd()
+        rc = wintypes.RECT()
+        _u.GetClientRect(h, ctypes.byref(rc))
+        pt = wintypes.POINT(0, 0)
+        _u.ClientToScreen(h, ctypes.byref(pt))
+        _u.SetWindowPos(self._ovHwnd, None, pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not getattr(self, "_styled", False):
+            self._styled = True
+            h = int(self.winId())
+            st = _u.GetWindowLongPtrW(h, GWL_STYLE)
+            _u.SetWindowLongPtrW(h, GWL_STYLE, st | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+            _u.SetWindowPos(h, None, 0, 0, 0, 0, 0x0001 | 0x0002 | SWP_NOZORDER | SWP_NOACTIVATE | 0x0020)  # FRAMECHANGED
+            if not self.oneWindow:
+                self._iconic(h)
+
+    def nativeEvent(self, eventType, message):
+        try:
+            msg = wintypes.MSG.from_address(int(message))
+        except Exception:
+            return False, 0
+        m = msg.message
+        if m == WM_NCCALCSIZE and msg.wParam:
+            # Whole window is client area. Maximised windows hang their invisible frame off the
+            # screen edges, so clip to the monitor's work area then.
+            # In fullscreen (ours: the window just covers the monitor) clip to the monitor itself.
+            if _u.IsZoomed(msg.hWnd):
+                p = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
+                mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                _u.GetMonitorInfoW(_u.MonitorFromWindow(msg.hWnd, 2), ctypes.byref(mi))
+                p.rgrc[0] = mi.rcMonitor if self._fsOn else mi.rcWork
+            return True, 0
+        if m == WM_NCHITTEST:
+            return True, self._hit()
+        if m == WM_DWMSENDICONICTHUMBNAIL:
+            self._sendThumb(msg.hWnd, (msg.lParam >> 16) & 0xFFFF, msg.lParam & 0xFFFF)
+            return True, 0
+        if m == WM_DWMSENDICONICLIVEPREVIEWBITMAP:
+            self._sendPeek(msg.hWnd)
+            return True, 0
+        if m in (WM_MOVE, WM_SIZE, WM_WINDOWPOSCHANGED):
+            self._sync()
+        elif m == WM_NCACTIVATE and not msg.wParam and self._appActive and not self.oneWindow:
+            # The interface window took focus: keep our title bar looking active.
+            return True, _u.DefWindowProcW(msg.hWnd, m, 1, msg.lParam)
+        return False, 0
+
+    # ------------------------------------------------------------ taskbar preview
+    # Windows makes the taskbar preview from this window only, but what you see is drawn by the
+    # interface window on top (the library, the controls). So we hand Windows the picture
+    # ourselves: the interface over the current video frame.
+    _shot = None
+
+    def _iconic(self, h):
+        if _dwm is None:
+            return
+        on = ctypes.c_int(1)
+        try:
+            _dwm.DwmSetWindowAttribute(wintypes.HWND(h), 7, ctypes.byref(on), 4)    # FORCE_ICONIC_REPRESENTATION
+            _dwm.DwmSetWindowAttribute(wintypes.HWND(h), 10, ctypes.byref(on), 4)   # HAS_ICONIC_BITMAP
+        except Exception:
+            return
+        self._thumbT = QTimer(self)
+        self._thumbT.setInterval(1500)            # a preview that's open keeps up with the video
+        self._thumbT.timeout.connect(lambda: _dwm.DwmInvalidateIconicBitmaps(wintypes.HWND(self._hwnd())))
+        self._thumbT.start()
+
+    def _picture(self):
+        """The window as you see it, or the last one we made (minimised windows can't be drawn)."""
+        from PySide6.QtGui import QImage
+        ov = self._overlay
+        ui = None
+        if ov is not None and ov.isExposed() and ov.width() > 0:
+            try:
+                ui = ov.grabWindow()
+            except Exception:
+                ui = None
+        if ui is None or ui.isNull():
+            return self._shot if self._shot is not None else self._fallback()
+        img = QImage(ui.size(), QImage.Format_ARGB32_Premultiplied)
+        img.fill(QColor(0, 0, 0))
+        p = QPainter(img)
+        frame = None
+        try:
+            frame = self.grabFrame() if self.grabFrame is not None else None
+        except Exception:
+            frame = None
+        frame = frame or self._still
+        if (frame is None or frame.isNull()) and not self._hasContent(ui):
+            p.end()                               # nothing playing and the grab came back blank
+            return self._shot if self._shot is not None else self._fallback()
+        if frame is not None and not frame.isNull():
+            sz = frame.size().scaled(img.size(), Qt.KeepAspectRatio)
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(QRect((img.width() - sz.width()) // 2, (img.height() - sz.height()) // 2, sz.width(), sz.height()), frame)
+        p.drawImage(0, 0, ui)
+        p.end()
+        if img.width() > 1600:                    # plenty for a taskbar picture, a third of the memory
+            img = img.scaledToWidth(1600, Qt.SmoothTransformation)
+        self._shot = img
+        return img
+
+    @staticmethod
+    def _hasContent(ui):
+        """False for a grab that came back blank (fully transparent): sending it would show black."""
+        w, h = ui.width(), ui.height()
+        for i in range(1, 8):
+            for j in range(1, 8):
+                if ui.pixelColor(w * i // 8, h * j // 8).alpha() > 0:
+                    return True
+        return False
+
+    def _fallback(self):
+        """No picture of the window yet: the GoodMPV logo on the library colour, never plain black."""
+        from PySide6.QtGui import QImage
+        img = QImage(640, 360, QImage.Format_ARGB32_Premultiplied)
+        img.fill(QColor("#0F0F12"))
+        p = QPainter(img)
+        self.icon().paint(p, QRect(320 - 48, 180 - 48, 96, 96))
+        p.end()
+        return img
+
+    def _send(self, h, img, peek):
+        hb = _hbitmap(img)
+        if not hb:
+            return
+        try:
+            if peek:
+                r = _dwm.DwmSetIconicLivePreviewBitmap(wintypes.HWND(h), ctypes.c_void_p(hb), None, 0)
+            else:
+                r = _dwm.DwmSetIconicThumbnail(wintypes.HWND(h), ctypes.c_void_p(hb), 0)
+            if _THUMBLOG:
+                print("thumb sent", "peek" if peek else "small", img.width(), img.height(), hex(r & 0xFFFFFFFF), flush=True)
+        finally:
+            _g32.DeleteObject(ctypes.c_void_p(hb))
+
+    def _sendThumb(self, h, mw, mh):
+        img = self._picture()
+        if _THUMBLOG:
+            print("thumb asked", mw, mh, "have", None if img is None else (img.width(), img.height()), flush=True)
+        if img is None or not mw or not mh:
+            return
+        self._send(h, img.scaled(mw, mh, Qt.KeepAspectRatio, Qt.SmoothTransformation), False)
+
+    def _sendPeek(self, h):
+        img = self._picture()
+        if img is None:
+            return
+        rc = wintypes.RECT()
+        _u.GetClientRect(h, ctypes.byref(rc))
+        w, hh = rc.right - rc.left, rc.bottom - rc.top
+        if w > 0 and hh > 0 and (img.width(), img.height()) != (w, hh):
+            img = img.scaled(w, hh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        self._send(h, img, True)
+
+    def _appState(self, state):
+        active = state == Qt.ApplicationActive
+        if not active and not self.oneWindow and self.isVisible() and not (self.windowStates() & Qt.WindowMinimized):
+            try:
+                self._picture()                   # leaving GoodMPV (Alt+Tab, a click elsewhere): keep a fresh picture
+            except Exception:
+                pass
+        if active == self._appActive:
+            return
+        self._appActive = active
+        if self._ovHwnd and not self.oneWindow and self.isVisible():
+            _u.SendMessageW(self._hwnd(), WM_NCACTIVATE, 1 if active else 0, 0)
+
+    def _forwardFocus(self):
+        # Clicking our title bar or the taskbar button activates us: hand the keyboard to the interface.
+        if self.isActive() and self._overlay is not None:
+            self._overlay.requestActivate()
+
+    def _sx(self): return self.x()
+    def _sy(self): return self.y()
+
+    def closeEvent(self, ev):
+        self.closing.emit()
+        if getattr(self, "_winHook", None):
+            _u.UnhookWinEvent(self._winHook); self._winHook = None
+        self._ovHwnd = 0
+        super().closeEvent(ev)
+        if self._overlay is not None:
+            self._overlay.close()
+        # The curtain stays "shown" (tiny, see-through) between uses, so Qt would think a window
+        # is still open and keep GoodMPV running in the background: close it and quit.
+        if self._curtain is not None:
+            self._curtain.close()
+        QTimer.singleShot(0, QGuiApplication.instance().quit)
+
+    # ------------------------------------------------------------ resizing at the edges
+    EDGE = 6
+
+    def _edgeAt(self, x, y):
+        """Win32 hit code for a screen point near our border, or 0."""
+        if self._fs() or self._max():
+            return 0
+        rc = wintypes.RECT()
+        _u.GetWindowRect(self._hwnd(), ctypes.byref(rc))
+        e = round(self.EDGE * self.devicePixelRatio())
+        l, r = x < rc.left + e, x >= rc.right - e
+        t, b = y < rc.top + e, y >= rc.bottom - e
+        return {(1, 0, 1, 0): 13, (0, 1, 1, 0): 14, (1, 0, 0, 1): 16, (0, 1, 0, 1): 17,
+                (1, 0, 0, 0): 10, (0, 1, 0, 0): 11, (0, 0, 1, 0): 12, (0, 0, 0, 1): 15}.get((l, r, t, b), 0)
+
+    def _hit(self):
+        pt = wintypes.POINT()
+        _u.GetCursorPos(ctypes.byref(pt))
+        return self._edgeAt(pt.x, pt.y) or 1          # HTCLIENT
+
+    def nativeEventFilter(self, eventType, message):
+        """App-wide filter: lets the border of the interface window fall through to us, so
+        Windows resizes us with its own cursors and Snap behaviour."""
+        try:
+            msg = wintypes.MSG.from_address(int(message))
+        except Exception:
+            return False, 0
+        # Windows asks this before a click brings a window forward: remember when another app was in
+        # front, so that click only focuses GoodMPV and doesn't also pause the video.
+        if msg.message == WM_MOUSEACTIVATE:
+            pid = wintypes.DWORD()
+            _u.GetWindowThreadProcessId(wintypes.HWND(_u.GetForegroundWindow()), ctypes.byref(pid))
+            self._focusPending = pid.value != os.getpid()
+        elif msg.message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK):
+            self._focusClick, self._focusPending = self._focusPending, False
+        if msg.message == WM_NCHITTEST and msg.hWnd == self._ovHwnd and self._ovHwnd:
+            x, y = ctypes.c_short(msg.lParam & 0xFFFF).value, ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+            if self._edgeAt(x, y):
+                return True, HTTRANSPARENT
+        return False, 0
+
+    @Slot()
+    def startMove(self):
+        """Hand the drag to Windows (from a press in the interface): moves us with Snap."""
+        if self._fs():
+            return
+        pt = wintypes.POINT()
+        _u.GetCursorPos(ctypes.byref(pt))
+        _u.ReleaseCapture()
+        _u.PostMessageW(self._hwnd(), WM_NCLBUTTONDOWN, HTCAPTION, (pt.y << 16) | (pt.x & 0xFFFF))
+
+    @Slot()
+    def toggleMaximized(self):
+        """The square button and double-click. From fullscreen it goes back to a normal window."""
+        h = self._hwnd()
+        mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
+        if self._max() and not self._fs():
+            target = self._normalRect(mi)                 # restoring: back to its normal size and spot
+        elif self._fs():
+            target = self._normalRect(mi) if self._max() else self._fsRect
+        else:
+            w = mi.rcWork; target = (w.left, w.top, w.right, w.bottom)
+        # Windows' own grow/shrink animation would play over the curtain: off for this one change
+        self._noAnim(True)
+        self._smooth(self._toggleMax, target)
+        QTimer.singleShot(900, lambda: self._noAnim(False))
+
+    def _noAnim(self, off):
+        if _dwm is None:
+            return
+        v = ctypes.c_int(1 if off else 0)
+        try:
+            _dwm.DwmSetWindowAttribute(wintypes.HWND(self._hwnd()), 3, ctypes.byref(v), 4)   # TRANSITIONS_FORCEDISABLED
+        except Exception:
+            pass
+
+    def _normalRect(self, mi):
+        class WP(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("showCmd", ctypes.c_uint),
+                        ("ptMin", wintypes.POINT), ("ptMax", wintypes.POINT), ("rc", wintypes.RECT)]
+        wp = WP(); wp.length = ctypes.sizeof(WP)
+        if not _u.GetWindowPlacement(self._hwnd(), ctypes.byref(wp)):
+            return None
+        dx, dy = mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top   # workspace -> screen
+        r = wp.rc
+        return (r.left + dx, r.top + dy, r.right + dx, r.bottom + dy)
+
+    # Changing size (fullscreen on/off): until the video and the interface have drawn at the new
+    # size, Windows shows whatever was in the window before: the video small in a corner, or a
+    # piece of the big picture in the small window. So a "curtain" goes up first: a window on top
+    # of everything, at the new size, showing the current frame scaled to fit. The real window
+    # changes size behind it, and the curtain comes down once mpv has drawn at the new size.
+    grabFrame = None
+    videoSize = None          # () -> (w, h) mpv is drawing at now, or None while nothing plays
+    _still = None
+    _curtain = None
+
+    def _smooth(self, change, target=None):
+        if target is None or self._overlay is None:
+            change()
+            return
+        frame = None
+        try:
+            frame = self.grabFrame() if self.grabFrame is not None else None
+        except Exception:
+            frame = None
+        img = None
+        l, t, r, b = target
+        w, h = r - l, b - t
+        fit = True
+        if frame is not None and not frame.isNull():
+            img = frame                                   # playing: the frame, scaled to fit, on black
+            bg = QColor(0, 0, 0)
+        else:
+            try:                                          # library: the page as it is, from the top left
+                img = self._overlay.grabWindow()
+            except Exception:
+                img = None
+            bg = QColor(0x0F, 0x0F, 0x12)
+            fit = False
+        if img is None or img.isNull() or w <= 0 or h <= 0:
+            change()
+            return
+        if self._curtain is None:
+            self._curtain = _Curtain()
+        self._curtain.show_at(l, t, w, h, img, bg, lambda: self._afterCurtain(change, w, h), fit)
+
+    def _afterCurtain(self, change, w, h):
+        change()
+        self._waitN = 0
+        self._waitOk = 0
+        if not hasattr(self, "_waitT"):
+            self._waitT = QTimer(self); self._waitT.setInterval(16); self._waitT.timeout.connect(self._waitTick)
+        self._waitWant = (w, h)
+        self._waitT.start()
+
+    def _waitTick(self):
+        """Down with the curtain once mpv draws at the new size (and the interface has caught up)."""
+        self._waitN += 1
+        size = None
+        try:
+            size = self.videoSize() if self.videoSize is not None else None
+        except Exception:
+            size = None
+        ok = size is None or (abs(size[0] - self._waitWant[0]) <= 2 and abs(size[1] - self._waitWant[1]) <= 2)
+        self._waitOk = self._waitOk + 1 if ok else 0
+        if self._waitOk >= 4 or self._waitN >= 40:        # ~4 frames drawn at the new size, at most 0.65 s
+            self._waitT.stop()
+            self._curtain.lift()
+
+    def _mpvWindows(self):
+        out = []
+        cb = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)(
+            lambda h, _: out.append(h) or True)
+        _u.EnumChildWindows(self._hwnd(), cb, 0)
+        return out
+
+    def _toggleMax(self):
+        if self._fs():                       # square button in fullscreen: back to a normal window
+            self._leaveFs()
+            if self._max():
+                self.showNormal()
+            return
+        self.showNormal() if self._max() else self.showMaximized()
+
+    # ------------------------------------------------------------ which monitor
+    def screenKey(self):
+        from .settings import screen_key
+        return screen_key(self.screen())
+
+    @Slot(str, int, int, "QVariant", "QVariant", str)
+    def placeOn(self, choice, w, h, x, y, last):
+        """Startup placement. choice: 'last' (monitor and spot it was closed on), 'primary', or a monitor id."""
+        from .settings import screen_key
+        app = QGuiApplication.instance()
+        screens = app.screens()
+        want = last if choice == "last" else choice
+        scr = next((s for s in screens if screen_key(s) == want), None) if want != "primary" else None
+        if scr is None and want and want != "primary":            # same monitor, but its serial changed
+            scr = next((s for s in screens if s.name() == want.split("|")[0]), None)
+        scr = scr or app.primaryScreen()
+        if os.environ.get("GOODMPV_TESTSCREEN"):                   # test copies only: stay off the monitor in use
+            scr = next((s for s in screens if os.environ["GOODMPV_TESTSCREEN"] in s.name()), scr)
+            choice = "test"
+        a = scr.availableGeometry()
+        w = max(self.minimumWidth(), min(int(w), int(a.width() * 0.95)))
+        h = max(self.minimumHeight(), min(int(h), int(a.height() * 0.9)))
+        if choice == "last" and x is not None and y is not None and a.contains(QRect(int(x), int(y), w, h)):
+            px, py = int(x), int(y)                                # same spot as last time
+        else:
+            px, py = a.x() + (a.width() - w) // 2, a.y() + (a.height() - h) // 2
+        self.setScreen(scr)
+        self.setGeometry(px, py, w, h)
+
+    # ------------------------------------------------------------ for QML
+    def _stateChanged(self):
+        st = "fullscreen" if self._fs() else ("minimised" if self._min() else ("maximised" if self._max() else "normal"))
+        if st != getattr(self, "_lastLogged", None):
+            self._lastLogged = st
+            _log("window", f"Window {st} · {self.width()}×{self.height()}")
+        self.stateChanged.emit()
+        self._sync()
+
+    # Fullscreen is done by hand: the window keeps its style and Windows state (normal or
+    # maximised) and is simply placed over the whole monitor, then put back. Qt's own fullscreen
+    # changes the frame style, which makes Windows animate it, and on the way back to a
+    # maximised window it passes through the small window for a moment.
+    _fsOn = False
+    _fsRect = None
+
+    def _fs(self): return self._fsOn
+    def _max(self): return bool(self.windowState() & Qt.WindowMaximized)
+    def _min(self): return bool(self.windowState() & Qt.WindowMinimized)
+    fullscreen = Property(bool, _fs, notify=stateChanged)
+    maximized = Property(bool, _max, notify=stateChanged)
+    minimized = Property(bool, _min, notify=stateChanged)
+
+    @Slot()
+    def toggleFullscreen(self):
+        h = self._hwnd()
+        if self._fsOn:
+            r = self._fsRect
+            if r is not None and _u.IsZoomed(h):          # back to maximised: the work area
+                mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
+                w = mi.rcWork; r = (w.left, w.top, w.right, w.bottom)
+            self._smooth(self._leaveFs, r)
+        else:
+            mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
+            m, w = mi.rcMonitor, mi.rcWork
+            if _u.IsZoomed(h) and (w.left, w.top, w.right, w.bottom) == (m.left, m.top, m.right, m.bottom):
+                # maximised with a hidden taskbar already fills the screen: fullscreen would look
+                # exactly the same, so F / double-click go back to a normal window instead
+                self.toggleMaximized()
+                return
+            self._smooth(self._enterFs, (m.left, m.top, m.right, m.bottom))
+
+    def _place(self, l, t, r, b):
+        _u.SetWindowPos(self._hwnd(), None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0020)  # FRAMECHANGED
+
+    def _enterFs(self):
+        if self._fsOn:
+            return
+        h = self._hwnd()
+        rc = wintypes.RECT(); _u.GetWindowRect(h, ctypes.byref(rc))
+        self._fsRect = (rc.left, rc.top, rc.right, rc.bottom)
+        mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
+        m = mi.rcMonitor
+        self._fsOn = True
+        if _u.IsZoomed(h):
+            # maximised: same window rect, NCCALCSIZE above now gives it the whole monitor
+            self._place(*self._fsRect)
+        else:
+            self._place(m.left, m.top, m.right, m.bottom)
+        self._markFs(True)
+        self._stateChanged()
+
+    def _leaveFs(self):
+        if not self._fsOn:
+            return
+        self._fsOn = False
+        r = self._fsRect
+        if r is not None:
+            self._place(*r)
+        self._markFs(False)
+        self._stateChanged()
+
+    def _markFs(self, on):
+        """Tell the taskbar to stay behind us while we cover the monitor."""
+        tb = self._taskbar()
+        if tb is not None:
+            try:
+                tb[3](tb[0], self._hwnd(), 1 if on else 0)
+            except Exception:
+                pass
+
+    @Slot(str)
+    def setWindowTitle(self, t):
+        self.setTitle(t)
+
+    @Slot(bool)
+    def setOnTop(self, on):
+        # Straight Win32: changing Qt window flags can recreate the window, which would
+        # cut mpv off from the window it draws into.
+        if getattr(self, "_top", False) == on:
+            return
+        self._top = on
+        HWND_TOPMOST, HWND_NOTOPMOST = wintypes.HWND(-1), wintypes.HWND(-2)
+        _u.SetWindowPos(self._hwnd(), HWND_TOPMOST if on else HWND_NOTOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002 | SWP_NOACTIVATE)
+
+    @Slot(int, int)
+    def resizeCentered(self, w, h):
+        g = self.geometry()
+        c = g.center()
+        w, h = max(self.minimumWidth(), w), max(self.minimumHeight(), h)
+        self.setGeometry(QRect(QPoint(c.x() - w // 2, c.y() - h // 2), self.geometry().size().scaled(w, h, Qt.IgnoreAspectRatio)))
+
+    @Slot(int, int)
+    def place(self, w, h):
+        """Startup size, centred on the screen."""
+        scr = self.screen().availableGeometry()
+        w = max(self.minimumWidth(), min(int(w), int(scr.width() * 0.95)))
+        h = max(self.minimumHeight(), min(int(h), int(scr.height() * 0.9)))
+        self.setGeometry(scr.x() + (scr.width() - w) // 2, scr.y() + (scr.height() - h) // 2, w, h)
+
+    @Slot(result=str)
+    def currentScreen(self):
+        return self.screenKey()
+
+    @Slot()
+    def closeWindow(self):
+        self.close()
+
+    @Slot()
+    def minimize(self):
+        self.showMinimized()

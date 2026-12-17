@@ -1,0 +1,9 @@
+# never in the repository: settings, accounts, history, builds
+data/
+dist/
+build/
+.venv/
+__pycache__/
+lib/
+*.log
+*.zip

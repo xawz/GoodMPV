@@ -1,0 +1,1400 @@
+import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Dialogs
+import QtQuick.Window
+import GoodMPV
+
+ApplicationWindow {
+    id: win
+    // This window is the see-through interface layer. The real window (title bar, size,
+    // fullscreen) is `host`, and mpv draws the video in it underneath (see host.py).
+    width: 1280
+    height: 720
+    visible: true
+    color: "transparent"
+    flags: Qt.Tool | Qt.FramelessWindowHint
+    readonly property string hostTitle: video.idle || shownTitle === "" ? "GoodMPV" : shownTitle + " — GoodMPV"
+    onHostTitleChanged: host.setWindowTitle(hostTitle)
+    onOnTopNowChanged: host.setOnTop(onTopNow)
+    font.family: "Segoe UI"
+
+    // ---- settings (everything below follows them live)
+    readonly property var st: settings
+    readonly property var cfg: settings.values
+    readonly property bool noWindowDrag: zHeld            // read by host.py: drag pans the video then
+    readonly property color accent: cfg.accent || "#F59A23"
+    readonly property color panel: "#1A1A20"
+    readonly property color line: "#26262E"
+    readonly property color text1: "#F2F2F4"
+    readonly property color text2: "#8E8E98"
+    readonly property real seekStep: parseFloat(cfg.seekStep) || 10
+    readonly property real delayStep: parseFloat(cfg.delayStep) || 0.1
+    readonly property real k: cfg.barSize === "Large" ? 1.35 : (cfg.barSize === "Normal" ? 1.15 : 1.0)
+    readonly property bool onTopNow: cfg.onTop === "Always" || (cfg.onTop === "While playing" && !video.idle && !video.paused)
+    readonly property string shownTitle: cfg.titleFmt === "File name" ? video.fileName : video.title
+    property bool settingsOpen: false
+    property bool consoleOpen: false                 // the ` debug console
+    property bool pausedByMinimise: false
+    property bool wantHub: true
+    readonly property bool hubShown: video.idle && wantHub
+    // back in the library after watching something: fresh progress from your accounts
+    property bool playedSinceLibrary: false
+    readonly property bool nowPlaying: !video.idle
+    onNowPlayingChanged: if (nowPlaying) playedSinceLibrary = true
+    onHubShownChanged: if (hubShown) openMenu = "", playedSinceLibrary && (playedSinceLibrary = false, tracker.refreshAfterWatching())
+    readonly property string roomText: together.state === "in" ? "Watch together · " + together.room + " · " + together.users.length + (together.users.length === 1 ? " person" : " people") : ""
+
+    property bool uiShown: true
+    // pointer hides with the controls while a video plays (not over the library, menus or while zooming)
+    readonly property bool pointerHidden: !uiShown && !video.idle && !hubShown && !zHeld && openMenu === "" && !settingsOpen && !wizardLoader.active && !consoleOpen
+    onPointerHiddenChanged: host.setCursorHidden(pointerHidden)
+    // developer self-test hook (main.py, GOODMPV_SELFTEST)
+    property string selftestCmd: ""
+    onSelftestCmdChanged: {
+        var c = selftestCmd
+        if (c === "") return
+        if (c === "poke") poke()
+        else if (c === "pause") video.togglePause()
+        else if (c === "fwd") video.seekBy(seekStep)
+        else if (c === "chap") video.chapterStep(1)
+        else if (c === "zoom") { zHeld = true; video.zoomBy(0.5); video.panBy(120, 40) }
+        else if (c === "unzoom") { zHeld = false; video.resetView() }
+        else if (c === "audio" || c === "subs" || c === "info") { if (c === "info") infoPanel.rows = video.info().rows; poke(); openMenu = c }
+        else if (c === "close") openMenu = ""
+        else if (c === "hide") { openMenu = ""; uiShown = false }
+        else if (c === "settings") openSettings()
+        else if (c.indexOf("tab:") === 0) settingsLoader.item.tab = c.slice(4)
+        else if (c.indexOf("set:") === 0) { var kv = c.slice(4).split("="); st.set(kv[0], isNaN(kv[1]) ? (kv[1] === "true" ? true : kv[1] === "false" ? false : kv[1]) : Number(kv[1])) }
+        else if (c === "cancel") settingsLoader.item.cancel()
+        else if (c === "done") settingsLoader.item.finish()
+        else if (c === "library") backToLibrary()
+        else if (c.indexOf("show:") === 0) hub.openShow(c.slice(5))
+        else if (c === "home") hub.page = "home"
+        else if (c.indexOf("peer:") === 0) { var pp = c.slice(5).split(","); together.notice(pp[0] + (pp[1] === "1" ? " joined" : " disconnected")) }
+        else if (c.indexOf("sk:") === 0) { var sk = c.slice(3).split(","); hub.openSimkl({ sid: Number(sk[0]), kind: sk[1], title: sk[2] || "", poster: "" }) }
+        else if (c.indexOf("scroll:") === 0) hub.scrollHome(Number(c.slice(7)))
+        else if (c.indexOf("play:") === 0) { var pl = library.playlistFor(c.slice(5)); playFrom(c.slice(5), pl) }
+        else if (c.indexOf("delete") === 0) deleteCurrent(c.indexOf(":") > 0 ? c.slice(7) : "next")
+        else if (c === "bin" || c === "together" || c === "simkl") { poke(); openMenu = c }
+        else if (c === "skpick") { poke(); openMenu = "simkl"; simklMenu.picking = true; tracker.setContext(""); pickField.text = tracker.fileTitle; tracker.search(tracker.fileTitle) }
+        else if (c === "skpick0") tracker.pick(0)
+        else if (c === "unwatch") tracker.unwatch()
+        else if (c === "watch") tracker.watchNow()
+        else if (c === "subsearch") { poke(); openMenu = "subs"; subsMenu.view = "search"; subs.searchNow() }
+        else if (c.startsWith("subpick:")) subs.pick(parseInt(c.slice(8)))
+        else if (c.indexOf("join:") === 0) together.join(c.slice(5))
+        else if (c.indexOf("toast:") === 0) toast(c.slice(6))
+        else if (c === "fs") toggleFullscreen()
+        else if (c === "max") toggleMaximized()
+        else if (c.indexOf("capture:") === 0) settingsLoader.item.startCapture(c.slice(8))
+        else if (c.indexOf("takekey:") === 0) settingsLoader.item.takeKey(c.slice(8))
+        else if (c.indexOf("sscroll:") === 0) settingsLoader.item.scrollTo(Number(c.slice(8)))
+        else if (c === "wizard") wizardLoader.active = true
+        else if (c === "update") updates.show(true)
+        else if (c === "whatsnew") updates.show(false)
+        else if (c === "install") updates.install()
+        else if (c.indexOf("notice:") === 0) notice(c.slice(7))
+        else if (c === "welcome") { welcome.shown = true; welcome.opacity = 1; welcome.start() }
+        else if (c.indexOf("wiz:") === 0) wizardLoader.item.step = parseInt(c.slice(4))
+        selftestCmd = ""
+    }
+    property bool overBar: false
+    property string openMenu: ""        // "", "audio", "subs", "info"
+    property bool zHeld: false
+    property double lastZ: 0
+    property double speedAt: 0
+    readonly property bool fullscreen: host.fullscreen
+
+    function fmt(t) {
+        t = Math.max(0, Math.floor(t || 0))
+        var h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60
+        var ss = (s < 10 ? "0" : "") + s
+        return h > 0 ? h + ":" + (m < 10 ? "0" : "") + m + ":" + ss : m + ":" + ss
+    }
+    function poke() { uiShown = true; hideTimer.restart() }
+    function flash(msg, ms) { if (cfg.osd === false) return; flashText.text = msg; flashBox.opacity = 1; flashTimer.interval = ms || 1100; flashTimer.restart() }
+    function openSettings() { openMenu = ""; settingsOpen = true }
+    function toast(msg) { toastText.text = msg; toastBox.opacity = 1; toastTimer.restart() }
+    // ------------------------------------------------------------ Back / Forward (mouse side buttons)
+    // Pages are: the library, a show/movie page, and the player. Back steps out one page (and
+    // remembers it); Forward goes back in, the video resuming where it stopped.
+    property var fwdStack: []
+    property bool navigating: false
+    // ------------------------------------------------------------ shortcuts (all editable in Settings)
+    readonly property var keymap: {
+        var m = {}, c = settings.values
+        var acts = settings.keyActions
+        for (var i = 0; i < acts.length; i++) {
+            var l = c[acts[i]] || []
+            for (var j = 0; j < l.length; j++) if (!(String(l[j]) in m)) m[String(l[j])] = acts[i]   // on two rows (red in Settings): the first one
+        }
+        return m
+    }
+    property int zKey: 0
+    readonly property bool keyCapture: settingsLoader.item ? settingsLoader.item.capturing !== "" : false
+    function keyTip(a) { var l = win.cfg[a] || []; return l.length ? " (" + settings.keyLabel(l[0]) + ")" : "" }
+    function doAction(a) {
+        if (a === "kConsole") { win.consoleOpen = !win.consoleOpen; return }
+        if (a === "kPlay") { video.togglePause(); win.poke() }
+        else if (a === "kSeekBack") { video.seekBy(-win.seekStep); win.poke() }
+        else if (a === "kSeekFwd") { video.seekBy(win.seekStep); win.poke() }
+        else if (a === "kVolUp") win.flash("Volume " + video.volumeBy(5) + "%")
+        else if (a === "kVolDown") win.flash("Volume " + video.volumeBy(-5) + "%")
+        else if (a === "kFrameBack") video.frameStep(-1)
+        else if (a === "kFrameFwd") video.frameStep(1)
+        else if (a === "kChapPrev") { video.chapterStep(-1); win.poke() }
+        else if (a === "kChapNext") { video.chapterStep(1); win.poke() }
+        else if (a === "kSpeedUp" || a === "kSpeedDown" || a === "kSpeedReset") {
+            if (!video.idle) win.flash("Speed " + Number(video.speedBy(a === "kSpeedUp" ? 0.15 : a === "kSpeedDown" ? -0.15 : 0).toFixed(2)) + "×")
+        }
+        else if (a === "kFull") win.toggleFullscreen()
+        else if (a === "kEsc") { if (win.openMenu !== "") win.openMenu = ""; else if (win.fullscreen) win.toggleFullscreen() }
+        else if (a === "kMute") { video.toggleMute(); win.flash(video.muted ? "Sound on" : "Muted") }
+        else if (a === "kShot") { video.screenshot(); win.flash("Screenshot saved") }
+        else if (a === "kBack") win.goBack()
+        else if (a === "kFwd") win.goForward()
+        else if (a === "kLibIn" && win.hubShown) win.zoomLibrary(1)
+        else if (a === "kLibOut" && win.hubShown) win.zoomLibrary(-1)
+        else if (a === "kLibReset" && win.hubShown) win.zoomLibrary(0)
+    }
+
+    // Scrolling over the video: whatever it's a shortcut for (also with a button or Ctrl held), else the volume.
+    property string wheelOn: ""
+    property real wheelAcc: 0
+    property double wheelAt: 0
+    function scrollVideo(w, held) {
+        var d = w.angleDelta.y || w.angleDelta.x          // Alt turns the wheel sideways
+        if (d === 0) return
+        if (held) surface.usedAt = Date.now()
+        if (win.zHeld) { video.zoomBy(d > 0 ? 0.1 : -0.1); return }
+        var name = settings.wheelName(held, w.modifiers, d > 0), a = win.keymap[name]
+        if (!a) {
+            win.flash("Volume " + video.volumeBy(d > 0 ? 5 : -5) + "%")
+            return
+        }
+        var now = Date.now(), fresh = name !== wheelOn || now - wheelAt > 400
+        if (fresh) wheelAcc = 0
+        wheelOn = name; wheelAt = now
+        wheelAcc += Math.abs(d)
+        var n = Math.floor(wheelAcc / 120)                // smooth wheels and touchpads send small parts of a notch
+        wheelAcc -= n * 120
+        if (["kSeekBack", "kSeekFwd", "kFrameBack", "kFrameFwd", "kVolUp", "kVolDown", "kChapPrev", "kChapNext", "kSpeedUp", "kSpeedDown"].indexOf(a) < 0) {
+            if (fresh) win.doAction(a)                    // pause, mute, fullscreen...: once per scroll, not per notch
+            return
+        }
+        for (; n > 0; n--) {
+            if (a === "kChapNext" || a === "kChapPrev") {
+                if (!video.chapterScroll(a === "kChapNext" ? 1 : -1) && !video.idle) win.flash(video.chapters.length ? "Last chapter" : "Almost at the end")
+                win.poke()
+            } else win.doAction(a)
+        }
+    }
+
+    function goBack() {
+        if (settingsOpen) { settingsOpen = false; keys.forceActiveFocus(); return }
+        if (openMenu !== "") { openMenu = ""; return }
+        var s = fwdStack.slice()
+        if (!video.idle) {
+            s.push({ kind: "player", path: video.path, list: video.playlistPaths() })
+            backToLibrary()
+        } else if (!wantHub) {                    // the "open a file" screen
+            wantHub = true; return
+        } else if (hub.page === "show") {
+            s.push({ kind: "show", id: hub.curId })
+            hub.page = "home"
+        } else return
+        fwdStack = s
+    }
+    function goForward() {
+        if (fwdStack.length === 0 || settingsOpen) return
+        var s = fwdStack.slice(), e = s.pop()
+        fwdStack = s
+        navigating = true
+        if (e.kind === "show") hub.openShow(e.id)
+        else if (e.kind === "player") playFrom(e.path, e.list && e.list.length ? e.list : [e.path])
+        navigating = false
+    }
+    // opening something new forgets the Forward history, like a web browser
+    Connections { target: hub; function onCurIdChanged() { if (!win.navigating) win.fwdStack = [] } }
+    readonly property bool videoOn: !video.idle
+    onVideoOnChanged: if (videoOn && !navigating) fwdStack = []
+
+    function playFrom(path, list) {
+        var i = list.indexOf(path)
+        if (i < 0) { list = [path]; i = 0 }
+        video.playList(list, i)
+        keys.forceActiveFocus()
+    }
+    function saveProgress() { if (!video.idle && video.duration > 0) library.progress(video.path, video.position, video.duration) }
+    function backToLibrary() { saveProgress(); library.saveHistory(); openMenu = ""; wantHub = true; video.stop() }
+    // mode: "next" = play the next file, "library" = back to the library, "close" = close GoodMPV
+    function deleteCurrent(mode) {
+        var p = video.path, t = video.title
+        openMenu = ""
+        saveProgress(); library.saveHistory()
+        if (mode === "next") video.removeCurrent()      // mpv moves on (or stops) and lets go of the file
+        else { if (mode === "library") wantHub = true; video.stop() }
+        pendingDelete.paths = [p]; pendingDelete.label = t; pendingDelete.tries = 0; pendingDelete.closeAfter = mode === "close"
+        pendingDelete.start()
+    }
+    Timer {
+        id: pendingDelete
+        property var paths: []
+        property string label: ""
+        property int tries: 0
+        property bool closeAfter: false
+        interval: 700
+        onTriggered: {
+            if (library.recycleFiles(paths)) { win.toast(label + " moved to the Recycle Bin"); if (closeAfter) host.closeWindow() }
+            else if (++tries < 5) start()
+            else win.toast("Couldn't delete " + label + " (the file is in use)")
+        }
+    }
+    Timer { interval: 3000; repeat: true; running: !video.idle; onTriggered: win.saveProgress() }
+
+    function toggleFullscreen() {
+        host.toggleFullscreen()
+    }
+    // double-click and the square button: fullscreen first goes back to a window
+    function toggleMaximized() { host.toggleMaximized() }
+    function toggleMenu(name) { openMenu = openMenu === name ? "" : name; poke() }
+
+    Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle) win.uiShown = false }
+    Timer { id: flashTimer; interval: 1100; onTriggered: flashBox.opacity = 0 }
+
+    // playback progress under the GoodMPV button on the taskbar
+    Timer {
+        interval: 1000; repeat: true; running: true; triggeredOnStart: true
+        onTriggered: host.setTaskProgress(video.idle || video.duration <= 0 ? -1 : video.position / video.duration, video.paused)
+    }
+
+    // ------------------------------------------------------------ video
+    MpvItem {
+        id: video
+        // keep subtitles clear of the control bar while it's showing
+        subLift: win.uiShown && !video.idle && win.height > 0 ? bar.height / win.height : 0
+        settings: win.st
+        Component.onCompleted: if (startFiles.length > 0) video.openMany(startFiles)
+        onFinished: host.closeWindow()
+        onMessage: (m) => win.toast(m)
+        property string lastPath: ""
+        property real lastPos: 0
+        property real lastDur: 0
+        onPositionChanged: if (path === lastPath && duration > 0 && position > 0) { lastPos = position; lastDur = duration }
+        onPathChanged: {
+            // fires on any state change: act only when the file really changed
+            if (path === lastPath) return
+            if (lastPath !== "") { library.progress(lastPath, lastPos, lastDur); library.saveHistory() }
+            lastPath = path; lastPos = 0; lastDur = 0
+            tracker.watch(path)
+        }
+        property bool wasIdle: true
+        onIdleChanged: {
+            if (wasIdle && !idle && win.cfg.startFull && !win.fullscreen) win.toggleFullscreen()
+            wasIdle = idle
+        }
+        onVideoSizeChanged: win.fitVideo()
+    }
+
+    // window size: remember / fit the video / share of the screen
+    function fitVideo() {
+        if (cfg.winSize !== "Fit the video" || fullscreen || host.maximized) return
+        var vs = video.videoSize
+        if (!vs || vs[0] <= 0) return
+        var sw = Screen.desktopAvailableWidth * 0.85, sh = Screen.desktopAvailableHeight * 0.85
+        var f = Math.min(1, sw / vs[0], sh / vs[1])
+        resizeCentered(Math.round(vs[0] * f), Math.round(vs[1] * f))
+    }
+    function resizeCentered(w, h) { host.resizeCentered(w, h) }
+    Component.onCompleted: {
+        host.setWindowTitle(hostTitle); host.setOnTop(onTopNow)
+        var m = cfg.winSize, w = cfg.winW > 0 ? cfg.winW : 1280, h = cfg.winH > 0 ? cfg.winH : 720
+        if (m === "50% of screen" || m === "75% of screen") {
+            var f = m[0] === "5" ? 0.5 : 0.75
+            w = Screen.desktopAvailableWidth * f; h = Screen.desktopAvailableHeight * f
+        }
+        host.placeOn(cfg.monitor || "last", w, h, cfg.winX, cfg.winY, cfg.lastScreen || "")
+    }
+    Connections {
+        target: host
+        function onClosing() {
+            win.saveProgress()
+            win.st.set("lastScreen", host.currentScreen())
+            if (!host.fullscreen && !host.maximized) { win.st.set("winW", host.width); win.st.set("winH", host.height); win.st.set("winX", host.x); win.st.set("winY", host.y) }
+        }
+        function onStateChanged() {
+            if (!win.cfg.pauseMin) return
+            if (host.minimized && !video.paused && !video.idle) { video.togglePause(); win.pausedByMinimise = true }
+            else if (!host.minimized && win.pausedByMinimise) { win.pausedByMinimise = false; if (video.paused) video.togglePause() }
+        }
+    }
+
+    // click = pause, double-click = maximise / restore (like the square button), hold Z = drag/scroll to move and zoom
+    MouseArea {
+        id: surface
+        anchors.fill: parent
+        hoverEnabled: true
+        acceptedButtons: Qt.LeftButton | Qt.RightButton     // right only to hold while scrolling
+        property double usedAt: 0                            // when scrolling last used the held button: then it isn't a click
+        property bool used: false
+        onUsedAtChanged: used = true
+        cursorShape: win.zHeld ? (pressedButtons & Qt.LeftButton ? Qt.ClosedHandCursor : Qt.OpenHandCursor)
+                               : (win.uiShown || video.idle ? Qt.ArrowCursor : Qt.BlankCursor)
+        property real lx: 0
+        property real ly: 0
+        onPositionChanged: (m) => {
+            if (win.zHeld && (pressedButtons & Qt.LeftButton)) { video.panBy(m.x - lx, m.y - ly); lx = m.x; ly = m.y; return }
+            win.poke()
+        }
+        // A click while a menu is open only closes the menu; it doesn't pause or play.
+        // Nor does the click that brings GoodMPV to the front from another app.
+        property bool closing: false
+        property bool focusing: false
+        property double closedAt: 0
+        onPressed: (m) => {
+            if (pressedButtons === m.button) used = false
+            if (m.button !== Qt.LeftButton) return
+            lx = m.x; ly = m.y
+            focusing = host.focusClick()
+            closing = win.openMenu !== ""
+            if (closing) { win.openMenu = ""; closedAt = Date.now() }
+        }
+        // a single click pauses a moment later, once it's clear no second click follows,
+        // so a double-click only toggles fullscreen and playback never blips
+        property double pausedAt: 0
+        Timer { id: clickPause; interval: 250
+            onTriggered: { if (!video.idle) { video.togglePause(); surface.pausedAt = Date.now(); win.poke() } } }
+        onClicked: (m) => { if (m.button === Qt.LeftButton && !used && !closing && !focusing && !win.zHeld && !video.idle) clickPause.restart() }
+        onDoubleClicked: (m) => {
+            if (win.zHeld || m.button !== Qt.LeftButton || Date.now() - usedAt < 700) return
+            if (clickPause.running) clickPause.stop()
+            else if (Date.now() - pausedAt < 700 && !video.idle) video.togglePause()   // slow double-click: undo
+            if (video.idle) win.toggleMaximized(); else win.toggleFullscreen()
+        }
+        onWheel: (w) => win.scrollVideo(w, pressedButtons)
+    }
+    MouseArea {                                    // a button held on the video: scrolling belongs to it, also over the controls
+        anchors.fill: parent; z: 100001
+        acceptedButtons: Qt.NoButton
+        enabled: surface.pressed && !win.hubShown && !win.settingsOpen && win.openMenu === ""
+        onWheel: (w) => win.scrollVideo(w, surface.pressedButtons)
+    }
+
+    DropArea {
+        anchors.fill: parent
+        onDropped: (d) => { if (d.hasUrls) { video.openMany(d.urls); win.forceActiveFocus() } }
+    }
+
+    FileDialog {
+        id: fileDialog
+        title: "Open a video"
+        fileMode: FileDialog.OpenFiles
+        nameFilters: ["Videos (*.mkv *.mp4 *.avi *.mov *.webm *.m4v *.ts *.m2ts *.wmv *.flv)", "All files (*)"]
+        onAccepted: video.openMany(selectedFiles)
+    }
+
+    // ------------------------------------------------------------ empty state
+    Column {
+        anchors.centerIn: parent
+        spacing: 14
+        visible: video.idle && !win.wantHub
+        Image { source: "icons/logo.svg"; sourceSize: Qt.size(56, 56); anchors.horizontalCenter: parent.horizontalCenter }
+        Text { text: "GoodMPV"; color: win.text1; font.pixelSize: 26; font.weight: Font.DemiBold; anchors.horizontalCenter: parent.horizontalCenter }
+        Text { text: "Drop a video here, or"; color: win.text2; font.pixelSize: 14; anchors.horizontalCenter: parent.horizontalCenter }
+        Button {
+            id: openBtn
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Open a file"
+            onClicked: fileDialog.open()
+            contentItem: Text { text: openBtn.text; color: "#141418"; font.pixelSize: 14; font.weight: Font.DemiBold; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+            background: Rectangle { implicitWidth: 140; implicitHeight: 38; radius: 9; color: openBtn.hovered ? "#FFAE45" : win.accent }
+        }
+        Button {
+            id: libBtn
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Open the library"
+            onClicked: win.wantHub = true
+            contentItem: Text { text: libBtn.text; color: win.text1; font.pixelSize: 13; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+            background: Rectangle { implicitWidth: 140; implicitHeight: 34; radius: 9; color: libBtn.hovered ? "#2A2A32" : "transparent"; border.color: "#34343C" }
+        }
+    }
+
+    // what happens in the Watch together room (joined, disconnected, ready, falling behind...): the same
+    // message as "Volume 80%", one after the other when several come at once
+    property var notices: []
+    function notice(msg) { if (cfg.osd === false) return; notices = notices.concat([msg]).slice(-5); if (!noticeGap.running) nextNotice() }
+    function nextNotice() {
+        if (notices.length === 0) return
+        flash(notices[0], 2600)
+        notices = notices.slice(1)
+        noticeGap.restart()
+    }
+    Timer { id: noticeGap; interval: 2800; onTriggered: win.nextNotice() }
+    Connections { target: together; function onNotice(msg) { win.notice(msg) } }
+
+    // ------------------------------------------------------------ library
+    // library zoom, like a browser: the pages are laid out smaller or bigger, then scaled to fill
+    readonly property real libZoom: Math.max(0.5, Math.min(2, (parseInt(String(win.cfg.libZoom || "100")) || 100) / 100))
+    function zoomLibrary(d) {
+        var steps = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200]
+        var cur = Math.round(win.libZoom * 100), i = steps.indexOf(cur)
+        if (i < 0) i = steps.indexOf(100)
+        var n = d === 0 ? 100 : steps[Math.max(0, Math.min(steps.length - 1, i + d))]
+        win.st.setKeep("libZoom", n + "%")
+        win.toast("Library " + n + "%")
+    }
+    Hub {
+        id: hub
+        anchors.fill: parent
+        zoom: win.libZoom
+        visible: win.hubShown && !wizardLoader.active      // not drawn behind the setup
+        roomText: win.roomText
+        onPlay: (path, playlist) => win.playFrom(path, playlist)
+        onOpenSettings: win.openSettings()
+        onToast: (m) => win.toast(m)
+    }
+    MouseArea {                                    // Ctrl + mouse wheel over the library: zoom
+        anchors.fill: parent; z: 1
+        enabled: win.hubShown; acceptedButtons: Qt.NoButton
+        onWheel: (w) => {
+            if (!(w.modifiers & Qt.ControlModifier)) { w.accepted = false; return }
+            var now = Date.now()
+            if (now - win.lastWheelZoom > 120) { win.zoomLibrary(w.angleDelta.y > 0 ? 1 : -1); win.lastWheelZoom = now }
+            w.accepted = true
+        }
+    }
+    property double lastWheelZoom: 0
+
+    // ------------------------------------------------------------ top bar (title + window buttons, like the mockup)
+    Rectangle {
+        id: topBar
+        anchors { left: parent.left; right: parent.right; top: parent.top }
+        height: 32
+        visible: !win.hubShown
+        color: video.idle ? "transparent" : "#8C000000"
+        opacity: win.uiShown || video.idle ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 180 } }
+        MouseArea { anchors.fill: parent; hoverEnabled: true; onDoubleClicked: win.toggleMaximized(); onPositionChanged: win.poke() }
+        Row {
+            visible: !video.idle
+            anchors { left: parent.left; leftMargin: 14; right: topBtns.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+            spacing: 10
+            Text { id: ttl; text: win.shownTitle; color: "#F2F2F2"; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight
+                width: Math.min(implicitWidth, parent.width - (qTag.visible ? qTag.width + 10 : 0)); anchors.verticalCenter: parent.verticalCenter }
+            Rectangle { id: qTag; visible: qText.text !== ""; width: qText.implicitWidth + 12; height: 18; radius: 4; color: "transparent"; border.color: "#4DFFFFFF"
+                anchors.verticalCenter: parent.verticalCenter
+                Text { id: qText; anchors.centerIn: parent; color: "#D6D6D6"; font.pixelSize: 11; font.weight: Font.DemiBold
+                    text: { var vs = video.videoSize, w = vs[0] || 0; return w >= 3200 ? "4K" : w >= 2400 ? "1440p" : w >= 1800 ? "1080p" : w >= 1200 ? "720p" : w > 0 ? vs[1] + "p" : "" } } }
+        }
+        WinButtons { id: topBtns; anchors.right: parent.right; btnW: 40; btnH: 32; hover: "#24FFFFFF" }
+    }
+
+    // ------------------------------------------------------------ flash / zoom pill
+    Rectangle {
+        id: flashBox; z: 70
+        anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; topMargin: 46 }
+        height: flashText.implicitHeight + 14; radius: height / 2; width: flashText.implicitWidth + 28
+        color: "#B3000000"; opacity: 0; visible: !win.zHeld
+        Behavior on opacity { NumberAnimation { duration: 160 } }
+        Text { id: flashText; anchors.centerIn: parent; color: "#E8E8E8"; font.pixelSize: win.cfg.osdSize || 13 }
+    }
+    Rectangle {
+        anchors { horizontalCenter: parent.horizontalCenter; top: parent.top; topMargin: 46 }
+        visible: win.zHeld
+        height: 32; radius: 16; width: zRow.implicitWidth + 28
+        color: "#B3000000"
+        Row {
+            id: zRow; anchors.centerIn: parent; spacing: 10
+            Text { text: Math.round(Math.pow(2, video.zoom) * 100) + "%"; color: "#E8E8E8"; font.pixelSize: 13; font.weight: Font.Bold }
+            Text { text: "Drag to move · scroll to zoom · press Z twice to reset"; color: "#B8B8B8"; font.pixelSize: 13 }
+        }
+    }
+
+    // ------------------------------------------------------------ control bar
+    // One button per direction: left-click skips (5/10/30 s from Settings), middle-click jumps a
+    // chapter, right-click steps one frame.
+    component SkipButton: IconButton {
+        id: sk
+        property int dir: 1
+        glyph: (dir < 0 ? "back" : "fwd") + ([5, 10, 30].indexOf(win.seekStep) >= 0 ? win.seekStep : 10); iconSize: 20
+        tip: (dir < 0 ? "Back " : "Forward ") + win.seekStep + " seconds (" + (dir < 0 ? "←" : "→") + ")\nMiddle-click: " + (dir < 0 ? "previous" : "next")
+             + " chapter\nRight-click: " + (dir < 0 ? "previous" : "next") + " frame"
+        onClicked: { video.seekBy(dir * win.seekStep); win.poke() }
+        function other(button) {
+            if (button === Qt.MiddleButton) video.chapterStep(dir)
+            else video.frameStep(dir)
+            win.poke()
+        }
+        MouseArea { anchors.fill: parent; acceptedButtons: Qt.RightButton; onPressed: (m) => sk.other(m.button) }
+    }
+
+    component IconButton: Button {
+        id: ib
+        property string glyph: ""
+        property int iconSize: 18
+        property bool active: false
+        property string tip: ""
+        property string badge: ""
+        property color badgeColor: "#5BD69A"
+        property color dot: "transparent"
+        property real dim: 1
+        implicitWidth: 36 * win.k; implicitHeight: 36 * win.k
+        padding: 0
+        focusPolicy: Qt.NoFocus
+        hoverEnabled: true
+        ToolTip.visible: hovered && tip !== "" && win.openMenu === ""
+        ToolTip.delay: 600
+        ToolTip.text: tip
+        contentItem: Item {
+            Image { anchors.centerIn: parent; source: ib.glyph !== "" ? "icons/" + ib.glyph + ".svg" : ""; sourceSize: Qt.size(ib.iconSize * win.k, ib.iconSize * win.k); opacity: (ib.enabled ? 1 : 0.35) * ib.dim }
+            Rectangle {
+                visible: ib.badge !== ""
+                anchors { top: parent.top; right: parent.right; topMargin: 3 * win.k; rightMargin: 1 * win.k }
+                width: Math.max(14, bt.implicitWidth + 6) * win.k; height: 14 * win.k; radius: height / 2; color: ib.badgeColor
+                Text { id: bt; anchors.centerIn: parent; text: ib.badge; color: "#0B0B0E"; font.pixelSize: Math.round(10 * win.k); font.weight: Font.Black }
+            }
+            Rectangle {
+                visible: ib.dot !== Qt.color("transparent")
+                anchors { top: parent.top; right: parent.right; topMargin: 7 * win.k; rightMargin: 7 * win.k }
+                width: 7 * win.k; height: width; radius: width / 2; color: ib.dot; border.color: "#111111"; border.width: 2
+            }
+        }
+        background: Rectangle { radius: 8; color: ib.active ? "#2EFFFFFF" : (ib.hovered && ib.enabled ? "#1FFFFFFF" : "transparent") }
+    }
+
+    Rectangle {
+        id: bar
+        anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+        height: 68 * win.k
+        color: "#9E000000"
+        visible: !video.idle
+        opacity: win.uiShown ? 1 : 0
+        enabled: win.uiShown
+        Behavior on opacity { NumberAnimation { duration: 180 } }
+        HoverHandler { onHoveredChanged: { win.overBar = hovered; win.poke() } }
+
+        // seek bar
+        Item {
+            id: seek
+            property bool noWindowDrag: true
+            anchors { left: parent.left; right: parent.right; top: parent.top; leftMargin: 16; rightMargin: 16 }
+            height: 22
+            readonly property real frac: video.duration > 0 ? Math.min(1, video.position / video.duration) : 0
+            property real dragFrac: -1
+            readonly property real shown: dragFrac >= 0 ? dragFrac : frac
+
+            Rectangle {
+                id: track
+                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter }
+                height: seekMouse.containsMouse || seek.dragFrac >= 0 ? 6 : 4
+                radius: height / 2
+                color: "#38FFFFFF"
+                Behavior on height { NumberAnimation { duration: 100 } }
+                Rectangle {
+                    height: parent.height; radius: parent.radius; color: "#52FFFFFF"
+                    width: video.duration > 0 ? parent.width * Math.min(1, video.cacheTime / video.duration) : 0
+                }
+                Rectangle { height: parent.height; radius: parent.radius; color: win.accent; width: parent.width * seek.shown }
+                Repeater {
+                    model: video.chapters
+                    Rectangle { x: track.width * modelData - 1; width: 2; height: track.height; color: "#000000"; visible: modelData > 0.001 }
+                }
+                Rectangle {
+                    width: 12; height: 12; radius: 6; color: win.accent
+                    x: track.width * seek.shown - 6; anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+            Rectangle {
+                visible: seekMouse.containsMouse || seek.dragFrac >= 0
+                property real f: seek.dragFrac >= 0 ? seek.dragFrac : Math.max(0, Math.min(1, seekMouse.mouseX / seek.width))
+                x: Math.max(0, Math.min(seek.width - width, seek.width * f - width / 2))
+                y: -22
+                width: hoverTime.implicitWidth + 14; height: 20; radius: 4; color: "#F2F2F2"
+                Text { id: hoverTime; anchors.centerIn: parent; text: win.fmt(parent.f * video.duration); color: "#000000"; font.pixelSize: 11; font.weight: Font.DemiBold }
+            }
+            MouseArea {
+                id: seekMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+                function f(x) { return Math.max(0, Math.min(1, x / width)) }
+                property bool rightBtn: false
+                onPressed: (m) => {
+                    rightBtn = m.button === Qt.RightButton
+                    if (rightBtn) {                        // right-click: jump to the chapter nearest the cursor
+                        var cs = video.chapters, at = f(m.x), best = -1
+                        for (var i = 0; i < cs.length; i++) if (best < 0 || Math.abs(cs[i] - at) < Math.abs(best - at)) best = cs[i]
+                        if (best >= 0) { video.seekFraction(best, true); win.poke() }
+                        return
+                    }
+                    seek.dragFrac = f(m.x); video.seekFraction(seek.dragFrac, false)
+                }
+                onPositionChanged: (m) => { if (pressed && !rightBtn) { seek.dragFrac = f(m.x); video.seekFraction(seek.dragFrac, false) } }
+                onReleased: (m) => { if (rightBtn) return; video.seekFraction(f(m.x), true); seek.dragFrac = -1 }
+                // scroll on the timeline: up jumps forward, down jumps back (one skip step per notch)
+                property real wheelAcc: 0
+                onWheel: (w) => {
+                    wheelAcc += w.angleDelta.y
+                    var notches = wheelAcc > 0 ? Math.floor(wheelAcc / 120) : Math.ceil(wheelAcc / 120)
+                    if (notches === 0) return
+                    wheelAcc -= notches * 120
+                    video.seekBy(notches * win.seekStep); win.poke()
+                }
+            }
+        }
+
+        // buttons
+        Item {
+            anchors { left: parent.left; right: parent.right; top: seek.bottom; leftMargin: 16; rightMargin: 16 }
+            height: 40 * win.k
+
+            Row {
+                anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                spacing: 2
+                IconButton { glyph: "library"; iconSize: 16; tip: "Back to the library"; onClicked: win.backToLibrary() }
+                IconButton { glyph: "settings"; tip: "Settings"; onClicked: win.openSettings() }
+                IconButton { id: audioBtn; glyph: "audio"; tip: "Audio"; active: win.openMenu === "audio"; onClicked: win.toggleMenu("audio") }
+                IconButton { id: subsBtn; glyph: "subs"; tip: "Subtitles"; active: win.openMenu === "subs"; onClicked: { subsMenu.view = "main"; win.toggleMenu("subs") }
+                    dot: subs.status === "busy" ? "#FFC266" : subs.status === "ok" ? "#5BD69A" : subs.status === "error" ? "#FF8A8A" : "transparent" }
+                IconButton { glyph: video.muted || video.volume === 0 ? "muted" : "volume"; tip: video.muted ? "Unmute (M)" : "Mute (M)"; onClicked: video.toggleMute() }
+                Slider {
+                    id: vol
+                    width: 72; height: 36
+                    from: 0; to: video.volumeMax
+                    value: video.muted ? 0 : video.volume
+                    focusPolicy: Qt.NoFocus
+                    onMoved: video.setVolume(value)
+                    background: Rectangle {
+                        x: vol.leftPadding; y: vol.topPadding + vol.availableHeight / 2 - height / 2
+                        width: vol.availableWidth; height: 4; radius: 2; color: "#38FFFFFF"
+                        Rectangle { width: vol.visualPosition * parent.width; height: parent.height; radius: 2; color: "#F2F2F2" }
+                    }
+                    handle: Rectangle {
+                        x: vol.leftPadding + vol.visualPosition * (vol.availableWidth - width); y: vol.topPadding + vol.availableHeight / 2 - height / 2
+                        width: 12; height: 12; radius: 6; color: "#F2F2F2"
+                    }
+                }
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    leftPadding: 12
+                    text: win.cfg.timeFmt === "Time left" ? "−" + win.fmt(video.duration - video.position) : win.fmt(video.position) + " / " + win.fmt(video.duration)
+                    color: "#E0E0E0"; font.pixelSize: 12; font.features: { "tnum": 1 }
+                }
+            }
+
+            Row {
+                anchors.centerIn: parent
+                spacing: 6
+                IconButton { glyph: "prevfile"; iconSize: 16; tip: "Previous file"; enabled: video.hasPrev; onClicked: video.fileStep(-1) }
+                SkipButton { id: backSkip; dir: -1 }
+                IconButton { glyph: video.paused ? "play" : "pause"; iconSize: 20; implicitWidth: 40 * win.k; implicitHeight: 40 * win.k; tip: video.paused ? "Play (Space)" : "Pause (Space)"; onClicked: video.togglePause() }
+                SkipButton { id: fwdSkip; dir: 1 }
+                IconButton { glyph: "nextfile"; iconSize: 16; tip: "Next file"; enabled: video.hasNext; onClicked: video.fileStep(1) }
+            }
+
+            Row {
+                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                spacing: 2
+                IconButton { id: togetherBtn; glyph: "together"; tip: together.state === "in" ? "Watch together: " + together.summary : "Watch together"; active: win.openMenu === "together"
+                    badge: together.state === "in" ? String(together.users.length) : ""; badgeColor: together.allReady ? "#5BD69A" : "#FFC266"
+                    onClicked: win.toggleMenu("together") }
+                IconButton { id: simklBtn; visible: tracker.curState !== "off"
+                    glyph: tracker.curState === "none" ? "simkl_none" : tracker.curState === "watched" ? "simkl_watched" : "simkl_watching"
+                    dim: tracker.curState === "checking" ? 0.5 : 1
+                    tip: tracker.curState === "none" ? tracker.curService + ": no match" : tracker.curState === "watched" ? tracker.curService + ": marked as watched" : tracker.curState === "checking" ? tracker.curService + ": looking it up…" : tracker.curService + ": watching"
+                    active: win.openMenu === "simkl"; onClicked: win.toggleMenu("simkl") }
+                IconButton { id: binBtn; glyph: "bin"; tip: "Delete"; active: win.openMenu === "bin"; onClicked: win.toggleMenu("bin") }
+                IconButton { id: infoBtn; glyph: "info"; tip: "File info"; active: win.openMenu === "info"; onClicked: { infoPanel.rows = video.info().rows; win.toggleMenu("info") } }
+                IconButton { glyph: win.fullscreen ? "unfullscreen" : "fullscreen"; tip: "Fullscreen" + win.keyTip("kFull"); onClicked: win.toggleFullscreen() }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ menus
+    component MenuPanel: Rectangle {
+        color: win.panel
+        radius: 10
+        border.color: win.line
+        border.width: 1
+        visible: false
+        z: 10
+        MouseArea { anchors.fill: parent; hoverEnabled: true; onContainsMouseChanged: win.overBar = containsMouse }
+        // the wheel over a menu scrolls the menu (plain, 100 px a notch) and never reaches the video,
+        // where it would change the volume
+        MouseArea {
+            anchors.fill: parent; z: 100; acceptedButtons: Qt.NoButton
+            onWheel: (w) => {
+                w.accepted = true
+                var kids = parent.children
+                for (var i = 0; i < kids.length; i++) {
+                    var f = kids[i]
+                    if (f.visible && f.contentHeight !== undefined && f.contentY !== undefined && f.flickableDirection !== undefined) {
+                        var d = (w.pixelDelta.y !== 0 && w.angleDelta.y % 120 !== 0) ? w.pixelDelta.y : w.angleDelta.y / 120 * 100
+                        f.contentY = Math.max(0, Math.min(Math.max(0, f.contentHeight - f.height), f.contentY - d))
+                        return
+                    }
+                }
+            }
+        }
+    }
+    component SectionLabel: Text {
+        leftPadding: 12; topPadding: 8; bottomPadding: 4
+        color: win.text2; font.pixelSize: 11; font.weight: Font.DemiBold; font.capitalization: Font.AllUppercase; font.letterSpacing: 0.6
+    }
+    component MenuRow: Rectangle {
+        id: mr
+        property string label: ""
+        property string detail: ""
+        property bool checked: false
+        property string icon: ""
+        property color tint: win.text1
+        signal picked()
+        width: parent ? parent.width : 0
+        height: 34; radius: 6
+        color: ma.containsMouse ? "#14FFFFFF" : "transparent"
+        Image { x: 10; anchors.verticalCenter: parent.verticalCenter; source: "icons/check.svg"; sourceSize: Qt.size(14, 14); visible: mr.checked && mr.icon === "" }
+        Image { x: 10; anchors.verticalCenter: parent.verticalCenter; source: mr.icon !== "" ? "icons/" + mr.icon + ".svg" : ""; sourceSize: Qt.size(16, 16); visible: mr.icon !== "" }
+        Text {
+            x: 32; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 44
+            text: mr.label + (mr.detail !== "" ? "  <font color='#8E8E98'>" + mr.detail + "</font>" : "")
+            textFormat: Text.StyledText
+            color: mr.tint; font.pixelSize: 13; font.weight: mr.checked ? Font.DemiBold : Font.Normal; elide: Text.ElideRight
+        }
+        MouseArea { id: ma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: mr.picked() }
+    }
+    component StepBtn: Button {
+        id: sb
+        implicitWidth: 28; implicitHeight: 26; padding: 0; focusPolicy: Qt.NoFocus
+        contentItem: Text { text: sb.text; color: win.text1; font.pixelSize: 15; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+        background: Rectangle { radius: 6; color: sb.hovered ? "#2A2A32" : "#222228"; border.color: "#30303A" }
+    }
+    component StepRow: Item {
+        id: sr
+        property string label: ""
+        property string value: ""
+        signal minus()
+        signal plus()
+        width: parent ? parent.width : 0
+        height: 36
+        Text { x: 12; anchors.verticalCenter: parent.verticalCenter; text: sr.label; color: win.text1; font.pixelSize: 13 }
+        Row {
+            anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+            spacing: 4
+            StepBtn { text: "−"; onClicked: sr.minus() }
+            Text { width: 64; anchors.verticalCenter: parent.verticalCenter; horizontalAlignment: Text.AlignHCenter; text: sr.value; color: win.text1; font.pixelSize: 13; font.features: { "tnum": 1 } }
+            StepBtn { text: "+"; onClicked: sr.plus() }
+        }
+    }
+
+    function menuX(btn, w) {
+        var p = btn.mapToItem(win.contentItem, 0, 0)
+        return Math.max(8, Math.min(win.width - w - 8, p.x))
+    }
+
+    MenuPanel {
+        id: audioMenu
+        visible: win.openMenu === "audio" && win.uiShown
+        width: 340
+        height: Math.min(audioCol.implicitHeight + 12, win.height - bar.height - 24)
+        x: visible ? win.menuX(audioBtn, width) : 0
+        anchors { bottom: bar.top; bottomMargin: 8 }
+        Flickable {
+            anchors.fill: parent; anchors.margins: 6
+            contentHeight: audioCol.implicitHeight; clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: audioCol.implicitHeight > height ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
+            Column {
+                id: audioCol
+                width: parent.width
+                SectionLabel { text: "Audio track" }
+                Repeater {
+                    model: video.audioTracks
+                    MenuRow { label: modelData.name; detail: modelData.detail; checked: modelData.selected; onPicked: video.setAudioTrack(modelData.id) }
+                }
+                Text { visible: video.audioTracks.length === 0; leftPadding: 32; height: 30; verticalAlignment: Text.AlignVCenter; text: "No audio in this file"; color: win.text2; font.pixelSize: 13 }
+                Rectangle { width: parent.width; height: 1; color: win.line }
+                StepRow { label: "Delay"; value: (video.audioDelay >= 0 ? "+" : "") + video.audioDelay.toFixed(win.delayStep < 0.1 ? 2 : 1) + " s"; onMinus: video.addAudioDelay(-win.delayStep); onPlus: video.addAudioDelay(win.delayStep) }
+            }
+        }
+    }
+
+    MenuPanel {
+        id: subsMenu
+        property string view: "main"
+        visible: win.openMenu === "subs" && win.uiShown
+        onVisibleChanged: if (!visible) view = "main"
+        width: view === "search" ? 380 : 320
+        height: Math.min((view === "search" ? searchCol.implicitHeight : subsCol.implicitHeight) + 12, win.height - bar.height - 24)
+        x: visible ? win.menuX(subsBtn, width) : 0
+        anchors { bottom: bar.top; bottomMargin: 8 }
+        Flickable {
+            visible: subsMenu.view === "main"
+            anchors.fill: parent; anchors.margins: 6
+            contentHeight: subsCol.implicitHeight; clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            Column {
+                id: subsCol
+                width: parent.width
+                SectionLabel { text: "Subtitles" }
+                MenuRow {
+                    label: "Off"
+                    checked: { for (var i = 0; i < video.subTracks.length; i++) if (video.subTracks[i].selected) return false; return true }
+                    onPicked: video.setSubTrack(0)
+                }
+                Repeater {
+                    model: video.subTracks
+                    MenuRow { label: modelData.name; detail: modelData.detail; checked: modelData.selected; onPicked: video.setSubTrack(modelData.id) }
+                }
+                Rectangle { width: parent.width; height: 1; color: win.line }
+                StepRow { label: "Delay"; value: (video.subDelay >= 0 ? "+" : "") + video.subDelay.toFixed(win.delayStep < 0.1 ? 2 : 1) + " s"; onMinus: video.addSubDelay(-win.delayStep); onPlus: video.addSubDelay(win.delayStep) }
+                StepRow { label: "Size"; value: (win.cfg.subSize || 100) + "%"; onMinus: video.addSubScale(-0.1); onPlus: video.addSubScale(0.1) }
+                Rectangle { width: parent.width; height: 1; color: win.line }
+                // what SubSource is doing for this video
+                Item {
+                    visible: subs.phase !== ""
+                    width: parent.width; height: saCol.implicitHeight + 16
+                    Image {
+                        id: saIcon
+                        x: 10; y: 9
+                        source: subs.phase === "done" ? "icons/simkl_watched.svg" : subs.phase === "error" ? "icons/simkl_none.svg" : "icons/spinner.svg"
+                        sourceSize: Qt.size(16, 16)
+                        RotationAnimation on rotation { running: subs.phase === "searching" || subs.phase === "syncing"; from: 0; to: 360; duration: 900; loops: Animation.Infinite }
+                        onSourceChanged: rotation = 0
+                    }
+                    Column {
+                        id: saCol
+                        x: 36; y: 8; width: parent.width - 46; spacing: 1
+                        Text { width: parent.width; text: subs.head; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight }
+                        Text { width: parent.width; text: subs.text; color: "#C8C8C8"; font.pixelSize: 13; elide: Text.ElideMiddle; visible: text !== "" }
+                    }
+                }
+                MenuRow { label: "Search SubSource…"; icon: "search"; onPicked: { subsMenu.view = "search"; subs.searchNow() } }
+            }
+        }
+        Flickable {
+            visible: subsMenu.view === "search"
+            anchors.fill: parent; anchors.margins: 6
+            contentHeight: searchCol.implicitHeight; clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            Column {
+                id: searchCol
+                width: parent.width
+                Item {
+                    width: parent.width; height: 38
+                    StepBtn { x: 2; anchors.verticalCenter: parent.verticalCenter; text: "‹"; onClicked: subsMenu.view = "main" }
+                    Text { x: 40; anchors.verticalCenter: parent.verticalCenter; text: "SubSource"; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
+                    Rectangle {
+                        anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                        width: langTag.implicitWidth + 10; height: 18; radius: 4; color: "transparent"; border.color: "#38FFFFFF"
+                        Text { id: langTag; anchors.centerIn: parent; text: subs.language; color: "#C8C8C8"; font.pixelSize: 10; font.weight: Font.DemiBold }
+                    }
+                }
+                Text { x: 8; width: parent.width - 16; bottomPadding: 6; text: subs.resultsText; color: subs.resultsState === "error" ? "#E8A0A0" : "#A8A8A8"; font.pixelSize: 12; wrapMode: Text.WordWrap }
+                Repeater {
+                    model: subs.results
+                    Rectangle {
+                        width: searchCol.width; height: 52; radius: 6
+                        color: rma.containsMouse ? "#14FFFFFF" : "transparent"
+                        Column {
+                            x: 10; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 20; spacing: 4
+                            // long release names slide sideways while you point at them, so you can read all of it
+                            Item {
+                                id: nmBox
+                                width: parent.width; height: nmT.implicitHeight; clip: true
+                                Text {
+                                    id: nmT
+                                    readonly property real over: Math.max(0, implicitWidth - nmBox.width)
+                                    width: rma.containsMouse ? implicitWidth : nmBox.width
+                                    text: modelData.name; color: win.text1; font.pixelSize: 13; elide: Text.ElideRight
+                                    SequentialAnimation on x {
+                                        id: slide
+                                        running: rma.containsMouse && nmT.over > 0; loops: Animation.Infinite
+                                        PauseAnimation { duration: 500 }
+                                        NumberAnimation { from: 0; to: -nmT.over; duration: nmT.over * 22 }
+                                        PauseAnimation { duration: 1200 }
+                                        NumberAnimation { to: 0; duration: 250; easing.type: Easing.OutCubic }
+                                        onRunningChanged: if (!running) nmT.x = 0
+                                    }
+                                }
+                            }
+                            Row {
+                                spacing: 4
+                                Rectangle { visible: modelData.using === true; width: useT.implicitWidth + 10; height: 17; radius: 4; color: win.accent
+                                    Text { id: useT; anchors.centerIn: parent; text: "In use"; color: "#1A1206"; font.pixelSize: 10; font.weight: Font.Bold } }
+                                Rectangle { visible: modelData.got === true; width: gotT.implicitWidth + 10; height: 17; radius: 4; color: "#24FFFFFF"
+                                    Text { id: gotT; anchors.centerIn: parent; text: "Downloaded"; color: "#E8E8EC"; font.pixelSize: 10; font.weight: Font.DemiBold } }
+                                Repeater {
+                                    model: modelData.tags
+                                    Rectangle { width: tg.implicitWidth + 10; height: 17; radius: 4; color: "transparent"; border.color: "#38FFFFFF"
+                                        Text { id: tg; anchors.centerIn: parent; text: modelData; color: "#C8C8C8"; font.pixelSize: 10; font.weight: Font.DemiBold } }
+                                }
+                                Text { leftPadding: 4; anchors.verticalCenter: parent.verticalCenter; text: modelData.meta; color: "#8E8E8E"; font.pixelSize: 11 }
+                            }
+                        }
+                        MouseArea { id: rma; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: { subs.pick(index); subsMenu.view = "main" } }
+                    }
+                }
+                Text { x: 10; topPadding: 6; bottomPadding: 4; visible: subs.results.length > 0; text: "The one you pick is downloaded and synced to this video."; color: "#8E8E8E"; font.pixelSize: 12 }
+            }
+        }
+    }
+
+    MenuPanel {
+        id: infoPanel
+        property var rows: []
+        visible: win.openMenu === "info" && win.uiShown
+        width: 380
+        height: infoCol.implicitHeight + 20
+        x: visible ? win.menuX(infoBtn, width) : 0
+        anchors { bottom: bar.top; bottomMargin: 8 }
+        Column {
+            id: infoCol
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14; topMargin: 10 }
+            spacing: 6
+            Repeater {
+                model: infoPanel.rows
+                Row {
+                    width: infoCol.width; spacing: 10
+                    Text { width: 118; text: modelData.k; color: win.text2; font.pixelSize: 13 }
+                    Text { width: infoCol.width - 128; text: modelData.v; color: win.text1; font.pixelSize: 13; wrapMode: Text.WrapAnywhere }
+                }
+            }
+        }
+    }
+
+    MenuPanel {
+        id: binMenu
+        visible: win.openMenu === "bin" && win.uiShown
+        width: 240
+        height: binCol.implicitHeight + 12
+        x: visible ? win.menuX(binBtn, width) : 0
+        anchors { bottom: bar.top; bottomMargin: 8 }
+        Column {
+            id: binCol
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
+            MenuRow { label: "Delete, back to library"; icon: "grid_red"; tint: "#FF9E9E"; onPicked: win.deleteCurrent("library") }
+            MenuRow { label: "Delete, close"; icon: "close_red"; tint: "#FF9E9E"; onPicked: win.deleteCurrent("close") }
+            MenuRow { label: "Delete, next"; icon: "next_red"; tint: "#FF9E9E"; enabled: video.hasNext; opacity: enabled ? 1 : 0.4; onPicked: win.deleteCurrent("next") }
+        }
+    }
+
+    MenuPanel {
+        id: simklMenu
+        property bool picking: false
+        visible: win.openMenu === "simkl" && win.uiShown
+        onVisibleChanged: if (!visible) picking = false
+        width: picking ? 320 : 280
+        height: simklCol.implicitHeight + 12
+        x: visible ? win.menuX(simklBtn, width) : 0
+        anchors { bottom: bar.top; bottomMargin: 8 }
+        readonly property string st: tracker.curState
+        readonly property string what: tracker.curTitle + (tracker.curCode !== "" ? " · " + tracker.curCode : "")
+        Column {
+            id: simklCol
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
+            SectionLabel { text: tracker.curService }
+            Item {
+                visible: !simklMenu.picking
+                width: parent.width; height: sBody.y + sBody.implicitHeight + 10
+                Rectangle { x: 10; y: 8; width: 8; height: 8; radius: 4
+                    color: simklMenu.st === "none" ? "#FF8A8A" : simklMenu.st === "watched" ? "#5BD69A" : "#F2F2F2" }
+                Text { id: sHead; x: 28; y: 2; width: parent.width - 38; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold
+                    text: simklMenu.st === "none" ? "No match on " + tracker.curService : simklMenu.st === "watched" ? "Marked as watched" : simklMenu.st === "checking" ? "Looking it up…" : "Watching" }
+                Text { id: sBody; x: 28; anchors.top: sHead.bottom; anchors.topMargin: 2; width: parent.width - 38; wrapMode: Text.WordWrap
+                    color: "#B8B8B8"; font.pixelSize: 13; lineHeight: 1.1
+                    text: simklMenu.st === "none" ? tracker.curService + " couldn’t find “" + tracker.fileTitle + "”. Nothing will be tracked until you pick the right title."
+                        : simklMenu.st === "watched" ? simklMenu.what + " is marked as watched on " + tracker.curService + "."
+                        : simklMenu.st === "checking" ? "Finding " + tracker.fileTitle + " on " + tracker.curService + "."
+                        : simklMenu.what + " will be marked as watched on " + tracker.curService + " when you pass " + (win.cfg.skPct || 70) + "%." }
+            }
+            MenuRow { visible: !simklMenu.picking && simklMenu.st === "none"; label: "Pick the right title…"
+                onPicked: { simklMenu.picking = true; tracker.setContext(""); pickField.text = tracker.fileTitle; tracker.search(tracker.fileTitle); pickField.forceActiveFocus() } }
+            MenuRow { visible: !simklMenu.picking && simklMenu.st === "watching"; label: "Mark as watched"; onPicked: { tracker.watchNow(); win.openMenu = "" } }
+            MenuRow { visible: !simklMenu.picking && simklMenu.st === "watched"; label: "Mark as not watched"; onPicked: { tracker.unwatch(); win.openMenu = "" } }
+            // pick the right title
+            Column {
+                visible: simklMenu.picking
+                width: parent.width; spacing: 6
+                Row {
+                    x: 4; spacing: 6
+                    StepBtn { text: "‹"; onClicked: simklMenu.picking = false }
+                    TextField {
+                        id: pickField
+                        width: simklCol.width - 46; height: 30
+                        placeholderText: "Search " + tracker.curService; placeholderTextColor: "#5E5E66"
+                        color: win.text1; font.pixelSize: 13; selectByMouse: true
+                        background: Rectangle { radius: 7; color: "#24242A"; border.color: pickField.activeFocus ? win.accent : "#34343C" }
+                        onAccepted: tracker.search(text)
+                    }
+                }
+                Text { x: 10; visible: tracker.searching; text: "Searching…"; color: win.text2; font.pixelSize: 12 }
+                Text { x: 10; visible: !tracker.searching && tracker.results.length === 0; text: tracker.searchError !== "" ? tracker.searchError : "No results. Try another spelling."; wrapMode: Text.WordWrap; width: parent.width - 20; color: win.text2; font.pixelSize: 12 }
+                Repeater {
+                    model: tracker.results
+                    MenuRow { label: modelData.title; detail: modelData.year; onPicked: { tracker.pick(index); simklMenu.picking = false } }
+                }
+            }
+        }
+    }
+
+    component Field: TextField {
+        id: fld
+        height: 34
+        placeholderTextColor: "#5E5E66"
+        color: win.text1; font.pixelSize: 13; selectByMouse: true; leftPadding: 10
+        background: Rectangle { radius: 8; color: "#0FFFFFFF"; border.color: fld.activeFocus ? win.accent : "#29FFFFFF" }
+    }
+    component FieldLabel: Text { color: "#A8A8A8"; font.pixelSize: 12 }
+
+    MenuPanel {
+        id: togetherMenu
+        visible: win.openMenu === "together" && win.uiShown
+        width: 380
+        property var clocks: ({})
+        onVisibleChanged: if (visible) clocks = together.clocks()
+        Timer { running: togetherMenu.visible && togetherMenu.inRoom; interval: 100; repeat: true; onTriggered: togetherMenu.clocks = together.clocks() }
+        readonly property string spread: {                // the furthest ahead minus the furthest behind
+            var lo = 0, hi = 0, n = 0
+            for (var k in clocks) { var c = clocks[k]; if (c.t === "–") continue; n++; lo = Math.min(lo, c.s); hi = Math.max(hi, c.s) }
+            return n > 1 ? (hi - lo).toFixed(1) + " s apart" : ""
+        }
+        height: togCol.implicitHeight + 12
+        x: visible ? win.menuX(togetherBtn, width) : 0
+        anchors { bottom: bar.top; bottomMargin: 8 }
+        readonly property bool inRoom: together.state === "in"
+        readonly property bool custom: serverBox.currentIndex === together.servers.length
+        function serverNow() { return custom ? addrField.text.trim() : together.servers[serverBox.currentIndex] }
+        function joinNow(room) {
+            if (custom) settings.set("spPass", passField.text)
+            together.join(room, serverNow())
+        }
+        readonly property var colors: ["#7FB3FF", "#FF9EC7", "#9BE38B", "#C7A2FF", "#FFD27F", "#7FE0E0"]
+        function epCode() { var d = library.describe(video.path); return d.code !== "" ? d.code : d.title }
+        Column {
+            id: togCol
+            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
+            SectionLabel { text: "Watch together" }
+
+            // ---------------- not in a room
+            Column {
+                visible: !togetherMenu.inRoom
+                width: parent.width; spacing: 10; leftPadding: 10; rightPadding: 10; bottomPadding: 10; topPadding: 2
+                Column {
+                    width: parent.width - 20; spacing: 4
+                    FieldLabel { text: "Server" }
+                    ComboBox {
+                        id: serverBox
+                        width: parent.width; height: 34
+                        model: together.servers.concat(["Custom server…"])
+                        Component.onCompleted: {
+                            var cur = win.cfg.spServer || "syncplay.pl:8999"
+                            var i = together.servers.indexOf(cur)
+                            currentIndex = i >= 0 ? i : together.servers.length
+                            if (i < 0) addrField.text = cur
+                        }
+                        contentItem: Text { leftPadding: 10; text: serverBox.displayText; color: win.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
+                        background: Rectangle { radius: 8; color: "#0FFFFFFF"; border.color: serverBox.activeFocus ? win.accent : "#29FFFFFF" }
+                        indicator: Image { x: serverBox.width - width - 10; anchors.verticalCenter: parent.verticalCenter; source: "icons/chevron.svg"; sourceSize: Qt.size(12, 12); rotation: 90 }
+                        popup.background: Rectangle { color: win.panel; radius: 8; border.color: win.line }
+                        delegate: ItemDelegate {
+                            width: serverBox.width; height: 32
+                            contentItem: Text { text: modelData; color: win.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
+                            background: Rectangle { color: hovered ? "#14FFFFFF" : "transparent" }
+                        }
+                    }
+                }
+                Row {
+                    visible: togetherMenu.custom
+                    width: parent.width - 20; spacing: 8
+                    Column { width: parent.width - 128; spacing: 4
+                        FieldLabel { text: "Address" }
+                        Field { id: addrField; width: parent.width; placeholderText: "myserver.com:8999" } }
+                    Column { width: 120; spacing: 4
+                        FieldLabel { text: "Password" }
+                        Field { id: passField; width: parent.width; placeholderText: "If any"; echoMode: TextInput.Password; text: win.cfg.spPass || "" } }
+                }
+                Column {
+                    width: parent.width - 20; spacing: 4
+                    FieldLabel { text: "Room" }
+                    Field { id: roomField; width: parent.width; placeholderText: "Type a room name"; onAccepted: togetherMenu.joinNow(text) }
+                }
+                Row {
+                    width: parent.width - 20; spacing: 8
+                    Button {
+                        id: joinBtn; height: 36; width: parent.width
+                        enabled: roomField.text.trim() !== "" && together.state !== "connecting"
+                        text: together.state === "connecting" ? "Joining…" : "Join room"
+                        onClicked: togetherMenu.joinNow(roomField.text)
+                        contentItem: Text { text: joinBtn.text; color: "#1A1206"; font.pixelSize: 13; font.weight: Font.Bold; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                        background: Rectangle { radius: 8; color: win.accent; opacity: joinBtn.enabled ? 1 : 0.5 }
+                    }
+                }
+                Text { visible: together.status !== ""; width: parent.width - 20; wrapMode: Text.WordWrap; text: together.status; color: "#E8A0A0"; font.pixelSize: 12 }
+                Text { width: parent.width - 20; wrapMode: Text.WordWrap; color: "#8E8E8E"; font.pixelSize: 12
+                    text: "Joining as " + (win.cfg.name || "GoodMPV user") + " · rooms you join are saved here" }
+            }
+            Rectangle { visible: !togetherMenu.inRoom && together.saved.length > 0; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
+            Item { visible: !togetherMenu.inRoom && together.saved.length > 0; width: 1; height: 6 }
+            Repeater {
+                model: togetherMenu.inRoom ? [] : together.saved
+                Rectangle {
+                    width: togCol.width; height: 46; radius: 6
+                    color: svm.containsMouse ? "#14FFFFFF" : "transparent"
+                    Rectangle { x: 12; anchors.verticalCenter: parent.verticalCenter; width: 8; height: 8; radius: 4; color: "#5BD69A" }
+                    Column {
+                        x: 30; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 80; spacing: 1
+                        Text { text: modelData.room; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; width: parent.width }
+                        Text { text: modelData.server; color: "#9A9A9A"; font.pixelSize: 12 }
+                    }
+                    Text { anchors { right: forgetB.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                        text: "Join"; color: win.accent; font.pixelSize: 12; font.weight: Font.Bold }
+                    MouseArea { id: svm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: together.join(modelData.room, modelData.server) }
+                    // remove a saved room
+                    Rectangle {
+                        id: forgetB
+                        anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                        width: 30; height: 30; radius: 7; color: fgM.containsMouse ? "#1FFF5A5A" : "transparent"
+                        Image { anchors.centerIn: parent; source: fgM.containsMouse ? "icons/bin_red.svg" : "icons/bin_grey.svg"; sourceSize: Qt.size(15, 15) }
+                        MouseArea { id: fgM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            ToolTip.visible: containsMouse; ToolTip.delay: 500; ToolTip.text: "Remove " + modelData.room + " from this list"
+                            onClicked: together.forget(modelData.room, modelData.server) }
+                    }
+                }
+            }
+
+            // ---------------- in a room
+            Item {
+                visible: togetherMenu.inRoom
+                width: parent.width; height: 40
+                Column {
+                    x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 1
+                    Text { text: together.room; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
+                    Text { text: "on " + together.server + (togetherMenu.spread !== "" ? " · " + togetherMenu.spread : ""); color: "#9A9A9A"; font.pixelSize: 11 }
+                }
+                Button {
+                    id: leaveBtn
+                    anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                    height: 28; width: 56; text: "Leave"
+                    onClicked: together.leave()
+                    contentItem: Text { text: leaveBtn.text; color: "#FF9E9E"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                    background: Rectangle { radius: 8; color: leaveBtn.hovered ? "#2EFFFFFF" : "#1AFFFFFF" }
+                }
+            }
+            Repeater {
+                model: togetherMenu.inRoom ? together.users : []
+                Item {
+                    width: togCol.width; height: 40
+                    readonly property bool ok: modelData.me || modelData.same
+                    readonly property string note: modelData.me ? (video.idle ? "In the library" : "Watching " + togetherMenu.epCode())
+                        : modelData.file === "" ? "No file open" : modelData.same ? (clock.d || "Same file") : "Different file: " + modelData.file
+                    readonly property var clock: togetherMenu.clocks[modelData.name] || ({ t: "", d: "", s: 0 })
+                    readonly property color gapColor: Math.abs(clock.s) < 1 ? "#5BD69A" : Math.abs(clock.s) < 3 ? "#FFC266" : "#FF8A8A"
+                    Rectangle {
+                        x: 10; anchors.verticalCenter: parent.verticalCenter; width: 26; height: 26; radius: 13
+                        color: modelData.me ? win.accent : togetherMenu.colors[index % togetherMenu.colors.length]
+                        Text { anchors.centerIn: parent; text: modelData.name.charAt(0).toUpperCase(); color: "#0B0B0E"; font.pixelSize: 12; font.weight: Font.Bold }
+                    }
+                    Column {
+                        x: 46; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 46 - pill.width - 20 - (timeT.visible ? timeT.width + 8 : 0); spacing: 1
+                        Text { width: parent.width; elide: Text.ElideRight; text: modelData.name + (modelData.me ? " (you)" : ""); color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
+                        Text { width: parent.width; elide: Text.ElideRight; text: parent.parent.note; color: !parent.parent.ok ? "#FFC266" : !modelData.me && parent.parent.clock.t !== "" && parent.parent.clock.t !== "–" ? parent.parent.gapColor : "#9A9A9A"; font.pixelSize: 12 }
+                    }
+                    Text {
+                        id: timeT
+                        visible: text !== ""
+                        anchors { right: pill.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                        text: parent.clock.t; color: win.text1; font.pixelSize: 14; font.weight: Font.DemiBold; font.features: { "tnum": 1 }
+                    }
+                    Rectangle {
+                        id: pill
+                        anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                        width: pillT.implicitWidth + 16; height: 20; radius: 10
+                        color: modelData.ready ? "#295BD69A" : "#29FFC266"
+                        Text { id: pillT; anchors.centerIn: parent; text: modelData.ready ? "Ready" : "Not ready"; color: modelData.ready ? "#5BD69A" : "#FFC266"; font.pixelSize: 11; font.weight: Font.DemiBold }
+                    }
+                }
+            }
+            Rectangle { visible: togetherMenu.inRoom; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
+            ListView {
+                id: chatList
+                visible: togetherMenu.inRoom && count > 0
+                width: parent.width; height: Math.min(96, contentHeight); clip: true
+                model: together.log
+                verticalLayoutDirection: ListView.BottomToTop
+                onCountChanged: positionViewAtBeginning()
+                delegate: Text {
+                    required property var modelData
+                    width: chatList.width - 20; x: 10; topPadding: 2; bottomPadding: 2
+                    wrapMode: Text.WordWrap; textFormat: Text.StyledText; font.pixelSize: 13
+                    color: modelData.sys ? "#9A9A9A" : "#D8D8D8"; font.italic: modelData.sys
+                    text: modelData.sys ? modelData.text : "<b><font color='" + (modelData.me ? win.accent : "#7FB3FF") + "'>" + modelData.who + "</font></b> " + modelData.text
+                }
+                // newest at the bottom
+                Component.onCompleted: positionViewAtBeginning()
+            }
+            Row {
+                visible: togetherMenu.inRoom
+                x: 4; spacing: 6; topPadding: 6; bottomPadding: 2
+                Field { id: chatField; width: togCol.width - 8 - 6 - sendBtn.width; height: 32; font.pixelSize: 13; placeholderText: "Message the room"
+                    onAccepted: { together.say(text); text = "" } }
+                StepBtn { id: sendBtn; width: 52; height: 32; text: "Send"; onClicked: { together.say(chatField.text); chatField.text = "" } }
+            }
+            Rectangle {
+                visible: togetherMenu.inRoom
+                width: parent.width; height: 40; radius: 6
+                color: rdm.containsMouse ? "#14FFFFFF" : "transparent"
+                Rectangle { x: 10; anchors.verticalCenter: parent.verticalCenter; width: 16; height: 16; radius: 4
+                    color: together.ready ? "#5BD69A" : "transparent"; border.width: 1.5; border.color: together.ready ? "#5BD69A" : "#66FFFFFF" }
+                Text { x: 36; anchors.verticalCenter: parent.verticalCenter; text: "I’m ready"; color: win.text1; font.pixelSize: 13 }
+                MouseArea { id: rdm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: together.toggleReady() }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ toast
+    Rectangle {
+        id: toastBox
+        anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom; bottomMargin: video.idle ? 28 : bar.height + 20 }
+        width: Math.min(win.width - 40, toastText.implicitWidth + 36); height: toastText.implicitHeight + 18; radius: 10
+        color: "#E6202026"; border.color: "#34343C"
+        opacity: 0; visible: opacity > 0; z: 60
+        Behavior on opacity { NumberAnimation { duration: 160 } }
+        Text { id: toastText; anchors.centerIn: parent; width: Math.min(implicitWidth, win.width - 76); color: win.text1; font.pixelSize: 13; wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter }
+        Timer { id: toastTimer; interval: 3500; onTriggered: toastBox.opacity = 0 }
+    }
+
+    // ------------------------------------------------------------ mouse: Back / Forward / middle = pause
+    MouseArea {
+        anchors.fill: parent
+        z: 100000
+        acceptedButtons: Qt.BackButton | Qt.ForwardButton | Qt.MiddleButton
+        enabled: !win.keyCapture                      // Settings is waiting for a key: let it have the button
+        onPressed: (m) => {
+            var n = m.button === Qt.BackButton ? "MouseBack" : m.button === Qt.ForwardButton ? "MouseForward" : "MouseMiddle"
+            var a = win.keymap[n]
+            if (!a || a === "kZoom") { m.accepted = false; return }
+            if (n === "MouseMiddle") {
+                // the middle button on the skip buttons skips the other way
+                var over = [backSkip, fwdSkip].find(b => b.visible && b.contains(b.mapFromItem(win.contentItem, m.x, m.y)))
+                if (over && win.uiShown && !video.idle) { over.other(Qt.MiddleButton); return }
+            }
+            win.doAction(a)
+        }
+    }
+
+    // ------------------------------------------------------------ keyboard
+    Item {
+        id: keys
+        anchors.fill: parent
+        focus: true
+        Component.onCompleted: forceActiveFocus()
+        Keys.onPressed: (e) => {
+            var a = win.keymap[settings.keyName(e.key, e.modifiers)]
+            if (!a) { e.accepted = false; return }
+            e.accepted = true
+            if (a === "kZoom") {
+                if (e.isAutoRepeat) return
+                var now = Date.now()
+                if (now - win.lastZ < 350) { video.resetView(); win.lastZ = 0 } else win.lastZ = now
+                win.zKey = e.key
+                win.zHeld = true
+                return
+            }
+            if (a === "kSpeedUp" || a === "kSpeedDown") {     // held: a step every quarter second, not at the keyboard's repeat rate
+                if (e.isAutoRepeat && Date.now() - win.speedAt < 250) return
+                win.speedAt = Date.now()
+            }
+            win.doAction(a)
+        }
+        Keys.onReleased: (e) => {
+            if (win.zHeld && e.key === win.zKey && !e.isAutoRepeat) { win.zHeld = false; e.accepted = true }
+        }
+    }
+    // ------------------------------------------------------------ settings overlay
+    IconButton {
+        visible: video.idle && !win.wantHub && !win.settingsOpen
+        anchors { top: parent.top; right: parent.right; margins: 12 }
+        glyph: "settings"; tip: "Settings"
+        onClicked: win.openSettings()
+    }
+    UpdatePanel {
+        id: updatePanel
+        z: 95; accent: win.accent
+        onClosed: if (!win.settingsOpen) keys.forceActiveFocus()
+        Connections { target: updates; function onShowPanel(check) { updatePanel.open(check) } }
+        // once after an update: what changed
+        Component.onCompleted: if (startFiles.length === 0 && updates.justUpdated()) Qt.callLater(() => updatePanel.open(false, true))
+    }
+    Loader {
+        id: consoleLoader
+        anchors.fill: parent
+        active: win.consoleOpen
+        z: 90
+        source: "Console.qml"
+        Connections { target: consoleLoader.item; function onClosed() { win.consoleOpen = false; keys.forceActiveFocus() }
+                      function onNote(m) { win.toast(m) } }
+    }
+    Loader {
+        id: settingsLoader
+        anchors.fill: parent
+        active: win.settingsOpen
+        z: 50
+        source: "SettingsPanel.qml"
+        onLoaded: item.forceActiveFocus()
+        Connections { target: settingsLoader.item; function onClosed() { win.settingsOpen = false; keys.forceActiveFocus() }
+                      function onZoomNote(m) { win.toast(m) } }
+    }
+
+    Loader {
+        id: wizardLoader
+        anchors.fill: parent
+        z: 70
+        active: win.cfg.firstRun === true && !selftest && startFiles.length === 0
+        source: "Wizard.qml"
+        onLoaded: item.player = video
+        Connections { target: wizardLoader.item; function onFinished() { welcome.greet(true); wizardLoader.active = false; keys.forceActiveFocus() } }
+    }
+
+    // ------------------------------------------------------------ "Welcome back, <name>" on launch
+    Rectangle {
+        id: welcome
+        // decided once at launch: finishing the wizard later must not bring this up (it was a black screen)
+        property bool shown: false
+        property bool fadeIn: false
+        property bool firstTime: false          // right after the wizard: "Welcome to your library"
+        anchors.fill: parent
+        z: 80
+        color: "#0B0B0E"
+        visible: shown
+        opacity: 1
+        Behavior on opacity { NumberAnimation { duration: 600; easing.type: Easing.InOutQuad } }
+        MouseArea { anchors.fill: parent; hoverEnabled: true; onClicked: welcome.finish() }
+        function start() { fadeIn = true; welcomeOut.start() }
+        function finish() { fadeIn = false; opacity = 0; welcomeHide.start() }
+        function greet(first) { firstTime = first; welcomeHide.stop(); opacity = 1; shown = true; Qt.callLater(start) }
+        Component.onCompleted: {
+            shown = !win.cfg.firstRun && !selftest && startFiles.length === 0 && win.wantHub
+            if (shown) Qt.callLater(start)
+        }
+        Timer { id: welcomeOut; interval: 1900; onTriggered: { welcome.fadeIn = false; welcome.opacity = 0; welcomeHide.start() } }
+        Timer { id: welcomeHide; interval: 650; onTriggered: welcome.shown = false }
+        Column {
+            anchors.centerIn: parent
+            anchors.verticalCenterOffset: welcome.fadeIn ? 0 : 10
+            Behavior on anchors.verticalCenterOffset { NumberAnimation { duration: 600; easing.type: Easing.OutCubic } }
+            opacity: welcome.fadeIn ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: 600 } }
+            spacing: 6
+            Text { anchors.horizontalCenter: parent.horizontalCenter; text: (welcome.firstTime ? "Welcome to your library" : "Welcome back") + ((win.cfg.name || "") !== "" ? "," : "")
+                color: "#A8A8B2"; font.pixelSize: 20; font.weight: Font.Medium }
+            Text { anchors.horizontalCenter: parent.horizontalCenter; visible: text !== ""; text: win.cfg.name || ""
+                color: "#F2F2F4"; font.pixelSize: 64; font.weight: Font.Bold; font.letterSpacing: -1 }
+        }
+    }
+
+    onActiveFocusItemChanged: if (activeFocusItem === null || activeFocusItem === win.contentItem) keys.forceActiveFocus()
+    onActiveChanged: if (!active) win.zHeld = false
+}
