@@ -29,6 +29,10 @@ SKIP_TOP = {"windows", "windows.old", "program files", "program files (x86)", "p
 ART_NAMES = ("poster.jpg", "poster.png", "folder.jpg", "folder.png", "cover.jpg", "cover.png")
 
 
+class _LibraryUnavailable(OSError):
+    """The configured root became unavailable, not an empty library."""
+
+
 def _online_only(attrs):
     """OneDrive and the like: the file is listed here but lives online, and reading it would download it."""
     return bool(attrs & (0x1000 | 0x40000 | 0x400000))      # OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
@@ -452,6 +456,8 @@ class Library(QObject):
         self._lastFound = -1
         self._newCount = 0
         self._scanned = False
+        self._scanState = "idle"
+        self._scanFailure = ""
         self.histPath = os.path.join(settings.folder, "history.json")
         try:
             with open(self.histPath, encoding="utf-8") as f:
@@ -548,6 +554,7 @@ class Library(QObject):
     # ------------------------------------------------------------ scanning
     def _isScanning(self): return self._scanning
     scanning = Property(bool, _isScanning, notify=scanningChanged)
+    scanState = Property(str, lambda self: self._scanState, notify=scanningChanged)
 
     def _scanText(self):
         if self._scanning:
@@ -555,6 +562,14 @@ class Library(QObject):
             return "Scanning " + os.path.basename(self.root().rstrip("\\/")) + (f" · {int(f * 100)}%" if f >= 0 else "…")
         if not self.root():
             return "No library folder"
+        if self._scanState == "offline":
+            return "Folder unavailable" + (" · cached library kept" if self._scanned else "")
+        if self._scanState == "error":
+            return "Couldn't finish scan" + (" · previous library kept" if self._scanned else "")
+        if self._scanState == "cached":
+            return "Cached library"
+        if self._scanState != "ready":
+            return "Waiting to scan"
         if self._newCount > 0:
             return f"Up to date · {self._newCount} new"
         return "Up to date" + (" · nothing new" if self._scanned and self._lastFound >= 0 and self._newCount == 0 and self._manual else "")
@@ -564,6 +579,13 @@ class Library(QObject):
 
     def root(self):
         return str(self._settings.get("libPath") or "")
+
+    def folderUnavailable(self, root):
+        """A confirmed missing watched root does not mean its videos were deleted."""
+        if root and root == self.root() and not self._scanning and self._scanState != "offline":
+            self._scanState = "offline"
+            self.scanningChanged.emit()
+            _log("library", "Library folder unavailable; keeping the last scan.", "warn")
 
     @Slot()
     def rescan(self):
@@ -578,13 +600,15 @@ class Library(QObject):
                 self._scanAgain = True
             return
         self._scanning = True
+        self._scanState = "scanning"
+        self._scanFailure = ""
         self._scanAgain = False
         self._scanRoot = root
         self._prog = (-1, 0, "")
         self.progressChanged.emit()
         self.scanningChanged.emit()
         self._scanT0 = time.time()
-        _log("library", f"Scanning {root}")
+        _log("library", "Scanning the library folder")
         threading.Thread(target=self._scanThread, args=(root,), daemon=True).start()
 
     # ------------------------------------------------------------ cache + thumbnails
@@ -606,15 +630,26 @@ class Library(QObject):
                 data = json.load(f)
         except (OSError, ValueError):
             return False
-        if data.get("root") != self.root():
+        if not isinstance(data, dict) or data.get("root") != self.root() or not isinstance(data.get("items"), list):
             return False
-        self._artDirs = {k: v for k, v in (data.get("art") or {}).items()}
-        self._build(data.get("items", []))
+        art = data.get("art")
+        self._artDirs = dict(art) if isinstance(art, dict) else {}
+        try:
+            self._build(data["items"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            # A damaged cache should lead to the normal startup scan, not a
+            # failed launch or partially installed stale list.
+            self._artDirs = {}
+            self._build([])
+            _log("library", "Saved library cache could not be read; refreshing it.", "warn")
+            return False
         self._lastRoot = self.root()
         self._scanned = True
+        self._scanState = "cached"
+        self.scanningChanged.emit()
         self.changed.emit()
-        self._startThumbs()
-        self.startPosters()
+        # Startup immediately scans the configured folder. Defer new thumbnail
+        # or poster work until a complete scan confirms that it is available.
         return True
 
     # ---- per-file extras: episode stills and lengths (thumbs/meta.json)
@@ -898,17 +933,29 @@ class Library(QObject):
         _gentle_disk()
         parsed, files, art = [], [], {}
         try:
-            files = self._walk(root, art) if root and os.path.isdir(root) else []
+            if root and not os.path.isdir(root):
+                raise _LibraryUnavailable()
+            files = self._walk(root, art) if root else []
+            if root and not os.path.isdir(root):
+                raise _LibraryUnavailable()
             tags, times = self._readTags(files, root)
             if not self._scanAgain:
                 for i, f in enumerate(files):
+                    if self._scanAgain:
+                        break
                     parsed.append(parse(f, root, tags.get(f)))
                     if i % 25 == 24:
                         time.sleep(0)               # let the interface in between
-                self._scanArt, self._scanTimes = art, times
-                self._saveCache(parsed, root, art)
+                if not self._scanAgain:
+                    if root and not os.path.isdir(root):
+                        raise _LibraryUnavailable()
+                    self._scanArt, self._scanTimes = art, times
+                    self._saveCache(parsed, root, art)
+        except _LibraryUnavailable:
+            self._scanFailure, parsed = "offline", None
         except Exception as e:
-            print("GoodMPV: scanning stopped:", repr(e))
+            self._scanFailure = "offline" if root and not os.path.isdir(root) else "error"
+            _log("library", f"Library scan stopped ({type(e).__name__})", "warn")
             parsed = None
         self._scanDone.emit(parsed, len(files))
 
@@ -954,10 +1001,18 @@ class Library(QObject):
                                 if os.path.splitext(e.name)[1].lower() in VIDEO_EXT and "sample" not in e.name.lower():
                                     files.append(e.path)
                                     found = True
-                        except OSError:
+                        except (FileNotFoundError, NotADirectoryError):
                             continue
+            except (FileNotFoundError, NotADirectoryError):
+                if d == root:
+                    raise _LibraryUnavailable() from None
+                continue  # a directory was removed during the scan
             except OSError:
-                continue
+                if d == root or not os.path.isdir(root):
+                    raise _LibraryUnavailable() from None
+                # An unreadable subtree cannot be treated as deleted files.
+                # Keep the previous complete library instead of pruning it.
+                raise
             if found:
                 a = next((names[n] for n in ART_NAMES if n in names), "")
                 art[d] = "file:///" + os.path.join(d, a).replace("\\", "/") if a else ""
@@ -972,6 +1027,8 @@ class Library(QObject):
             with open(p, encoding="utf-8") as f:
                 cache = json.load(f)
         except (OSError, ValueError):
+            cache = {}
+        if not isinstance(cache, dict):
             cache = {}
         out, fresh, changed, times = {}, {}, False, {}
 
@@ -995,7 +1052,7 @@ class Library(QObject):
             times[path] = st.st_ctime
             sig = [st.st_size, int(st.st_mtime)]
             c = cache.get(k)
-            if c and c[0] == sig:
+            if isinstance(c, list) and len(c) == 2 and c[0] == sig and isinstance(c[1], dict):
                 meta = c[1]
             elif _online_only(st.st_file_attributes):
                 continue
@@ -1008,7 +1065,7 @@ class Library(QObject):
             fresh[k] = [sig, meta]
             if meta:
                 out[path] = meta
-        if self._scanAgain:
+        if self._scanAgain or (root and not os.path.isdir(root)):
             save(dict(cache, **fresh))
         elif changed or len(fresh) != len(cache):
             save(fresh)
@@ -1020,7 +1077,12 @@ class Library(QObject):
         if self._scanAgain or parsed is None:      # another folder was picked meanwhile, or it failed
             again, self._scanAgain = self._scanAgain, False
             self._scanning = False
-            self.scan() if again else self.scanningChanged.emit()
+            if again:
+                self.scan()
+            else:
+                self._scanState = self._scanFailure or "error"
+                self.scanningChanged.emit()
+                _log("library", "Library refresh incomplete; keeping the last scan.", "warn")
             return
         old = set(self._byPath)
         self._artDirs = dict(self._scanArt)
@@ -1036,6 +1098,7 @@ class Library(QObject):
         self._lastFound = count
         self._scanned = True
         self._scanning = False
+        self._scanState = "ready" if self.root() else "idle"
         self.scanningChanged.emit()
         self.changed.emit()
 
@@ -1213,6 +1276,7 @@ class Library(QObject):
     @Slot(str, bool)
     def setWatched(self, path, on):
         h = self._hist.setdefault(os.path.normcase(path), {})
+        changed_watch = bool(h.get("watched")) != bool(on)
         h["watched"] = bool(on)
         if not on:
             h["pos"] = 0
@@ -1226,6 +1290,8 @@ class Library(QObject):
                 del self._hist[k]
         self._histDirty = True
         self.saveHistory()
+        if changed_watch:
+            self.historyChanged.emit()
         self.changed.emit()
 
     # ------------------------------------------------------------ models for QML

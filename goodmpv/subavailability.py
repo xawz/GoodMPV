@@ -14,11 +14,12 @@ from queue import Queue, Full, Empty
 import threading
 import time
 
-from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 
 from .arprobe import probe_embedded
 from .console import log as _log
-from .subtitle_status_online import check_arabic
+from .subtitle_status_online import check_arabic, cached_title_url, resolve_title_url, valid_title_url
 from .subavailability_cache import AvailabilityCache, ONLINE_NEGATIVE_TTL, file_key
 
 _PROVIDER = "SubSource exact Arabic v2"
@@ -28,6 +29,7 @@ _WORKERS = 2
 _RESTAT_SECONDS = 30
 _FAILURE_COOLDOWN = 15 * 60
 _PROVIDER_GAP = 1.0
+_MANUAL_COOLDOWN = 60.0
 _LOG_LIMIT = 2048
 _PROVIDER_ERRORS = {"auth": "authentication refused", "rate-limit": "rate limited",
                     "server": "server unavailable", "network": "network unavailable",
@@ -50,6 +52,32 @@ def _stage(record, default="Not checked"):
         return "Unverified"
     return {"yes": "Confirmed", "no": "Not found", "unknown": "Unverified", "error": "Error"}.get(
         record.state, "Unverified")
+
+
+def _latest_stage(known, attempt):
+    # A transient recheck does not erase an earlier confirmed positive. An
+    # active transient over a prior negative remains honestly inconclusive.
+    if (attempt and attempt.valid and (known is None or
+            (known.state != "yes" and attempt.checked_at > known.checked_at))):
+        return attempt
+    return known
+
+
+def _confirmed_label(known, attempt):
+    if known and known.valid and known.state == "yes" and attempt and attempt.checked_at > known.checked_at:
+        return "Confirmed (recheck failed)" if attempt.state == "error" else "Confirmed (recheck unverified)"
+    return _stage(known)
+
+
+def _remote_record(durable, tried):
+    if durable and durable.valid and durable.state == "yes":
+        return durable
+    if tried and tried.valid and (not durable or not durable.valid or tried.checked_at > durable.checked_at):
+        return tried
+    if durable and durable.valid:
+        return durable
+    return max((r for r in (durable, tried) if r is not None),
+               key=lambda r: r.checked_at, default=None)
 
 
 def _newest(*records):
@@ -121,6 +149,7 @@ def _online_text(info):
 class ArabicSubtitleStatus(QObject):
     changed = Signal()
     resultReady = Signal(object)
+    actionMessage = Signal(str)
 
     def __init__(self, settings, library, parent=None):
         super().__init__(parent)
@@ -140,6 +169,12 @@ class ArabicSubtitleStatus(QObject):
         self._logged = OrderedDict()
         self._provider_retry = {}
         self._last_provider = 0.0
+        self._manual_recent = OrderedDict()
+        self._online_recent = OrderedDict()
+        self._hints = OrderedDict()
+        self._link_pending = None
+        self._link_generation = 0
+        self._link_recent = OrderedDict()
         self._cache = AvailabilityCache(os.path.join(settings.folder, "arabic-subtitles.sqlite3"))
         self._notify = QTimer(self, singleShot=True, interval=150)
         self._notify.timeout.connect(self._publish)
@@ -287,7 +322,7 @@ class ArabicSubtitleStatus(QObject):
         now = time.time()
         for (slot, signature), target in self._mylist_current.items():
             entry = self._entries.get(slot)
-            if self._watched(target) or not entry or entry[1] != signature or entry[0]["state"] != "missing":
+            if self._watched(target) or not entry or entry[1] != signature or entry[0]["state"] == "available":
                 continue
             due = entry[0].get("retryAt", 0)
             if due and due <= now:
@@ -350,8 +385,15 @@ class ArabicSubtitleStatus(QObject):
         if not target:
             return _status(embedded="Not available")
         entry = self._entries.get(target["slot"])
-        return entry[0] if entry and target["signature"] == entry[1] else _status(
+        value = dict(entry[0]) if entry and target["signature"] == entry[1] else _status(
             embedded="Not checked" if target["path"] else "Not available")
+        job = self._jobs.get(self._pending.get(target["slot"]))
+        value["refreshing"] = bool(job and job.get("manual") and not job["cancel"].is_set()
+                                   and job["signature"] == target["signature"])
+        hint = self._hints.get((target["slot"], target["signature"]))
+        value["refreshHint"] = hint[1] if hint and time.monotonic() < hint[0] else ""
+        value["canOpenTitle"] = bool(self._token and remote_key(target["info"]))
+        return value
 
     @Slot(str)
     def request(self, path):
@@ -367,15 +409,15 @@ class ArabicSubtitleStatus(QObject):
 
     def _queue_target(self, target):
         if self._watched(target):
-            return
+            return False
         slot, signature = target["slot"], target["signature"]
         if slot in self._pending:
-            return
+            return False
         now = time.monotonic()
         entry = self._entries.get(slot)
-        if entry and entry[1] == signature and now < entry[2]:
+        if not target.get("manual") and entry and entry[1] == signature and now < entry[2]:
             self._entries.move_to_end(slot)
-            return
+            return False
         self._serial += 1
         seq = self._serial
         job = dict(target, cancel=threading.Event())
@@ -386,7 +428,7 @@ class ArabicSubtitleStatus(QObject):
         except Full:
             self._pending.pop(slot, None)
             self._jobs.pop(seq, None)
-            return                       # completion pulse refills visible requests, never the whole library
+            return False                 # completion pulse refills visible requests, never the whole library
         if target.get("hourly"):
             _log("subtitles", f"AR {_label(target['info'])}: hourly My List refresh queued")
         if not entry or entry[1] != signature:
@@ -394,6 +436,153 @@ class ArabicSubtitleStatus(QObject):
                                          embedded="Checking" if target["path"] else "Not available"),
                            signature, now + _RESTAT_SECONDS)
             self._soon()
+        return True
+
+    def _keep_recent(self, bank, key, value):
+        bank[key] = value
+        bank.move_to_end(key)
+        while len(bank) > _MAX_VISIBLE:
+            bank.popitem(last=False)
+
+    def _hint(self, target, message, notify=False):
+        if target:
+            self._keep_recent(self._hints, (target["slot"], target["signature"]),
+                              (time.monotonic() + _MANUAL_COOLDOWN, message))
+            self._soon()
+        if notify:
+            self.actionMessage.emit(message)
+
+    def _provider_available(self):
+        token = self._token
+        if not token:
+            return False
+        fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        return time.monotonic() >= self._provider_retry.get(fingerprint, 0)
+
+    @Slot(str, "QVariantMap", result=bool)
+    def manualRefreshTarget(self, path, query):
+        """Explicit selection: recheck only this exact local/remote episode."""
+        target = self._target(path, query)
+        if self._stop.is_set() or self._settings.get("firstRun") or not target or not remote_key(target["info"]):
+            self._hint(target, "No exact subtitle target to recheck")
+            return False
+        if self._watched(target):
+            self._hint(target, "Watched episodes are not checked")
+            return False
+        if not target["path"] and not self._provider_available():
+            self._hint(target, "SubSource is unavailable or cooling down" if self._token else "SubSource API key is not configured")
+            return False
+        now = time.monotonic()
+        manual_key = target["online_id"] or (target["slot"], target["signature"])
+        pending = self._jobs.get(self._pending.get(target["slot"]))
+        if pending and (pending["signature"] != target["signature"] or pending["cancel"].is_set() or pending.get("manual")):
+            self._hint(target, "This subtitle check is already running")
+            return False
+        prior = self._manual_recent.get(manual_key)
+        if prior is not None and now - prior < _MANUAL_COOLDOWN:
+            self._hint(target, "Wait about a minute before checking this title again")
+            return False
+        if pending:
+            # Upgrade an existing queued/active request; completion fills only
+            # source stages which the old automatic request actually skipped.
+            pending["manual_since"] = now
+            pending["manual"] = True
+        elif not self._queue_target(dict(target, manual=True, manual_since=now)):
+            self._hint(target, "Subtitle checker is busy; try again shortly")
+            return False
+        self._keep_recent(self._manual_recent, manual_key, now)
+        self._hint(target, "Rechecking this title")
+        _log("subtitles", f"AR {_label(target['info'])}: manual recheck requested")
+        return True
+
+    def _open_verified_url(self, target, url):
+        if not valid_title_url(url):
+            return False
+        now = time.monotonic()
+        last = self._link_recent.get(url)
+        if last is not None and now - last < 2:
+            return False
+        try:
+            opened = bool(QDesktopServices.openUrl(QUrl(url)))
+        except Exception:
+            opened = False
+        if opened:
+            self._keep_recent(self._link_recent, url, now)
+            _log("subtitles", f"AR {_label(target['info'])}: opened verified SubSource title page")
+        return opened
+
+    @Slot(str, "QVariantMap", result=bool)
+    def openTitleTarget(self, path, query):
+        """Explicit middle click, never a background browser action."""
+        target = self._target(path, query)
+        if (self._stop.is_set() or self._settings.get("firstRun") or not target or
+                not self._token or not remote_key(target["info"]) or self._watched(target)):
+            return False
+        old = self._jobs.get(self._link_pending)
+        if old and not old["cancel"].is_set() and old["signature"] == target["signature"]:
+            return False
+        if old:
+            old["cancel"].set()
+        self._link_generation += 1
+        self._link_pending = None
+        url = cached_title_url(self._token, target["info"])
+        if valid_title_url(url):
+            return self._open_verified_url(target, url)
+        if not self._provider_available():
+            return False
+        self._serial += 1
+        seq = self._serial
+        job = dict(target, cancel=threading.Event(), link=True, link_generation=self._link_generation)
+        self._jobs[seq] = job
+        self._link_pending = seq
+        try:
+            self._queue.put_nowait((seq, job))
+        except Full:
+            self._jobs.pop(seq, None)
+            self._link_pending = None
+            return False
+        _log("subtitles", f"AR {_label(target['info'])}: exact SubSource page requested")
+        return True
+
+    def _inspect_link(self, target, token):
+        """Resolve only title/season identity, not a subtitle listing."""
+        if not self._job_active(target) or not token or token != self._token:
+            return ""
+        info = target["info"]
+        url = cached_title_url(token, info)
+        if valid_title_url(url):
+            return url
+        fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with self._network_lock:
+            if not self._job_active(target) or token != self._token:
+                return ""
+            url = cached_title_url(token, info)
+            if valid_title_url(url):
+                return url
+            now = time.monotonic()
+            if now < self._provider_retry.get(fingerprint, 0):
+                return ""
+            delay = max(0, _PROVIDER_GAP - (now - self._last_provider))
+            if self._stop.wait(delay) or not self._job_active(target) or token != self._token:
+                return ""
+            failure = ""
+
+            def unavailable(reason=None):
+                nonlocal failure
+                failure = reason if isinstance(reason, str) and reason in _PROVIDER_ERRORS else "provider"
+
+            try:
+                url = resolve_title_url(token, info, on_unavailable=unavailable)
+            except Exception:
+                url, failure = "", "provider"
+            self._last_provider = time.monotonic()
+            if failure and failure != "not-reachable":
+                if len(self._provider_retry) >= 8:
+                    self._provider_retry.clear()
+                self._provider_retry[fingerprint] = self._last_provider + _FAILURE_COOLDOWN
+            if failure:
+                _log("subtitles", f"AR {_label(info)}: page lookup failed ({_PROVIDER_ERRORS.get(failure, 'check unavailable')})", "warn")
+            return url if self._job_active(target) and valid_title_url(url) else ""
 
     @Slot(str)
     def refresh(self, path):
@@ -500,6 +689,10 @@ class ArabicSubtitleStatus(QObject):
             return None
         path, info, release = target["path"], target["info"], target["release"]
         explicit = bool(target["online_id"])
+        manual = bool(target.get("manual"))
+        target["_manual_started"] = manual
+        force_local = manual and not target.get("reuse_local")
+        force_online = manual and not target.get("reuse_online")
         before, ident = None, ""
         local_missing = not path
         local_failed = False
@@ -527,23 +720,30 @@ class ArabicSubtitleStatus(QObject):
 
         online_id = target["online_id"] or ident
         local = self._cache.lookup(ident, "local") if ident else None
+        local_attempt = self._cache.lookup_attempt(ident, "local") if ident else None
         durable = self._cache.lookup(online_id, "online", _PROVIDER)
+        online_attempt = self._cache.lookup_attempt(online_id, "online", _PROVIDER)
         auth = _PROVIDER + ":" + hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
         tried = self._cache.lookup(online_id, "online", auth) if auth else None
         # Read both existing stages even on positive early exits, but never
         # probe/search just to fill an empty tooltip line. A valid definitive
         # record outranks credential-specific uncertainty; otherwise the most
         # recent expired record is historical Unverified evidence.
-        remote = (durable if durable and durable.valid else tried if tried and tried.valid else
-                  max((r for r in (durable, tried) if r is not None), key=lambda r: r.checked_at, default=None))
+        remote = _remote_record(durable, tried)
 
         def summary(state):
-            embedded = ("Error" if local_failed else "Not available" if local_missing else _stage(local))
-            value = _status(state, _stage(remote), embedded, _newest(local, remote, durable, tried))
-            if state == "missing" and remote and remote.valid and remote.state == "no":
-                # The online check time (not a local stat or a render time)
-                # is the basis of the persistent one-hour negative policy.
-                value["retryAt"] = remote.checked_at + ONLINE_NEGATIVE_TTL
+            local_view = _latest_stage(local, local_attempt)
+            embedded = ("Error" if local_failed else "Not available" if local_missing else
+                        _confirmed_label(local_view, local_attempt))
+            remote_label = _confirmed_label(remote, online_attempt)
+            value = _status(state, remote_label, embedded,
+                            _newest(local, remote, durable, tried, local_attempt, online_attempt))
+            if (state != "available" and durable and durable.state == "no" and
+                    (local_missing or (local and local.state == "no"))):
+                # Retain an earlier verified hourly due time even if the
+                # manual check was unable to reconfirm it. Actual definitive
+                # results (not failed rechecks) set the one-hour policy.
+                value["retryAt"] = durable.checked_at + ONLINE_NEGATIVE_TTL
             return value
 
         def verified(value):
@@ -559,12 +759,12 @@ class ArabicSubtitleStatus(QObject):
             self._log_once(ident, ("local", local.checked_at), f"AR {label}: embedded {local.state} (cache)")
         if durable and durable.valid:
             self._log_once(online_id, ("online", durable.checked_at), f"AR {label}: SubSource {durable.state} (cache)")
-        if local and local.valid and local.state == "yes":
+        if not manual and local and local.valid and local.state == "yes":
             return verified(summary("available"))
         # Online evidence remains exact episode evidence even before any release is downloaded.
-        if remote and remote.valid and remote.state == "yes":
+        if not manual and remote and remote.valid and remote.state == "yes":
             return verified(summary("available"))
-        if ident and (not local or not local.valid):
+        if ident and (force_local or not local or not local.valid):
             if not self._job_active(target):
                 return None
             try:
@@ -576,15 +776,22 @@ class ArabicSubtitleStatus(QObject):
             if not unchanged():
                 return _status("unknown", _stage(remote) if explicit else "Not checked",
                                "Unverified", _newest(remote, durable, tried) if explicit else 0)
-            local = self._cache.put(ident, "local", state if state in ("yes", "no", "error") else "unknown",
-                                    reason="local-probe" if state == "error" else "")
-            self._log_once(ident, ("local", local.checked_at), f"AR {label}: embedded {local.state}")
-        if local and local.state == "yes":
+            state = state if state in ("yes", "no", "error") else "unknown"
+            target["_local_attempted"] = True
+            if manual and local and local.state in ("yes", "no") and state in ("unknown", "error"):
+                local_attempt = self._cache.put_attempt(ident, "local", state,
+                                                        reason="local-probe" if state == "error" else "")
+                self._log_once(ident, ("manual-local", local_attempt.checked_at),
+                               f"AR {label}: embedded recheck {state}; previous verified evidence retained")
+            else:
+                local = self._cache.put(ident, "local", state, reason="local-probe" if state == "error" else "")
+                self._log_once(ident, ("local", local.checked_at), f"AR {label}: embedded {local.state}")
+        if not manual and local and local.state == "yes":
             return verified(summary("available"))
 
-        if tried and tried.valid and remote is tried:
+        if not force_online and tried and tried.valid and remote is tried:
             self._log_once(online_id, ("backoff", tried.checked_at), f"AR {label}: SubSource {tried.state} (cached retry backoff)")
-        elif not remote or not remote.valid:
+        elif force_online or not remote or not remote.valid:
             # Visible rows and the hourly refresh may share one exact online
             # episode across different local paths. Recheck and publish under
             # the provider lock so a concurrent worker cannot repeat a request.
@@ -593,9 +800,15 @@ class ArabicSubtitleStatus(QObject):
                     return None
                 durable = self._cache.lookup(online_id, "online", _PROVIDER)
                 tried = self._cache.lookup(online_id, "online", auth) if auth else None
-                fresh = durable if durable and durable.valid else tried if tried and tried.valid else None
-                if fresh:
+                online_attempt = self._cache.lookup_attempt(online_id, "online", _PROVIDER)
+                recent = self._online_recent.get((online_id, auth))
+                coalesced = bool(force_online and recent is not None and recent >= target.get("manual_since", float("inf")))
+                current_record = _remote_record(durable, tried)
+                fresh = current_record if current_record and current_record.valid else None
+                if fresh and (not force_online or coalesced):
                     remote = fresh
+                    if coalesced:
+                        target["_online_attempted"] = True
                 else:
                     # Explicit remote identity cannot imply compatibility with a guessed release.
                     hourly = target.get("hourly")
@@ -604,22 +817,36 @@ class ArabicSubtitleStatus(QObject):
                         still_current=lambda: self._job_active(target))
                     if not self._job_active(target):
                         return None
-                    if hourly and not attempted:
+                    if hourly and not manual and not attempted:
                         # No new evidence: do not forget this due negative just
                         # because the provider/credential became unavailable
                         # while the background job was queued.
                         return None
                     if attempted and not self._stop.is_set():
+                        target["_online_attempted"] = True
+                        self._keep_recent(self._online_recent, (online_id, auth), time.monotonic())
                         if not unchanged():
                             return _status("unknown", "Unverified" if explicit else "Not checked",
                                            "Unverified", _newest(remote, durable, tried) if explicit else 0)
-                        remote = self._cache.put(online_id, "online", state,
-                                                 auth if state in ("unknown", "error") else _PROVIDER,
-                                                 reason=failure)
-        local_no = local is not None and local.state == "no"
-        local_failed = local_failed or (local is not None and local.state == "error")
+                        if state in ("unknown", "error"):
+                            tried = self._cache.put(online_id, "online", state, auth, reason=failure)
+                            if manual and durable and durable.state in ("yes", "no"):
+                                online_attempt = self._cache.put_attempt(online_id, "online", state, _PROVIDER,
+                                                                         reason=failure)
+                            # An earlier confirmed positive survives transient trouble.
+                            remote = durable if durable and durable.valid and durable.state == "yes" else tried
+                        else:
+                            durable = self._cache.put(online_id, "online", state, _PROVIDER)
+                            remote = durable
+                    elif manual:
+                        target["_online_skipped"] = True
+                        remote = current_record
+        local_view = _latest_stage(local, local_attempt)
+        local_no = local_view is not None and local_view.state == "no"
+        local_failed = local_failed or (local_view is not None and local_view.state == "error")
         remote_failed = remote is not None and remote.valid and remote.state == "error"
-        if remote and remote.valid and remote.state == "yes":
+        if ((local and local.valid and local.state == "yes") or
+                (remote and remote.valid and remote.state == "yes")):
             state = "available"
         elif remote_failed:
             state = "error"
@@ -643,11 +870,13 @@ class ArabicSubtitleStatus(QObject):
             try:
                 # Membership is an immutable snapshot published on the GUI
                 # thread; do not access the ShowInfo QObject from a worker.
-                result = self._inspect(target, token) if self._job_active(target) else None
+                result = (self._inspect_link(target, token) if target.get("link") else
+                          self._inspect(target, token)) if self._job_active(target) else None
             except Exception:
                 # No credential, file data or provider payload is logged in errors.
-                result = _status("error", subsource="Unverified" if target["path"] else "Error",
-                                 embedded="Unverified" if target["path"] else "Not available")
+                result = "" if target.get("link") else _status(
+                    "error", subsource="Unverified" if target["path"] else "Error",
+                    embedded="Unverified" if target["path"] else "Not available")
             if not self._stop.is_set():
                 try:
                     self.resultReady.emit((seq, target, credential_rev, result))
@@ -659,6 +888,19 @@ class ArabicSubtitleStatus(QObject):
         seq, target, credential_rev, status = result
         slot = target["slot"]
         self._jobs.pop(seq, None)
+        if target.get("link"):
+            if self._link_pending != seq:
+                return
+            self._link_pending = None
+            actual = self._target(target["source"], target["query"])
+            if (self._stop.is_set() or not self._job_active(target) or self._watched(target) or
+                    credential_rev != self._credential_rev or target["link_generation"] != self._link_generation or
+                    not actual or actual["signature"] != target["signature"]):
+                return
+            if not status or not self._open_verified_url(actual, status):
+                _log("subtitles", f"AR {_label(actual['info'])}: no verified SubSource page opened", "warn")
+                self.actionMessage.emit("No verified SubSource title page could be opened for this item.")
+            return
         if self._stop.is_set() or self._pending.get(slot) != seq:
             return
         del self._pending[slot]
@@ -674,6 +916,28 @@ class ArabicSubtitleStatus(QObject):
             self._remember(slot, status, target["signature"], due)
             identity = target["online_id"] or remote_key(target["info"])
             self._log_once(identity, "status", f"AR {_label(target['info'])}: {status['state']}")
+            if target.get("manual"):
+                # A click during an automatic operation shares stages that
+                # actually ran; only queue any skipped stage, not another
+                # complete duplicate request. Watch/current guards run again.
+                local_done = bool(target.get("_local_attempted") or target.get("reuse_local"))
+                online_done = bool(target.get("_online_attempted") or target.get("reuse_online"))
+                needs_followup = (not target.get("_manual_started") and
+                                  ((actual["path"] and not local_done) or
+                                   (self._provider_available() and not online_done)))
+                if needs_followup:
+                    queued = self._queue_target(dict(actual, manual=True,
+                        manual_since=target["manual_since"], reuse_local=local_done, reuse_online=online_done))
+                    if queued:
+                        self._hint(actual, "Rechecking this title")
+                    else:
+                        self._hint(actual, "Subtitle checker is busy; try again shortly")
+                else:
+                    note = ("Recheck complete" if online_done else
+                            "Embedded rechecked; SubSource unavailable" if local_done else
+                            "No new check; SubSource unavailable or cooling down")
+                    self._hint(actual, note)
+                    _log("subtitles", f"AR {_label(actual['info'])}: {note.lower()}")
         else:
             self._entries.pop(slot, None)
         # Refill the bounded queue as visible cards receive results, rather than wait a minute.
@@ -689,7 +953,11 @@ class ArabicSubtitleStatus(QObject):
         for job in self._jobs.values():
             job["cancel"].set()
         self._jobs.clear()
+        self._link_pending = None
         self._watch_known.clear()
+        self._manual_recent.clear()
+        self._hints.clear()
+        self._link_recent.clear()
         self._notify.stop()
         # Abandon queued work (no downloads or blocked application exit).
         while True:

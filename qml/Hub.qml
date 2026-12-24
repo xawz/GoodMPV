@@ -327,26 +327,42 @@ Rectangle {
                 MouseArea { id: upM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: updates.show(false)
                     ToolTip.visible: containsMouse; ToolTip.delay: 500; ToolTip.text: "See what’s new and update" }
             }
-            // scan status / manual rescan
+            // Automatic local-library scan status, not a refresh button.
             Rectangle {
                 id: pill
+                objectName: "librarySyncStatus"
+                readonly property string statusState: typeof library.scanState !== "undefined" ? String(library.scanState) : (library.scanning ? "scanning" : "idle")
+                readonly property string statusText: typeof library.scanState !== "undefined" || library.scanning ? (library.scanText || "Library status unavailable") : "Library status unavailable"
+                readonly property bool busy: statusState === "scanning"
+                readonly property bool ready: statusState === "ready"
+                readonly property bool failed: statusState === "offline" || statusState === "error"
                 height: 30; radius: 15
-                color: pillM.containsMouse && !library.scanning ? "#22222A" : "#1A1A20"; border.color: "#26262E"
-                width: Math.min(top.width - 40, 24 + 14 + 8 + scanLabel.implicitWidth + (library.scanning ? 0 : 8 + 13))
+                color: "#1A1A20"; border.color: "#26262E"
+                width: Math.min(Math.max(0, top.width - 40), 24 + 14 + 8 + scanLabel.implicitWidth)
+                Accessible.role: Accessible.StaticText
+                Accessible.name: statusText
                 Row {
                     id: pillRow; anchors.centerIn: parent; spacing: 8
                     Image {
+                        objectName: "librarySyncStatusIcon"
                         anchors.verticalCenter: parent.verticalCenter
-                        source: library.scanning ? "icons/spinner.svg" : "icons/check_green.svg"; width: 14; height: 14; sourceSize: Qt.size(Math.ceil(14 * hub.zk), Math.ceil(14 * hub.zk))
-                        RotationAnimation on rotation { running: library.scanning; from: 0; to: 360; loops: Animation.Infinite; duration: 900 }
+                        source: pill.busy ? "icons/spinner.svg" : pill.ready ? "icons/check_green.svg" : pill.failed ? "icons/close_red.svg" : "icons/clock.svg"
+                        width: 14; height: 14; sourceSize: Qt.size(Math.ceil(14 * hub.zk), Math.ceil(14 * hub.zk))
+                        RotationAnimation on rotation { running: pill.busy; from: 0; to: 360; loops: Animation.Infinite; duration: 900 }
                         onSourceChanged: rotation = 0
                     }
-                    Text { id: scanLabel; width: Math.max(0, pill.width - 24 - 14 - 8 - (library.scanning ? 0 : 8 + 13)); elide: Text.ElideRight; text: library.scanText; color: "#C8C8D0"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
-                    Image { visible: !library.scanning; source: "icons/refresh.svg"; width: 13; height: 13; sourceSize: Qt.size(Math.ceil(26 * hub.zk), Math.ceil(26 * hub.zk)); opacity: 0.7; anchors.verticalCenter: parent.verticalCenter }
+                    Text {
+                        id: scanLabel
+                        objectName: "librarySyncStatusLabel"
+                        width: Math.max(0, pill.width - 24 - 14 - 8); elide: Text.ElideRight
+                        text: pill.statusText; color: pill.failed ? "#FF9E9E" : "#C8C8D0"; font.pixelSize: 12
+                        anchors.verticalCenter: parent.verticalCenter
+                    }
                 }
-                MouseArea { id: pillM; anchors.fill: parent; hoverEnabled: true; cursorShape: library.scanning ? Qt.ArrowCursor : Qt.PointingHandCursor
-                    onClicked: if (!library.scanning) library.rescan()
-                    ToolTip.visible: containsMouse && !library.scanning; ToolTip.text: "Scan the library folder again"; ToolTip.delay: 500 }
+                HoverHandler { id: scanStatusHover }
+                ToolTip.visible: scanStatusHover.hovered && scanLabel.truncated
+                ToolTip.text: statusText
+                ToolTip.delay: 600
             }
             // search
             TextField {
@@ -396,8 +412,43 @@ Rectangle {
     Timer { interval: 60000; repeat: true; running: hub.visible; onTriggered: hub.arPulse++ }
     // Refill visible targets as the bounded provider queue completes; requests
     // are deduplicated by the controller, including checking and fresh results.
-    Connections { target: typeof arStatus === "undefined" ? null : arStatus
+    Connections {
+        target: typeof arStatus === "undefined" ? null : arStatus
+        ignoreUnknownSignals: true
         function onChanged() { if (hub.visible) hub.arPulse++ }
+        function onActionMessage(message) { if (hub.visible && message) hub.toast(String(message)) }
+    }
+
+    // Only created My List badge items register here. The top-level middle-button
+    // shortcut uses the actual (scaled, clipped) icon hit region to let that
+    // one click reach the badge, without changing other mouse shortcuts.
+    property var arBadgeItems: []
+    function registerArBadge(item) {
+        if (item && arBadgeItems.indexOf(item) < 0) arBadgeItems.push(item)
+    }
+    function unregisterArBadge(item) {
+        var i = arBadgeItems.indexOf(item)
+        if (i >= 0) arBadgeItems.splice(i, 1)
+    }
+    function arBadgeAt(point) {
+        if (!hub.visible || !point || point.x < 0 || point.y < 0 || point.x >= hub.width || point.y >= hub.height) return false
+        for (var i = arBadgeItems.length - 1; i >= 0; i--) {
+            var b = arBadgeItems[i]
+            if (!b || !b.visible || !b.enabled) continue
+            var p = b.mapFromItem(hub, point.x, point.y)
+            if (p.x < 0 || p.y < 0 || p.x >= b.width || p.y >= b.height) continue
+            var clipped = false, owner = b.parent
+            while (owner && owner !== hub) {
+                if (!owner.visible) { clipped = true; break }
+                if (owner.clip) {
+                    var q = owner.mapFromItem(hub, point.x, point.y)
+                    if (q.x < 0 || q.y < 0 || q.x >= owner.width || q.y >= owner.height) { clipped = true; break }
+                }
+                owner = owner.parent
+            }
+            if (!clipped && owner === hub) return true
+        }
+        return false
     }
 
     function arOnScreen(item, showPage) {
@@ -422,7 +473,7 @@ Rectangle {
         return p.x >= 0 && p.y >= 0 && p.x < badge.width && p.y < badge.height
     }
 
-    // Informational badge; it never handles a click or intercepts card playback.
+    // Exact-episode SubSource badge: left refreshes this target; middle opens its verified title page.
     component ArBadge: Item {
         id: ab
         objectName: "libraryArBadge"
@@ -440,6 +491,10 @@ Rectangle {
         }
         readonly property string badgeState: statusInfo.state || "unknown"
         readonly property double checked: statusInfo.checked || 0
+        readonly property bool refreshing: statusInfo.refreshing === true || badgeState === "checking"
+        readonly property string refreshHint: String(statusInfo.refreshHint || "")
+        readonly property bool canOpenTitle: statusInfo.canOpenTitle === true
+        readonly property string targetIdentity: JSON.stringify([path, query || ({})])
         // Use the actual SubSource artwork in its native colors; only the state
         // treatment changes. Neutral/unverified must not imply a confirmed miss.
         readonly property url iconSource: Qt.resolvedUrl("icons/subsource_logo.png")
@@ -478,23 +533,56 @@ Rectangle {
                 lines = ["SubSource: Not checked", "Embedded: Not checked", "Last checked: Never"]
             return episodeId + "\n" + lines.join("\n")
         }
-        readonly property bool isHovered: badgeHover.hovered || hoveredByCard
-        width: 26; height: 26  // transparent hover/keyboard hit area, no background or border
+        readonly property string actionHint: !hasTarget ? "No exact episode selected." :
+            "Left click: Refresh" + (refreshing ? " (checking now)" : "") +
+            "\n" + (statusInfo.canOpenTitle === false ? "Middle click: SubSource title page unavailable" : "Middle click: Open verified SubSource title page") +
+            (refreshHint !== "" ? "\n" + refreshHint : "")
+        readonly property bool pointerHovered: badgeHover.hovered || badgeActions.containsMouse
+        readonly property bool isHovered: pointerHovered || hoveredByCard
+        width: 26; height: 26  // transparent mouse/keyboard hit area, no background or border
         activeFocusOnTab: requestInView && visible
-        Accessible.role: Accessible.StaticText
+        Accessible.role: Accessible.Button
         Accessible.name: "Arabic subtitles: " + statusLabel
-        Accessible.description: tip
+        Accessible.description: tip + "\n" + actionHint
+        Accessible.onPressAction: ab.refreshTarget()
         ToolTip.visible: requestInView && visible && (isHovered || activeFocus)
         ToolTip.delay: 500
-        ToolTip.text: tip
+        ToolTip.text: tip + "\n\n" + actionHint
         HoverHandler { id: badgeHover }
+        function refreshTarget() {
+            if (!visible || !hasTarget) { hub.toast("No exact episode selected."); return }
+            if (typeof arStatus === "undefined" || typeof arStatus.manualRefreshTarget !== "function") {
+                hub.toast("Subtitle refresh is unavailable."); return
+            }
+            if (arStatus.manualRefreshTarget(path, query)) {
+                hub.toast("Subtitle refresh queued: " + episodeId)
+            } else {
+                var status = arStatus.badgeTarget(path, query) || ({})
+                hub.toast(String(status.refreshHint || (ab.refreshing ? "Subtitle check already running." : "Subtitle refresh is unavailable right now.")))
+            }
+        }
+        function openTitlePage() {
+            if (!visible || !hasTarget) { hub.toast("No exact episode selected."); return }
+            if (typeof arStatus === "undefined" || typeof arStatus.openTitleTarget !== "function" ||
+                    !arStatus.openTitleTarget(path, query))
+                hub.toast("No verified SubSource title page for this episode yet.")
+        }
+        Keys.onPressed: (e) => {
+            if (e.key !== Qt.Key_Return && e.key !== Qt.Key_Enter && e.key !== Qt.Key_Space) return
+            if (e.modifiers !== Qt.NoModifier && e.modifiers !== Qt.ShiftModifier) return
+            e.accepted = true
+            if (e.isAutoRepeat) return
+            if (e.modifiers === Qt.ShiftModifier) ab.openTitlePage()
+            else ab.refreshTarget()
+        }
         function check() {
             if (requestInView && visible && hasTarget && typeof arStatus !== "undefined") arStatus.requestTarget(path, query)
         }
         function queueCheck() {
             if (requestInView && visible && hasTarget) Qt.callLater(check)
         }
-        Component.onCompleted: queueCheck()
+        Component.onCompleted: { hub.registerArBadge(ab); queueCheck() }
+        Component.onDestruction: if (hub) hub.unregisterArBadge(ab)
         onPathChanged: queueCheck()
         onQueryChanged: queueCheck()
         onHasTargetChanged: queueCheck()
@@ -513,6 +601,36 @@ Rectangle {
                 saturation: -1
                 colorization: ab.iconTreatment === "red" ? 1 : 0
                 colorizationColor: "#FF7474"
+            }
+        }
+        MouseArea {
+            id: badgeActions
+            objectName: "librarySubSourceActionArea"
+            anchors.fill: parent
+            hoverEnabled: true
+            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+            cursorShape: ab.hasTarget ? Qt.PointingHandCursor : Qt.ArrowCursor
+            property string pressedIdentity: ""
+            property int pressedButton: Qt.NoButton
+            property real pressX: 0
+            property real pressY: 0
+            property bool moved: false
+            onPressed: (m) => {
+                pressedIdentity = ab.targetIdentity
+                pressedButton = m.button
+                pressX = m.x; pressY = m.y
+                moved = (m.buttons & (Qt.LeftButton | Qt.MiddleButton)) === (Qt.LeftButton | Qt.MiddleButton)
+                m.accepted = true
+            }
+            onPositionChanged: (m) => {
+                if (pressed && Math.abs(m.x - pressX) + Math.abs(m.y - pressY) >= 6) moved = true
+            }
+            onCanceled: { pressedIdentity = ""; pressedButton = Qt.NoButton; moved = true }
+            onClicked: (m) => {
+                m.accepted = true
+                if (moved || m.button !== pressedButton || pressedIdentity !== ab.targetIdentity) return
+                if (m.button === Qt.LeftButton) ab.refreshTarget()
+                else if (m.button === Qt.MiddleButton) ab.openTitlePage()
             }
         }
     }
@@ -629,7 +747,10 @@ Rectangle {
             objectName: "libraryShelfArt"
             width: 140; height: 210; radius: 8; clip: true; color: "#1C1C22"
             border.color: kc.searchResult && kc.activeFocus ? hub.accent : "transparent"
-            y: kcM.containsMouse ? -3 : 0
+            // Keep this card's badge over the whole-card MouseArea. The rest of
+            // the artwork remains transparent to pointer presses.
+            z: kc.arEligible ? 1 : 0
+            y: kcM.containsMouse || (shelfBadgeSlot.item && shelfBadgeSlot.item.pointerHovered) ? -3 : 0
             Behavior on y { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
             Text { visible: !kc.local && kimg.status !== Image.Ready; anchors.fill: parent; anchors.margins: 12; text: kc.card.title || ""
                 color: "#C8C8D0"; font.pixelSize: 15; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; maximumLineCount: 4; elide: Text.ElideRight }
@@ -1626,7 +1747,7 @@ Rectangle {
                         objectName: "libraryEpisodeRow"
                         y: sepOn ? 34 : 0
                         width: listCol.width; height: 92 + (rightBox.stacked ? rightBox.height + 8 : 0); radius: 12
-                        color: rowM.containsMouse || binM.containsMouse ? "#1C1C22" : "transparent"
+                        color: rowM.containsMouse || binM.containsMouse || (episodeBadgeSlot.item && episodeBadgeSlot.item.pointerHovered) ? "#1C1C22" : "transparent"
                         readonly property bool sk: modelData.simkl === true
                         readonly property bool watched: modelData.watched === true
                         readonly property string arPath: modelData.arPath || (episodeBody.sk ? "" : (modelData.path || ""))
@@ -1661,6 +1782,7 @@ Rectangle {
                             Image { visible: !modelData.watched && parent.parent.sk && stImg.status !== Image.Ready; anchors.centerIn: parent; source: modelData.missing ? "icons/folder_missing.svg" : "icons/clock.svg"; width: 22; height: 22; sourceSize: Qt.size(Math.ceil(22 * hub.zk), Math.ceil(22 * hub.zk))
                                 opacity: showFlick.remote && modelData.missing ? 0.55 : 1 }
                             Loader {
+                                id: episodeBadgeSlot
                                 objectName: "libraryMyListEpisodeBadgeSlot"
                                 active: hub.myListDetail && hub.page === "show" && !episodeBody.watched
                                 anchors { left: parent.left; bottom: parent.bottom; margins: 5 }
@@ -1897,6 +2019,6 @@ Rectangle {
     FolderDialog {
         id: libDlg
         title: "Choose your library folder"
-        onAccepted: { settings.set("libPath", decodeURIComponent(String(selectedFolder).replace(/^file:\/{3}/, "")).replace(/\//g, "\\")); library.scan() }
+        onAccepted: { settings.set("libPath", decodeURIComponent(String(selectedFolder).replace(/^file:\/{3}/, "")).replace(/\//g, "\\")) }
     }
 }

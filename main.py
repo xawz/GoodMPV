@@ -82,6 +82,10 @@ def _selftest(engine, out_dir):
         state["overlay"] = {"qtVisible": root.isVisible(), "win32Visible": bool(u.IsWindowVisible(wintypes.HWND(oh))), "rect": wr(oh),
                             "iconic": bool(u.IsIconic(wintypes.HWND(oh))), "owner": u.GetWindow(wintypes.HWND(oh), 4) == hh}
         state["host"] = {"rect": wr(hh), "state": int(player.HOST.windowState().value) if hasattr(player.HOST.windowState(), "value") else str(player.HOST.windowState())}
+        if os.environ.get("GOODMPV_LIBRARY_TEST"):        # isolated selftest only
+            lib = engine.rootContext().contextProperty("library")
+            state["library"] = {"state": lib.scanState, "scanning": lib.scanning,
+                                "count": len(lib._byPath)}
         if os.environ.get("GOODMPV_TASKBAR_TEST"):        # isolated selftest only
             from goodmpv.native_taskbar import taskbar_properties
             state["taskbar"] = {"host": taskbar_properties(hh), "overlay": taskbar_properties(oh)}
@@ -401,11 +405,12 @@ def main():
     from goodmpv.idle import IdleTrim
     app._idleTrim = IdleTrim(app, lambda: item0 is not None and not item0._idle())
     library.playing = lambda: item0 is not None and not item0._idle()
-    cached = library.loadCache()
-    if settings.get("autoScan") or not cached:
-        library.scan()
+    library.loadCache()
     from goodmpv.autosync import AutoSync
     app._autoSync = AutoSync(app, settings, library, simkl, mal, library.playing, lambda: not host._min())
+    # Startup always checks the configured folder, even if the ongoing
+    # filesystem watcher is disabled. The cached library is visible meanwhile.
+    library.scan()
     # Watch together never joins by itself: you join a room when you want to.
     if os.environ.get("GOODMPV_SELFTEST"):
         _selftest(engine, os.environ["GOODMPV_SELFTEST"])

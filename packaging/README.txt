@@ -17,11 +17,15 @@ expandable. Supported RAR and 7z subtitle downloads can be opened.
 Library search defaults to local files. Choose Simkl to search its online catalog
 of TV shows, movies and anime using your configured Simkl client ID.
 Signing in is not required for catalog browsing, but it is for account actions.
+The Library checks your folder on startup and keeps account lists current with
+rate-limited background checks. Unavailable drives retain the cached Library.
 
 My List's SubSource icon shows Arabic subtitle availability for the exact next
 episode and individual unwatched episodes. Hover for SubSource, embedded
 subtitle status and last checked time. An online listing does not guarantee
 compatibility with your release.
+Left-click a SubSource icon to recheck that exact episode; middle-click opens
+its verified SubSource title or season page when available.
 
 You can optionally enable the IMDb ratings fallback for personal,
 non-commercial use only in Settings > Library > Ratings. It downloads roughly

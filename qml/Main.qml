@@ -1439,6 +1439,15 @@ ApplicationWindow {
         acceptedButtons: Qt.BackButton | Qt.ForwardButton | Qt.MiddleButton
         enabled: !win.keyCapture                      // Settings is waiting for a key: let it have the button
         onPressed: (m) => {
+            // The global middle-mouse shortcut must not steal the SubSource
+            // badge's explicit open-title action. Only its visible hit area
+            // owns middle click; the rest of the Library keeps normal bindings.
+            if (m.button === Qt.MiddleButton && hub.visible && !win.settingsOpen && !win.consoleOpen
+                    && win.openMenu === "" && !welcome.shown
+                    && hub.arBadgeAt(hub.mapFromItem(win.contentItem, m.x, m.y))) {
+                m.accepted = false
+                return
+            }
             var n = m.button === Qt.BackButton ? "MouseBack" : m.button === Qt.ForwardButton ? "MouseForward" : "MouseMiddle"
             var a = win.keymap[n]
             if (!a || a === "kZoom") { m.accepted = false; return }

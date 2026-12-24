@@ -21,6 +21,8 @@ import urllib.request
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from .anilist import Matcher, NotAsked, Offline, key
+from .autosync import ReadBackoff, retry_after
+from .console import log as _log
 
 API = os.environ.get("GOODMPV_MAL_API", "https://api.myanimelist.net/v2")
 AUTH = os.environ.get("GOODMPV_MAL_AUTH", "https://myanimelist.net/v1/oauth2")
@@ -34,9 +36,9 @@ SIGN_IN_AGAIN = "Sign in to MyAnimeList again in Settings → Accounts"
 
 
 class MalError(Exception):
-    def __init__(self, msg, status=0, code=""):
+    def __init__(self, msg, status=0, code="", retry=0):
         super().__init__(msg)
-        self.status, self.code = status, code
+        self.status, self.code, self.retry_after = status, code, retry
 
 
 def _http(method, url, token="", form=None, timeout=20):
@@ -56,7 +58,7 @@ def _http(method, url, token="", form=None, timeout=20):
             err = {}
         err = err if isinstance(err, dict) else {}
         raise MalError(str(err.get("message") or err.get("error_description") or err.get("hint") or err.get("error") or f"MyAnimeList answered {e.code}"),
-                       e.code, str(err.get("error") or "")) from None
+                       e.code, str(err.get("error") or ""), retry_after(e.headers)) from None
     except (urllib.error.URLError, OSError) as e:
         raise MalError(f"Can't reach MyAnimeList ({getattr(e, 'reason', e)})") from None
     try:
@@ -154,6 +156,8 @@ class _Catcher(http.server.BaseHTTPRequestHandler):
 
 class Mal(QObject):
     changed = Signal()           # account and list
+    readFinished = Signal()
+    READ_PERIOD, READ_GAP = 15 * 60, 5 * 60
     matched = Signal()           # a file was matched
     statusChanged = Signal()
     handBack = Signal(object)    # a watched film that turned out not to be anime: Simkl's job
@@ -166,6 +170,8 @@ class Mal(QObject):
         self.matcher = Matcher(settings.folder)
         self._state, self._msg, self._server, self._try = "idle", "", None, 0
         self._status = self._statusText = ""
+        self._readGate = ReadBackoff(os.path.join(settings.folder, "mal_read_retry.json"))
+        self._readError = ""
         self._entries = {}           # id -> entry as MyAnimeList last said
         self.entries = {}            # the same with what's still waiting to be sent on top
         self._seen = {}
@@ -195,12 +201,9 @@ class Mal(QObject):
         self._retry = QTimer(self, interval=5 * 60 * 1000)
         self._retry.timeout.connect(self.flush)
         self._retry.start()
-        self._hour = QTimer(self, interval=60 * 60 * 1000)
-        self._hour.timeout.connect(self.pull)
-        self._hour.start()
         self._tickT = QTimer(self, interval=400, singleShot=True)
         self._tickT.timeout.connect(self._tickAll)
-        QTimer.singleShot(4500, self.refresh)
+        QTimer.singleShot(4500, self.flush)       # existing pending tracking writes only; AutoSync owns list reads
 
     # ------------------------------------------------------------ files in the data folder
     def _read(self, name, empty):
@@ -264,9 +267,10 @@ class Mal(QObject):
 
     def _syncLineP(self):
         if not self._at:
-            return ""
+            return self._readError
         eps = sum(e["count"] for e in self.entries.values())
-        return f"Last synced {time.strftime('%H:%M', time.localtime(self._at))} · {len(self.entries)} anime, {eps} episodes"
+        line = f"Last synced {time.strftime('%H:%M', time.localtime(self._at))} · {len(self.entries)} anime, {eps} episodes"
+        return " · ".join(x for x in (self._readError, line) if x)
     syncLine = Property(str, _syncLineP, notify=changed)
 
     # ------------------------------------------------------------ signing in
@@ -392,6 +396,11 @@ class Mal(QObject):
 
     def _onSetting(self, k, v):
         if k in ("malToken", "malUser", "malClient", "malOn"):
+            # Token renewal for this same sign-in should not invalidate a
+            # successful in-flight read; account generation still guards it.
+            if k != "malToken" or (not self._pulling and (not self._readGate.failures or self._readGate.reason == "Sign-in needs attention")):
+                self._readGate.reset()
+                self._readError = ""
             self.changed.emit()
 
     def _call(self, method, path, form=None):
@@ -441,9 +450,34 @@ class Mal(QObject):
         self.changed.emit()
 
     # ------------------------------------------------------------ reading the list
+    def nextAutomaticDelay(self):
+        if not self._active() or not self._signedIn():
+            return None
+        if self._pulling or self._flushing:
+            return 30
+        return self._readGate.next_delay(self.READ_PERIOD)
+
+    def readReconnected(self):
+        self._readGate.reconnected()
+
+    def automaticPull(self):
+        """Read only; pending user-authorized writes keep their own retry timer."""
+        if not self._active() or not self._signedIn():
+            return None
+        if self._flushing:
+            self._pullAfter = True
+            return 30
+        if self._pulling:
+            return 30
+        wait = self._readGate.delay(self.READ_GAP)
+        if wait > 0:
+            return wait
+        self.pull(automatic=True)
+        return self.READ_PERIOD
+
     @Slot()
     def refresh(self):
-        """Send what's waiting, then read the list."""
+        """Explicit account connection: send existing waiting operations, then read the list."""
         if self._expired():
             self._ranOut()
         elif not self._active():
@@ -455,60 +489,79 @@ class Mal(QObject):
             self.pull()
 
     @Slot()
-    def pull(self):
+    def pull(self, automatic=False):
         if not self._active() or not self._signedIn():
             return
         if self._pulling:
-            self._pullAgain = True
+            if not automatic:
+                self._pullAgain = True
+            return
+        if self._readGate.delay(self.READ_GAP if automatic else 0) > 0:
             return
         self._pulling = True
+        self._readGate.begin()
         gen, acct = self._gen, self._acct
+        identity = self._cid(), self._user()
 
         def work():
             out, url = [], "/users/@me/animelist?" + urllib.parse.urlencode({"fields": FIELDS, "limit": 1000, "nsfw": "true"})
             for _ in range(60):
-                r = self._call("GET", url) or {}
-                for x in r.get("data") or []:
+                if acct != self._acct or identity != (self._cid(), self._user()) or not self._active():
+                    raise MalError("Account changed", 0, "changed")
+                r = self._call("GET", url)
+                if not isinstance(r, dict) or not isinstance(r.get("data"), list):
+                    raise MalError("Invalid list response", 0, "schema")
+                for x in r["data"]:
                     if (x.get("node") or {}).get("id"):
                         out.append(entry(x["node"], x.get("list_status")))
                 url = (r.get("paging") or {}).get("next") or ""
                 if not url:
                     break
                 if not url.startswith(API + "/"):                # only ever follow MyAnimeList's own pages
-                    raise MalError("MyAnimeList gave an odd next page")
+                    raise MalError("Invalid next page", 0, "schema")
+            else:
+                raise MalError("Incomplete list response", 0, "schema")
             return out
 
         def done(res):
             self._pulling = False
             again, self._pullAgain = self._pullAgain, False
-            if acct != self._acct:
-                self.pull()
-                return
-            if isinstance(res, Exception):
-                if getattr(res, "status", 0) == 401:
-                    self._ranOut()
-                else:
-                    print("GoodMPV: reading your MyAnimeList failed:", res)
-                return
-            if not self._active():
-                return
-            if gen != self._gen or again:                        # something was sent meanwhile: this list is already old
-                self.pull()
-                return
-            old = self._entries
-            self._entries = {e["mal"]: e for e in res}
-            for i in list(self._holes):                          # removed, or marked finished on the website: forget the holes
-                e, o = self._entries.get(i), old.get(i)
-                if e is None or (e["status"] == "completed" and o and o["status"] != "completed"):
-                    self._holes.pop(i)
-            self._saveHoles()
-            self._at = time.time()
-            self._saveList()
-            if self._status != "ok":
-                self._setStatus("ok", "MyAnimeList is up to date")
-            self._overlay()
-            self.changed.emit()
-            self._tickT.start()
+            try:
+                if acct != self._acct or identity != (self._cid(), self._user()) or not self._active():
+                    return
+                if isinstance(res, Exception):
+                    reason = self._readGate.failed(res)
+                    self._readError = f"{reason} · will retry"
+                    if getattr(res, "status", 0) == 401:
+                        self._ranOut()     # existing expired-token handling
+                    elif not self._flushing and not self._queue:
+                        self._setStatus("error", "MyAnimeList refresh: " + self._readError)
+                    _log("simkl", "MyAnimeList list refresh: " + reason.lower() + "; cached list retained", "warn")
+                    self.changed.emit()
+                    return
+                if gen != self._gen or again:
+                    # A write completed during the pull. Never overwrite newer
+                    # local overlays with an older answer; one explicit re-read.
+                    self.pull()
+                    return
+                self._readGate.success()
+                self._readError = ""
+                old = self._entries
+                self._entries = {e["mal"]: e for e in res}
+                for i in list(self._holes):
+                    e, o = self._entries.get(i), old.get(i)
+                    if e is None or (e["status"] == "completed" and o and o["status"] != "completed"):
+                        self._holes.pop(i)
+                self._saveHoles()
+                self._at = time.time()
+                self._saveList()
+                if not self._flushing and not self._queue:
+                    self._setStatus("ok", "MyAnimeList is up to date")
+                self._overlay()
+                self.changed.emit()
+                self._tickT.start()
+            finally:
+                self.readFinished.emit()
         self._bg(work, done)
 
     def _overlay(self):

@@ -229,7 +229,7 @@ def schema():
         {"id": "library", "label": "Library", "icon": "M3 6h6l2 2h10v11H3z", "groups": [
             _G("Folder", [
                 ["libPath", "path", "Library folder", "The folder your movies, TV shows and anime live in. The hub lists what it finds there.", ""],
-                ["autoScan", "toggle", "Update the library automatically", "New, renamed and deleted files show up by themselves a few seconds later. Files that arrive while you watch something show up when you’re back in the library.", True],
+                ["autoScan", "toggle", "Update the library automatically", "GoodMPV scans the library on startup. Turn this on to also watch for new, renamed and deleted files while the app is open; changes are grouped together to avoid repeated scans.", True],
                 ["posters", "toggle", "Official posters", "Shows each show’s and movie’s official poster. A poster.jpg in the folder always wins.", True],
             ]),
             _G("Ratings", [

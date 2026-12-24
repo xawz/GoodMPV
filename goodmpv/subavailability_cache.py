@@ -146,13 +146,13 @@ class AvailabilityCache:
 
     @staticmethod
     def _stage(stage):
-        if stage not in ("local", "online"):
-            raise ValueError("subtitle availability stage must be local or online")
+        if stage not in ("local", "online", "local-attempt", "online-attempt"):
+            raise ValueError("invalid subtitle availability stage")
         return stage
 
     @staticmethod
     def _provider(stage, provider):
-        return "" if stage == "local" else _digest(str(provider or ""))
+        return "" if stage in ("local", "local-attempt") else _digest(str(provider or ""))
 
     @staticmethod
     def _key(key):
@@ -237,6 +237,18 @@ class AvailabilityCache:
             return _record(stage, row[0], float(row[1]), self._clock()) if row else record
 
         return self._run(write, record)
+
+    def lookup_attempt(self, key, stage, provider=""):
+        """Historical failed/inconclusive manual attempt, separate from evidence."""
+        if stage not in ("local", "online"):
+            raise ValueError("attempt stage must be local or online")
+        return self.lookup(key, stage + "-attempt", provider)
+
+    def put_attempt(self, key, stage, state, provider="", checked_at=None, reason=""):
+        """Retain the real attempt time without replacing a verified stage."""
+        if stage not in ("local", "online") or state not in ("unknown", "error"):
+            raise ValueError("manual attempt must be an inconclusive local/online check")
+        return self.put(key, stage + "-attempt", state, provider, checked_at, reason)
 
     def invalidate(self, key, stage=None, provider=None):
         """Explicit refresh. Omit stage/provider to forget all evidence for a file."""

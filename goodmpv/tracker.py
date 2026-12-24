@@ -206,7 +206,7 @@ class Tracker(QObject):
     def refreshAfterWatching(self):
         """Back in the library after a video: fresh progress from every connected account."""
         self._sk.refreshAfterWatching()
-        self._mal.refresh()
+        self._mal.automaticPull()
 
     # ------------------------------------------------------------ "Pick the right title"
     @Slot(str)

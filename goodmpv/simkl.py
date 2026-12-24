@@ -18,15 +18,18 @@ import urllib.request
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
+from .autosync import ReadBackoff, retry_after
+from .console import log as _log
+
 API = os.environ.get("GOODMPV_SIMKL_API", "https://api.simkl.com")
 APP_NAME, APP_VERSION = "goodmpv", "1.0"
 UA = f"GoodMPV/{APP_VERSION}"
 
 
 class SimklError(Exception):
-    def __init__(self, msg, code="", status=0):
+    def __init__(self, msg, code="", status=0, retry=0):
         super().__init__(msg)
-        self.code, self.status = code, status
+        self.code, self.status, self.retry_after = code, status, retry
 
 
 DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
@@ -60,7 +63,7 @@ def _request(method, path, client_id, token="", body=None, params=None, timeout=
         if not isinstance(err, dict):
             err = {}
         raise SimklError(err.get("error_description") or err.get("message") or err.get("error") or f"HTTP {e.code}",
-                         str(err.get("error") or ""), e.code) from None
+                         str(err.get("error") or ""), e.code, retry_after(e.headers)) from None
     except (urllib.error.URLError, OSError) as e:
         raise SimklError(f"Can't reach Simkl ({getattr(e, 'reason', e)})") from None
     return json.loads(raw) if raw.strip() else None
@@ -241,6 +244,8 @@ def _refresh(client_id, refresh_token):
 
 class Simkl(QObject):
     changed = Signal()
+    readFinished = Signal()
+    READ_PERIOD, READ_GAP = 5 * 60, 60
     toast = Signal(str)
     handOver = Signal(object)          # a job about an anime, while MyAnimeList has the anime (tracker.py)
     _done = Signal(object, object)     # (callback, result) back on the GUI thread
@@ -269,6 +274,11 @@ class Simkl(QObject):
         super().__init__(parent)
         self._st = settings
         self._lib = library
+        self._readGate = ReadBackoff(os.path.join(settings.folder, "simkl_read_retry.json"))
+        self._readError = ""
+        self._syncAt = 0.0
+        self._pulling = self._pullAgain = self._pullAfterFlush = False
+        self.remote = None
         self._pin = ""
         self._pinUrl = ""
         self._pinLink = ""
@@ -292,10 +302,6 @@ class Simkl(QObject):
         library.changed.connect(self._refreshCur)
         settings.valueChanged.connect(self._onSetting)
         QTimer.singleShot(4000, self.flush)
-        self._pullTimer = QTimer(self, interval=60 * 60 * 1000)
-        self._pullTimer.timeout.connect(self.pullWatched)
-        self._pullTimer.start()
-        QTimer.singleShot(6000, self.pullWatched)
         # your list from last time, shown at once; the network is only asked whether it changed
         self.listPath = os.path.join(settings.folder, "simkl_list.json")
         self._seen = ""
@@ -303,9 +309,11 @@ class Simkl(QObject):
             try:
                 with open(self.listPath, encoding="utf-8") as f:
                     c = json.load(f)
-                if c.get("user") == self._user():
+                if c.get("user") == self._user() and isinstance(c.get("items"), list):
                     self._seen = c.get("activity", "")
-                    QTimer.singleShot(0, lambda c=c: self._useRemote(c.get("items") or [], c.get("at", 0)))
+                    identity = self._readIdentity()
+                    QTimer.singleShot(0, lambda c=c: self._useRemote(c["items"], c.get("at", 0))
+                                      if identity == self._readIdentity() and self.remote is None else None)
             except (OSError, ValueError, AttributeError):
                 pass
 
@@ -436,6 +444,11 @@ class Simkl(QObject):
             return                               # offline for a moment: keep polling
         if isinstance(res, dict) and res.get("access_token"):
             self._pollTimer.stop()
+            # An explicit new sign-in must never reuse the preceding account marker.
+            self._seen = ""
+            self.remote = None
+            self._syncAt = 0.0
+            self._syncLine = self._syncCounts = ""
             self._saveTokens(res)
             self._state, self._pin, self._device, self._msg = "idle", "", "", ""
             self.changed.emit()
@@ -471,6 +484,10 @@ class Simkl(QObject):
         self._st.set("simklUser", "")
         self._st.save()
         self._seen = ""
+        self.remote = None
+        self._syncAt = 0.0
+        self._syncLine = self._syncCounts = self._readError = ""
+        self._readGate.reset()
         try:
             os.remove(self.listPath)
         except OSError:
@@ -480,8 +497,18 @@ class Simkl(QObject):
     # ------------------------------------------------------------ tracking
     def _onSetting(self, k, v):
         if k == "malOn" and self.remote is not None and self._connected():      # anime moved to the other account, or back
-            self._useRemote(self.remote, time.time())
+            self._useRemote(self.remote, self._syncAt)
         if k in ("simklToken", "simklUser", "skClient"):
+            # A changed connection can recover from an auth wait, but ordinary
+            # UI/folder events never bypass the provider's retry budget.
+            if k != "simklToken" or not self._readGate.failures or self._readGate.reason == "Sign-in needs attention":
+                self._readGate.reset()
+                self._readError = ""
+            if k in ("simklUser", "skClient") or not self._connected():
+                self._seen = ""
+                self.remote = None
+                self._syncAt = 0.0
+                self._syncLine = self._syncCounts = ""
             self.changed.emit()
             self._identifyCur()
             if self._connected():
@@ -856,47 +883,80 @@ class Simkl(QObject):
     _syncLine = ""
     _syncCounts = ""
 
-    def _syncedP(self): return self._syncLine
+    def _syncedP(self):
+        return " · ".join(x for x in (self._readError, self._syncLine) if x)
     syncLine = Property(str, _syncedP, notify=changed)
+
+    def _readIdentity(self):
+        return self._cid(), self._user(), self._token()
+
+    def nextAutomaticDelay(self):
+        if not self._connected() or not self._cid():
+            return None
+        if self._pulling or self._flushing:
+            return 30
+        return self._readGate.next_delay(self.READ_PERIOD)
+
+    def readReconnected(self):
+        self._readGate.reconnected()
+
+    def automaticPull(self):
+        """Read-only background request; return seconds until next eligible try."""
+        if not self._connected() or not self._cid():
+            return None
+        if self._flushing:
+            self._pullAfterFlush = True
+            return 30
+        if self._pulling:
+            return 30
+        wait = self._readGate.delay(self.READ_GAP)
+        if wait > 0:
+            return wait
+        self.pullWatched(automatic=True)
+        return self.READ_PERIOD
 
     @Slot()
     def refreshAfterWatching(self):
-        """Back in the library after a video: fetch your list again. A watched mark still being
-        sent goes first, so the refresh already includes what you just finished."""
-        if not self._connected() or not self._cid():
-            return
-        print("Back in the library: refreshing from Simkl")
-        if self._flushing or self._queue:
-            self._pullAfterFlush = True
-            self.flush()
-        else:
-            self.pullWatched()
+        """The normal tracking queue handles writes; this is only a list refresh."""
+        self.automaticPull()
 
     _pullAfterFlush = False
     _pullAgain = False
 
     @Slot()
-    def pullWatched(self):
+    def pullWatched(self, automatic=False):
         if not self._connected() or not self._cid():
             return
         if self._pulling:
-            self._pullAgain = True        # asked again while busy: one more pull right after
+            if not automatic:
+                self._pullAgain = True    # an explicit completed mutation may need a newer read
+            return
+        if self._readGate.delay(self.READ_GAP if automatic else 0) > 0:
             return
         self._pulling = True
-        cid, tok = self._cid(), self._token()
+        self._readGate.begin()
+        identity = self._readIdentity()
+        cid, _, tok = identity
 
-        last = self._seen
+        last, have_cache = self._seen, self.remote is not None
 
         def work():
             # a few hundred bytes: when your Simkl list last changed. Same as last time = nothing to download.
             act = _request("GET", "/sync/activities", cid, tok, timeout=15)
+            if not isinstance(act, dict):
+                raise SimklError("Invalid activity response", "schema")
             mark = json.dumps(act, sort_keys=True) if act else ""
-            if mark and mark == last:
+            if mark and mark == last and have_cache:
                 return ("same", mark)
             out = []
             for kind in ("shows", "anime", "movies"):
                 r = _request("GET", f"/sync/all-items/{kind}", cid, tok, params={"extended": "full"}, timeout=30)
-                for it in ((r or {}).get(kind) or []) if isinstance(r, dict) else []:
+                if not isinstance(r, dict) or (kind in r and not isinstance(r[kind], list)):
+                    raise SimklError("Invalid list response", "schema")
+                rows = r.get(kind, [])
+                if r and kind not in r:
+                    raise SimklError("Invalid list response", "schema")
+                for it in rows:
                     o = it.get("show") or it.get("movie") or {}
                     seen = [[se.get("number") or 1, ep.get("number")] for se in it.get("seasons") or []
                             for ep in se.get("episodes") or [] if ep.get("number")]
@@ -912,29 +972,41 @@ class Simkl(QObject):
 
         def done(res):
             self._pulling = False
-            if self._pullAgain:
-                self._pullAgain = False
-                QTimer.singleShot(1500, self.pullWatched)
-            if isinstance(res, SimklError):
-                if res.status == 401:
-                    self.flush()           # renews the sign-in if it can
-                return
-            if isinstance(res, Exception):
-                print("GoodMPV: Simkl sync failed:", res)
-                return
-            items, mark = res
-            if items == "same":           # nothing new on Simkl: keep what's shown, just note the check
-                self._syncLine = f"Last synced {time.strftime('%H:%M')}{self._syncCounts}"
-                self.changed.emit()
-                return
-            self._seen = mark
+            again, self._pullAgain = self._pullAgain, False
             try:
-                with open(self.listPath + ".tmp", "w", encoding="utf-8") as f:
-                    json.dump({"user": self._user(), "activity": mark, "at": time.time(), "items": items}, f)
-                os.replace(self.listPath + ".tmp", self.listPath)
-            except OSError:
-                pass
-            self._useRemote(items, time.time())
+                if identity != self._readIdentity():
+                    return             # never publish a previous account's response
+                if isinstance(res, Exception):
+                    reason = self._readGate.failed(res)
+                    self._readError = f"{reason} · will retry"
+                    if not self._flushing and not self._queue:
+                        self._setStatus("error", "Simkl refresh: " + self._readError)
+                    _log("simkl", "Automatic list refresh: " + reason.lower() + "; cached list retained", "warn")
+                    self.changed.emit()
+                    return
+                self._readGate.success()
+                self._readError = ""
+                if not self._flushing and not self._queue:
+                    self._setStatus("ok", "Simkl is up to date")
+                items, mark = res
+                if items == "same":
+                    self._syncAt = time.time()
+                    self._syncLine = f"Last synced {time.strftime('%H:%M')}{self._syncCounts}"
+                    self.changed.emit()
+                else:
+                    self._seen = mark
+                    at = time.time()
+                    try:
+                        with open(self.listPath + ".tmp", "w", encoding="utf-8") as f:
+                            json.dump({"user": identity[1], "activity": mark, "at": at, "items": items}, f)
+                        os.replace(self.listPath + ".tmp", self.listPath)
+                    except OSError:
+                        pass
+                    self._useRemote(items, at)
+                if again:
+                    QTimer.singleShot(1500, self.pullWatched)
+            finally:
+                self.readFinished.emit()
         self._bg(work, done)
 
     def _useRemote(self, res, at):
@@ -944,11 +1016,20 @@ class Simkl(QObject):
         eps = sum(x["count"] for x in res if x["kind"] != "movies")
         movies = sum(1 for x in res if x["kind"] == "movies" and x["status"] == "completed")
         self._syncCounts = f" · {eps} episodes, {movies} movies"
-        self._syncLine = f"Last synced {time.strftime('%H:%M', time.localtime(at))}{self._syncCounts}"
-        if self._st.get("skLib"):
-            self._lib.applyRemote(res, dict(self._st.get("simklPicks") or {}), {p: m for p, m in self._matches.items() if not self.elsewhere(p)}, anime=not mal)
+        self._syncAt = at
+        self._syncLine = f"Last synced {time.strftime('%H:%M', time.localtime(at))}{self._syncCounts}" if at else "Cached list"
         self.remote = everything       # for the show pages and "Coming up"
+        self.reconcileLocal()
         self.changed.emit()
+
+    def reconcileLocal(self):
+        """Use cached account history for newly found files, with no GET."""
+        if self.remote is None or not self._connected() or not self._st.get("skLib"):
+            return
+        mal = bool(self._st.get("malOn"))
+        res = [x for x in self.remote if x["kind"] != "anime"] if mal else self.remote
+        self._lib.applyRemote(res, dict(self._st.get("simklPicks") or {}),
+                              {p: m for p, m in self._matches.items() if not self.elsewhere(p)}, anime=not mal)
 
     @Slot(str)
     def markWatched(self, path):
@@ -1052,9 +1133,6 @@ class Simkl(QObject):
 
         def finished(res):
             self._flushing = False
-            if self._pullAfterFlush and not (isinstance(res, tuple) and res[0] and self._queue):
-                self._pullAfterFlush = False
-                QTimer.singleShot(1500, self.pullWatched)   # Simkl needs a moment to count the new mark
             if renewed.get("access_token"):
                 self._saveTokens(renewed)
             if isinstance(res, SimklError):
@@ -1074,6 +1152,9 @@ class Simkl(QObject):
                 self._setStatus("ok", msgs[-1] if msgs else "Simkl is up to date")
             if done and self._queue:          # more arrived while we were busy
                 self.flush()
+            elif self._pullAfterFlush and not self._queue:
+                self._pullAfterFlush = False
+                QTimer.singleShot(1500, self.pullWatched)  # give Simkl a moment to count the mark
 
         self._bg(work, finished)
 

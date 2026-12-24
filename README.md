@@ -17,6 +17,8 @@ Your settings, accounts and history stay in the `data` folder next to GoodMPV.ex
 
 - **Anime4K:** Upscaling presets for anime, automatic quality fallback, configurable shortcuts and remembered preferences for each show. Find the controls in Settings > Video.
 - **Subtitles:** Preferred, English, active and external subtitle tracks appear first, with other languages expandable. Supported RAR and 7z subtitle downloads can be opened and synchronization errors are handled without leaving the menu stuck.
+- **Library refresh:** The configured folder is checked when GoodMPV starts, with efficient automatic file-change and account updates. The last complete library is retained if its drive is unavailable.
+- **SubSource badges:** Left-click to explicitly recheck the exact episode, or middle-click to open its verified SubSource title/season page. Automatic checks remain rate-limited.
 
 ## What's new in 1.2.0
 
