@@ -221,8 +221,9 @@ def ext_url(title, season, episode, anime):
     return "https://ext.to/browse/?q=" + urllib.parse.quote(q) + "&cat=2&sub_cat=71"
 
 
-def _uindex(q, cat, by_size=False):
-    return "https://uindex.org/search.php?search=" + urllib.parse.quote(q) + f"&c={cat}" + ("&sort=size&order=DESC" if by_size else "")
+def _uindex(q, cat):
+    # UIndex's current Largest first option uses sort=size (size_asc is the reverse).
+    return "https://uindex.org/search.php?search=" + urllib.parse.quote(q) + f"&c={cat}&sort=size"
 
 
 def _nyaa_names(title, alt, season):
@@ -254,7 +255,7 @@ def alt_episode(title, alt, season, episode, anime):
         # season 1 is usually just numbered ("Title - 05"), later seasons use S02E05
         return {"url": _nyaa(f"{q} ({_code(s, episode)}|{n})" if s == 1 else f"{q} {_code(s, episode)}"),
                 "icon": "nyaa_logo.png", "tip": f"Find {code} on nyaa.si"}
-    return {"url": _uindex(f"{title} {code}", 2), "icon": "uindex_logo.png", "tip": f"Find {code} on uindex.org"}
+    return {"url": _uindex(f"{title} {code}", 2), "icon": "uindex_logo.png", "tip": f"Find {code} on uindex.org, biggest first"}
 
 
 _STATUS = {"watching": "Watching", "completed": "Completed", "hold": "On hold", "dropped": "Dropped",
@@ -1236,7 +1237,7 @@ class ShowInfo(QObject):
             q = f"{_nyaa_names(title, '', season)[0]} {code}"
             second = {"url": _nyaa(f"{nq} {code}", True), "icon": "nyaa_logo.png", "tip": f"Find {code} on nyaa.si, biggest first"}
         else:
-            second = {"url": _uindex(q, 2, True), "icon": "uindex_logo.png", "tip": f"Find {code} on uindex.org, biggest first"}
+            second = {"url": _uindex(q, 2), "icon": "uindex_logo.png", "tip": f"Find {code} on uindex.org, biggest first"}
         return [{"url": "https://ext.to/browse/?q=" + urllib.parse.quote(q) + "&cat=2&sub_cat=71&sort=size&order=desc",
                  "icon": "ext_logo.png", "tip": f"Find {code} on ext.to, biggest first", "code": code}, dict(second, code=code)]
 
@@ -1504,7 +1505,7 @@ class ShowInfo(QObject):
         return {**imdb_state, "ok": True, "movie": True, "title": name, "badge": badge, "badgeGreen": green, "line": " · ".join(bits),
                 "chips": chips, "overview": (mv.get("overview") or "").strip(), "next": nxt,
                 "ext": {"label": "Find on ext.to", "url": movie_ext_url(name, year)},
-                "alt": {"url": _uindex(f"{name} {year}" if year else name, 1), "icon": "uindex_logo.png", "tip": "Find on uindex.org"},
+                "alt": {"url": _uindex(f"{name} {year}" if year else name, 1), "icon": "uindex_logo.png", "tip": "Find on uindex.org, biggest first"},
                 "simklUrl": simkl_url, "poster": poster_url(mv.get("poster")),
                 "watched": mine.get("status") == "completed",
                 "released": bool(th and th <= now) or bool(dg and dg <= now),
