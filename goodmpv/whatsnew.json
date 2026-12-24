@@ -1,4 +1,9 @@
 [
+ {"version": "1.2.1", "date": "2026-12-24", "items": [
+  "Restored Anime4K upscaling, including its automatic and manual presets, quality settings, keyboard shortcuts and remembered settings for each show.",
+  "Restored subtitle language folding: English, your preferred language and active/external tracks appear first, with other languages available in an expandable section.",
+  "Restored RAR and 7z subtitle download support with bounded archive handling, and recovery when subtitle synchronization encounters an error."
+ ]},
  {"version": "1.2.0", "date": "2026-12-24", "items": [
   "Search your Library locally or switch to Simkl to discover TV shows, movies and anime online, with category filters and exact title pages.",
   "Simkl and IMDb rating chips now link to their exact title pages. Ratings are available for movies, TV and anime when verified metadata exists.",

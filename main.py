@@ -82,6 +82,18 @@ def _selftest(engine, out_dir):
         state["overlay"] = {"qtVisible": root.isVisible(), "win32Visible": bool(u.IsWindowVisible(wintypes.HWND(oh))), "rect": wr(oh),
                             "iconic": bool(u.IsIconic(wintypes.HWND(oh))), "owner": u.GetWindow(wintypes.HWND(oh), 4) == hh}
         state["host"] = {"rect": wr(hh), "state": int(player.HOST.windowState().value) if hasattr(player.HOST.windowState(), "value") else str(player.HOST.windowState())}
+        if os.environ.get("GOODMPV_TASKBAR_TEST"):        # isolated selftest only
+            from goodmpv.native_taskbar import taskbar_properties
+            state["taskbar"] = {"host": taskbar_properties(hh), "overlay": taskbar_properties(oh)}
+        a4k = engine.rootContext().contextProperty("anime4k")
+        if a4k is not None:
+            state["anime4k"] = {"active": a4k.property("active"), "status": a4k.property("status")}
+            if os.environ.get("GOODMPV_ANIME4K_TEST"):
+                try:
+                    chain = item.mpv._get_property("glsl-shaders") or []
+                    state["anime4k"]["shaders"] = [os.path.basename(p) for p in chain] if isinstance(chain, (tuple, list)) else []
+                except Exception:
+                    state["anime4k"]["shaders"] = []
         state["guiMaxGapMs"] = round(probe["max"], 1); state["guiGaps>50ms"] = probe["n50"]
         r = getattr(item, "_renderer", None)
         if r is not None:
@@ -249,11 +261,8 @@ def main():
     QSurfaceFormat.setDefaultFormat(fmt)
 
     # GoodMPV's own identity on the taskbar (grouping, pinning, jump list), not Python's
-    try:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GoodMPV.Player")
-    except Exception:
-        pass
+    from goodmpv.native_taskbar import set_process_identity
+    set_process_identity()
     app = QGuiApplication(sys.argv)
     app.setApplicationName("GoodMPV")
     app.setWindowIcon(QIcon(os.path.join(HERE, "qml", "icons", "logo.svg")))
@@ -286,6 +295,10 @@ def main():
         host.setScreen(scr)
         host.setPosition(scr.geometry().center() - host.rect().center() if hasattr(host, "rect") else scr.geometry().topLeft() + QPoint(200, 150))
         print("selftest: window starts at", host.geometry(), flush=True)
+    # Pinning must relaunch the installed executable, never Python, a media
+    # file, or arguments from an updater/self-test invocation.
+    if getattr(sys, "frozen", False):
+        host.setTaskbarIdentity(sys.executable)
     host.show()
     player.HOST = host
     library = Library(settings)
@@ -336,6 +349,16 @@ def main():
     library.posterSource = poster_source
     together = Syncplay(settings)
     subs = Subtitles(settings, library)
+    # Preserve the original local application's Anime4K presets and per-show
+    # overrides; classification uses the same Library/MAL anime identity.
+    from goodmpv.anime4k import Anime4K
+    from goodmpv.library import parse as _parse
+
+    def is_anime(path):
+        it = library._byPath.get(path) or _parse(path, library.root())
+        return it.get("category") == "anime" or mal.inAnimeFolder(path)
+
+    anime4k = Anime4K(settings, is_anime, app)
     engine = QQmlApplicationEngine()
     from goodmpv.netcache import install as cache_pictures
     cache_pictures(engine, os.path.join(settings.folder, "picture_cache"))
@@ -351,6 +374,7 @@ def main():
     ctx.setContextProperty("globalSearch", globalSearch)
     ctx.setContextProperty("together", together)
     ctx.setContextProperty("subs", subs)
+    ctx.setContextProperty("anime4k", anime4k)
     ctx.setContextProperty("logs", logs)
     from goodmpv.updates import Updates
     updates = Updates(settings, app)
@@ -370,6 +394,8 @@ def main():
         host.grabFrame = item0.grabFrame
         host.videoSize = item0.drawSize
         subs.attach(item0)
+        anime4k.attach(item0)
+        logs._anime4k = anime4k
         logs.attach(item0, host, together)
     # idle (nothing playing, untouched for 20 s, or minimised): give memory back to Windows
     from goodmpv.idle import IdleTrim
@@ -384,6 +410,7 @@ def main():
     if os.environ.get("GOODMPV_SELFTEST"):
         _selftest(engine, os.environ["GOODMPV_SELFTEST"])
     code = app.exec()
+    anime4k.close()
     globalSearch.close()
     ratingSources.close()
     showInfo.closeCatalog()

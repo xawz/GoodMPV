@@ -133,6 +133,7 @@ ApplicationWindow {
     property int zKey: 0
     readonly property bool keyCapture: settingsLoader.item ? settingsLoader.item.capturing !== "" : false
     function keyTip(a) { var l = win.cfg[a] || []; return l.length ? " (" + settings.keyLabel(l[0]) + ")" : "" }
+    function isAnime4KAction(a) { return a === "kAnime4K" || a === "kAnime4KMode" || a.indexOf("kA4k_") === 0 }
     function doAction(a) {
         if (a === "kConsole") { win.consoleOpen = !win.consoleOpen; return }
         if (a === "kPlay") { video.togglePause(); win.poke() }
@@ -151,6 +152,12 @@ ApplicationWindow {
         else if (a === "kEsc") { if (win.openMenu !== "") win.openMenu = ""; else if (win.fullscreen) win.toggleFullscreen() }
         else if (a === "kMute") { video.toggleMute(); win.flash(video.muted ? "Sound on" : "Muted") }
         else if (a === "kShot") { video.screenshot(); win.flash("Screenshot saved") }
+        else if (a === "kAnime4K") { var am = anime4k.toggle(); if (am !== "") win.flash(am, 1800) }
+        else if (a === "kAnime4KMode") { var an = anime4k.nextMode(); if (an !== "") win.flash(an, 1800) }
+        else if (a.indexOf("kA4k_") === 0) {
+            var mode = { A: "A", B: "B", C: "C", AA: "A+A", BB: "B+B", CA: "C+A" }[a.slice(5)]
+            if (mode !== undefined) { var ao = anime4k.setMode(mode); if (ao !== "") win.flash(ao, 1800) }
+        }
         else if (a === "kBack") win.goBack()
         else if (a === "kFwd") win.goForward()
         else if (a === "kLibIn" && win.hubShown) win.zoomLibrary(1)
@@ -476,6 +483,7 @@ ApplicationWindow {
         // Keep the cancel control visible until the start is committed or canceled.
         function onStartChanged() { win.poke() }
     }
+    Connections { target: anime4k; function onMessage(msg) { win.notice(msg) } }
 
     // ------------------------------------------------------------ library
     // library zoom, like a browser: the pages are laid out smaller or bigger, then scaled to fill
@@ -901,18 +909,44 @@ ApplicationWindow {
 
     MenuPanel {
         id: subsMenu
+        objectName: "subtitleTrackMenu"
         property string view: "main"
+        property bool allLangs: false
+        // Selected, external, preferred-language and English tracks stay in the first section.
+        readonly property int others: {
+            var n = 0
+            for (var i = 0; i < video.subTracks.length; i++) if (video.subTracks[i].mine === false) n++
+            return n
+        }
+        function clampTrackScroll() {
+            var top = subsTrackFlick.originY
+            var bottom = top + Math.max(0, subsTrackFlick.contentHeight - subsTrackFlick.height)
+            subsTrackFlick.contentY = Math.max(top, Math.min(bottom, subsTrackFlick.contentY))
+        }
+        function toggleOtherLanguages() {
+            if (others > 0) allLangs = !allLangs
+        }
+        onAllLangsChanged: if (!allLangs) Qt.callLater(clampTrackScroll)
+        onOthersChanged: if (!others) allLangs = false
         visible: win.openMenu === "subs" && win.uiShown
-        onVisibleChanged: if (!visible) view = "main"
+        onVisibleChanged: if (!visible) {
+            view = "main"
+            allLangs = false
+            Qt.callLater(() => { if (!subsMenu.visible) subsTrackFlick.contentY = subsTrackFlick.originY })
+        }
         width: view === "search" ? 380 : 320
         height: Math.min((view === "search" ? searchCol.implicitHeight : subsCol.implicitHeight) + 12, win.height - bar.height - 24)
         x: visible ? win.menuX(subsBtn, width) : 0
         anchors { bottom: bar.top; bottomMargin: 8 }
         Flickable {
+            id: subsTrackFlick
+            objectName: "subtitleTrackList"
             visible: subsMenu.view === "main"
             anchors.fill: parent; anchors.margins: 6
             contentHeight: subsCol.implicitHeight; clip: true
             boundsBehavior: Flickable.StopAtBounds
+            onContentHeightChanged: if (!subsMenu.allLangs) Qt.callLater(subsMenu.clampTrackScroll)
+            onHeightChanged: if (!subsMenu.allLangs) Qt.callLater(subsMenu.clampTrackScroll)
             Column {
                 id: subsCol
                 width: parent.width
@@ -922,9 +956,57 @@ ApplicationWindow {
                     checked: { for (var i = 0; i < video.subTracks.length; i++) if (video.subTracks[i].selected) return false; return true }
                     onPicked: video.setSubTrack(0)
                 }
+                Repeater {                              // your language and English, plus selected / external tracks
+                    model: video.subTracks
+                    MenuRow {
+                        objectName: "subtitleTrackPrimary-" + modelData.id
+                        visible: modelData.mine !== false
+                        label: modelData.name; detail: modelData.detail; checked: modelData.selected
+                        onPicked: video.setSubTrack(modelData.id)
+                    }
+                }
+                Text {
+                    objectName: "subtitleNoPreferredTracks"
+                    visible: video.subTracks.length > 0 && subsMenu.others === video.subTracks.length
+                    width: parent.width; leftPadding: 32; rightPadding: 8; height: 30
+                    verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                    text: "None in " + (win.cfg.subLang && win.cfg.subLang !== "Off" && win.cfg.subLang !== "English" ? win.cfg.subLang + " or English" : "English")
+                    color: win.text2; font.pixelSize: 13
+                }
+                Rectangle {                             // the other languages, folded away
+                    objectName: "subtitleOtherLanguagesToggle"
+                    readonly property bool expanded: subsMenu.allLangs
+                    readonly property int otherCount: subsMenu.others
+                    visible: otherCount > 0
+                    width: parent.width; height: 30; radius: 6
+                    color: otherLangMouse.containsMouse ? "#14FFFFFF" : "transparent"
+                    Image {
+                        x: 10; anchors.verticalCenter: parent.verticalCenter
+                        source: "icons/chevron.svg"; sourceSize: Qt.size(14, 14); opacity: 0.7
+                        rotation: subsMenu.allLangs ? 90 : 0
+                        Behavior on rotation { NumberAnimation { duration: 120 } }
+                    }
+                    Text {
+                        x: 32; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 44
+                        text: (subsMenu.allLangs ? "Hide other languages" : "Other languages") + "  <font color='#8E8E98'>" + subsMenu.others + "</font>"
+                        textFormat: Text.StyledText; color: win.text1; font.pixelSize: 13; elide: Text.ElideRight
+                    }
+                    MouseArea {
+                        id: otherLangMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: subsMenu.toggleOtherLanguages()
+                    }
+                    Accessible.role: Accessible.Button
+                    Accessible.name: (expanded ? "Hide other languages" : "Other languages") + " (" + otherCount + ")"
+                    Accessible.onPressAction: subsMenu.toggleOtherLanguages()
+                }
                 Repeater {
                     model: video.subTracks
-                    MenuRow { label: modelData.name; detail: modelData.detail; checked: modelData.selected; onPicked: video.setSubTrack(modelData.id) }
+                    MenuRow {
+                        objectName: "subtitleTrackOther-" + modelData.id
+                        visible: modelData.mine === false && subsMenu.allLangs
+                        label: modelData.name; detail: modelData.detail; checked: modelData.selected
+                        onPicked: video.setSubTrack(modelData.id)
+                    }
                 }
                 Rectangle { width: parent.width; height: 1; color: win.line }
                 StepRow { label: "Delay"; value: (video.subDelay >= 0 ? "+" : "") + video.subDelay.toFixed(win.delayStep < 0.1 ? 2 : 1) + " s"; onMinus: video.addSubDelay(-win.delayStep); onPlus: video.addSubDelay(win.delayStep) }
@@ -1379,6 +1461,7 @@ ApplicationWindow {
             var a = win.keymap[settings.keyName(e.key, e.modifiers)]
             if (!a) { e.accepted = false; return }
             e.accepted = true
+            if (e.isAutoRepeat && win.isAnime4KAction(a)) return   // one toggle/mode per key press
             if (a === "kZoom") {
                 if (e.isAutoRepeat) return
                 var now = Date.now()

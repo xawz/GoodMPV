@@ -16,7 +16,9 @@ import os
 from ctypes import wintypes
 
 from PySide6.QtCore import Property, QAbstractNativeEventFilter, QEvent, QObject, QPoint, QRect, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QRasterWindow
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPlatformSurfaceEvent, QRasterWindow
+
+from .native_taskbar import clear_taskbar, configure_taskbar
 
 _u = ctypes.windll.user32
 try:
@@ -235,6 +237,9 @@ class Host(QRasterWindow):
         self._zOrderBusy = False
         self._zOrderFailed = False
         self._zClosing = False
+        self._taskbarExecutable = None
+        self._taskbarIdentityHwnd = 0
+        self._taskbarIdentityBusy = False
         self.windowStateChanged.connect(lambda *_: self._stateChanged())
         self.activeChanged.connect(self._forwardFocus)
         QGuiApplication.instance().applicationStateChanged.connect(self._appState)
@@ -267,6 +272,42 @@ class Host(QRasterWindow):
             QGuiApplication.restoreOverrideCursor()
 
     # ------------------------------------------------------------ playback progress on the taskbar button
+    # Explorer needs relaunch properties on the taskbar's actual top-level HWND
+    # (not the owned/child Quick window). Set them before the first visible frame.
+    def setTaskbarIdentity(self, executable):
+        self._taskbarExecutable = executable
+        return self._registerTaskbarIdentity()
+
+    def _registerTaskbarIdentity(self):
+        if not self._taskbarExecutable or self._taskbarIdentityBusy:
+            return False
+        self._taskbarIdentityBusy = True
+        try:
+            h = int(self.winId())
+            # Remember the attempted HWND even if registration fails. The
+            # helper can own partially written properties after a COM failure.
+            self._taskbarIdentityHwnd = h
+            return configure_taskbar(h, self._taskbarExecutable)
+        finally:
+            self._taskbarIdentityBusy = False
+
+    def _clearTaskbarIdentity(self, final=False):
+        h = getattr(self, "_taskbarIdentityHwnd", 0)
+        if h and (clear_taskbar(h) or final):
+            self._taskbarIdentityHwnd = 0
+
+    def event(self, ev):
+        # Qt can recreate a native surface. Never keep properties on a retired
+        # HWND or call winId() while it is being destroyed.
+        surface = ev.surfaceEventType() if ev.type() == QEvent.PlatformSurface else None
+        if surface == QPlatformSurfaceEvent.SurfaceAboutToBeDestroyed:
+            self._clearTaskbarIdentity(final=True)
+        result = super().event(ev)
+        if (surface == QPlatformSurfaceEvent.SurfaceCreated
+                and getattr(self, "_taskbarExecutable", None)):
+            self._registerTaskbarIdentity()
+        return result
+
     # Windows' own progress bar under the taskbar icon (ITaskbarList3), green while playing,
     # yellow while paused, none in the library.
     _tb = None
@@ -614,6 +655,8 @@ class Host(QRasterWindow):
         if getattr(self, "_winHook", None):
             _u.UnhookWinEvent(self._winHook); self._winHook = None
         self._ovHwnd = 0
+        self._taskbarExecutable = None
+        self._clearTaskbarIdentity()
         super().closeEvent(ev)
         if self._overlay is not None:
             self._overlay.close()

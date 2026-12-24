@@ -13,6 +13,11 @@ GoodMPV checks for updates and can install them in place. To check manually, go 
 
 Your settings, accounts and history stay in the `data` folder next to GoodMPV.exe. Keep that folder when updating or moving your installation; share the original download, not your personal app folder.
 
+## What's new in 1.2.1
+
+- **Anime4K:** Upscaling presets for anime, automatic quality fallback, configurable shortcuts and remembered preferences for each show. Find the controls in Settings > Video.
+- **Subtitles:** Preferred, English, active and external subtitle tracks appear first, with other languages expandable. Supported RAR and 7z subtitle downloads can be opened and synchronization errors are handled without leaving the menu stuck.
+
 ## What's new in 1.2.0
 
 - **Library:** Search locally as before, or switch to the Simkl catalog to find TV shows, movies and anime online. Open the exact matching title, see genuine ratings and jump to the corresponding Simkl or IMDb page.
@@ -44,4 +49,4 @@ You need Windows and Python 3.10.
 
 ## Licence
 
-GoodMPV is free software under the [GNU GPL v3](LICENSE). It uses [mpv](https://github.com/mpv-player/mpv), [python-mpv](https://github.com/jaseg/python-mpv), [Qt for Python](https://doc.qt.io/qtforpython-6/), [NumPy](https://numpy.org) and [webrtcvad](https://github.com/wiseman/py-webrtcvad), each under its own licence. Third-party service data and marks remain subject to their own terms.
+GoodMPV is free software under the [GNU GPL v3](LICENSE). It uses [mpv](https://github.com/mpv-player/mpv), [python-mpv](https://github.com/jaseg/python-mpv), [Qt for Python](https://doc.qt.io/qtforpython-6/), [NumPy](https://numpy.org) and [webrtcvad](https://github.com/wiseman/py-webrtcvad), each under its own licence. The bundled Anime4K shaders include their [original licence notices](shaders/anime4k/LICENSE.txt). Third-party service data and marks remain subject to their own terms.

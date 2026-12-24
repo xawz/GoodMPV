@@ -320,6 +320,7 @@ class Console(QObject):
         self._item = None
         self._host = None
         self._together = None
+        self._anime4k = None
         self._pace = Pace()
         self._history = []
         self._cpu = None
@@ -490,6 +491,8 @@ class Console(QObject):
             rows.append(["Video", "FPS", f"{fps:.3f}" if isinstance(fps, (int, float)) else "—"])
             rows.append(["Video", "Display", f"{dfps:.0f} Hz" if isinstance(dfps, (int, float)) else "—"])
             rows.append(["Video", "Dropped", f"{g('frame-drop-count') or 0} · decoder {g('decoder-frame-drop-count') or 0}"])
+            if self._anime4k is not None:
+                rows.append(["Video", "Anime4K", self._anime4k.status])
             av = g("avsync")
             rows.append(["Video", "A/V sync", f"{av:+.3f} s" if isinstance(av, (int, float)) else "—"])
             ac = g("audio-codec-name") or "—"

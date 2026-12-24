@@ -11,12 +11,17 @@ import io
 import json
 import os
 import re
+import stat
+import struct
+import subprocess
 import tempfile
+import time
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
@@ -256,15 +261,20 @@ def _ss(path, key, params=None, raw=False):
     req = urllib.request.Request(url, headers={"X-API-Key": key, "User-Agent": UA, "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
-            data = r.read()
             if raw:
+                data = r.read(_MAX_DOWNLOAD_BYTES + 1)
+                if len(data) > _MAX_DOWNLOAD_BYTES:
+                    raise SubSourceError("The subtitle download is too large")
                 return data, r.headers.get("Content-Disposition", "")
+            data = r.read()
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise SubSourceError("SubSource refused the API key") from None
         if e.code == 429:
             raise SubSourceError("SubSource limit reached, try again later") from None
         if e.code == 404:
+            if raw:
+                raise SubSourceError("The subtitle download is no longer available") from None
             return {"data": []}
         raise SubSourceError(f"SubSource error {e.code}") from None
     except (urllib.error.URLError, OSError) as e:
@@ -395,19 +405,284 @@ def find_subtitle(key, info, language, release_name):
     return download_subtitle(key, search_subtitles(key, info, language, release_name)[0]["sid"], info)
 
 
-def _unpack(data, info, disp=""):
-    if data[:2] == b"PK":
+# Archives are untrusted. Never extract an archive to disk, even to a temporary
+# directory. Only a single validated regular subtitle member may reach mpv.
+_SUB_EXTS = (".srt", ".ass", ".ssa", ".vtt")
+_RAW_EXTS = _SUB_EXTS + (".sub", ".txt")
+_MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
+_MAX_MEMBER_BYTES = 8 * 1024 * 1024
+_MAX_ARCHIVE_BYTES = 64 * 1024 * 1024   # declared combined uncompressed size
+_MAX_ARCHIVE_ENTRIES = 512
+_MAX_LIST_BYTES = 1024 * 1024
+_MAX_ZIP_DIRECTORY = 512 * 1024
+_ARCHIVE_TIMEOUT = 30
+_BAD_WINDOWS_NAME = re.compile(r'[<>:"|?*\\\x00-\x1f\x7f-\x9f]')
+_WINDOWS_DEVICES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    p + n for p in ("COM", "LPT") for n in "123456789¹²³"
+}
+
+
+def _safe_member(name, directory=False):
+    # Do not normalize unsafe paths into safe-looking ones. Validate each
+    # component as supplied, reject traversal, absolute paths, NTFS streams,
+    # device names, control escapes, duplicate slashes, and trailing dots.
+    if (not isinstance(name, str) or not name or len(name) > 1024 or
+            _BAD_WINDOWS_NAME.search(name)):
+        raise SubSourceError("The archive contains an unsafe or unsupported filename")
+    clean = name[:-1] if directory and name.endswith("/") else name
+    parts = clean.split("/")
+    if any(not p or p in (".", "..") or p[-1] in " ." or p[0] == " " or
+           p.split(".", 1)[0].upper() in _WINDOWS_DEVICES or len(p) > 255 for p in parts):
+        raise SubSourceError("The archive contains an unsafe or unsupported filename")
+    return clean
+
+
+def _validate_members(rows):
+    """Return safe (original name, size) regular subtitle candidates."""
+    if len(rows) > _MAX_ARCHIVE_ENTRIES:
+        raise SubSourceError("The subtitle archive contains too many files")
+    seen, candidates, total = {}, [], 0
+    for name, size, directory in rows:
+        clean = _safe_member(name, directory)
+        identity = clean.casefold()
+        if identity in seen:
+            raise SubSourceError("The subtitle archive contains duplicate filenames")
+        seen[identity] = directory
+        if size < 0 or (directory and size != 0):
+            raise SubSourceError("The subtitle archive contains invalid file sizes")
+        total += size
+        if total > _MAX_ARCHIVE_BYTES:
+            raise SubSourceError("The subtitle archive is too large when opened")
+        if not directory and clean.lower().endswith(_SUB_EXTS):
+            if not 0 < size <= _MAX_MEMBER_BYTES:
+                raise SubSourceError("A subtitle in the archive is empty or too large")
+            candidates.append((name, size))
+    # A regular file may not also be the parent of a second member. Apart
+    # from being malformed, that could change bsdtar's exact path selection.
+    for name in seen:
+        parts = name.split("/")
+        if any(seen.get("/".join(parts[:i])) is False for i in range(1, len(parts))):
+            raise SubSourceError("The subtitle archive contains conflicting filenames")
+    return candidates
+
+
+_PAIR = re.compile(r"(?i)s(\d{1,3})[ ._-]*e(\d{1,4})(?!\d)|(?<!\d)(\d{1,2})x(\d{1,4})(?!\d)")
+_EP_ONLY = re.compile(r"(?i)(?<![a-z0-9])(?:episode|ep|e)[ ._-]*(\d{1,4})(?!\d)")
+_SEASON_ONLY = re.compile(r"(?i)(?<![a-z0-9])(?:season|s)[ ._-]*(\d{1,3})(?!\d)")
+_MULTI_EP = re.compile(r"(?i)^[ ._-]*e\d|^\s*(?:-|~|to)\s*\d{1,3}(?![a-z0-9])")
+
+
+def _episode_match(name, season, episode):
+    pairs = list(_PAIR.finditer(name))
+    # Filenames carrying ranges or multiple episode markers are ambiguous.
+    if any(_MULTI_EP.match(name[m.end():]) for m in pairs):
+        return "other"
+    tags = {(int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))) for m in pairs}
+    eps = {int(m.group(1)) for m in _EP_ONLY.finditer(name)}
+    seasons = {int(m.group(1)) for m in _SEASON_ONLY.finditer(name)}
+    if (tags and tags != {(season, episode)}) or (eps and eps != {episode}) or (seasons and seasons != {season}):
+        return "other"
+    return "exact" if tags or (eps and seasons) else "unknown"
+
+
+def _pick_sub(candidates, info):
+    if not candidates:
+        raise SubSourceError("The download had no subtitle file in it")
+    if info.get("kind") == "episode":
+        try:
+            season, episode = int(info["season"]), int(info["episode"])
+        except (KeyError, TypeError, ValueError):
+            raise SubSourceError("The episode is not known") from None
+        if season < 1 or episode < 1:
+            raise SubSourceError("The episode is not known")
+        matches = [(n, size) for n, size in candidates if _episode_match(n, season, episode) == "exact"]
+        if len(matches) == 1:
+            return matches[0]
+        if len(candidates) == 1 and _episode_match(candidates[0][0], season, episode) == "unknown":
+            return candidates[0]      # ordinary single-file downloads often omit the episode number
+        raise SubSourceError("The archive does not identify one subtitle for this episode")
+    # Movie downloads can contain several encodes of the chosen subtitle.
+    # Preserve the original deterministic first validated member, unlike an
+    # episode pack where choosing an unverified episode would be incorrect.
+    return candidates[0]
+
+
+def _zip_sub(data, info):
+    # Bound central-directory allocation before Python loads all ZipInfo
+    # records. Multi-disk and ZIP64 archives are unnecessary for tiny subtitles.
+    eocd = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+    if eocd < 0 or eocd + 22 > len(data):
+        raise SubSourceError("The downloaded ZIP is invalid")
+    _, disk, central_disk, disk_count, count, size, offset, comment = struct.unpack_from("<4s4H2IH", data, eocd)
+    if (disk or central_disk or disk_count != count or count > _MAX_ARCHIVE_ENTRIES or
+            size > _MAX_ZIP_DIRECTORY or offset + size != eocd or eocd + 22 + comment != len(data)):
+        raise SubSourceError("The subtitle ZIP is unsupported or too large")
+    try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            names = [n for n in z.namelist() if n.lower().endswith((".srt", ".ass", ".ssa", ".vtt"))]
-            if not names:
-                raise SubSourceError("The download had no subtitle file in it")
-            if info["kind"] == "episode" and len(names) > 1:
-                tag = re.compile(rf"s0*{info['season']}[ ._-]?e0*{info['episode']}(?!\d)|\b{info['season']}x0*{info['episode']}\b", re.I)
-                names = [n for n in names if tag.search(n)] or names
-            n = names[0]
-            return os.path.basename(n), z.read(n)
-    m = re.search(r'filename="?([^";]+)', disp or "")
-    return (m.group(1) if m else "subtitle.srt"), data
+            entries = z.infolist()
+            if len(entries) != count:
+                raise SubSourceError("The downloaded ZIP is invalid")
+            rows = []
+            for entry in entries:
+                mode = stat.S_IFMT(entry.external_attr >> 16)
+                dos = entry.external_attr & 0xffff
+                directory = entry.is_dir()
+                if (entry.orig_filename != entry.filename or dos & 0x400 or
+                        mode not in (0, stat.S_IFDIR if directory else stat.S_IFREG) or
+                        (dos & 0x10 and not directory) or entry.flag_bits & 1):
+                    raise SubSourceError("The subtitle ZIP contains links, encrypted or unsupported files")
+                rows.append((entry.filename, entry.file_size, directory))
+            name, expected = _pick_sub(_validate_members(rows), info)
+            entry = z.getinfo(name)
+            if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise SubSourceError("The subtitle ZIP uses unsupported compression")
+            with z.open(entry) as f:
+                content = f.read(_MAX_MEMBER_BYTES + 1)
+            if len(content) != expected or len(content) > _MAX_MEMBER_BYTES:
+                raise SubSourceError("The downloaded subtitle has an invalid size")
+            return name.rsplit("/", 1)[-1], content
+    except SubSourceError:
+        raise
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, NotImplementedError, zlib.error):
+        raise SubSourceError("Couldn't open the downloaded ZIP") from None
+
+
+# bsdtar's verbose listing (with numeric owners) provides entry type and size,
+# unlike a plain -tf name list. Reject formats we cannot parse reliably.
+_TAR_ROW = re.compile(r"^([-d][rwxstST-]{9})\s+(\d{1,10})\s+\d{1,10}\s+\d{1,10}\s+(\d{1,12})\s+[A-Za-z]{3}\s+\d{1,2}\s+(?:\d{2}:\d{2}|\d{4})\s+(.+)$")
+
+
+def _tar_output(tar, args, limit, deadline):
+    # Both streams are capped. communicate()/capture_output could allocate
+    # attacker-controlled amounts before noticing the limit. No shell or
+    # output path, and one overall deadline across all archive operations.
+    env = os.environ.copy()
+    env.update(LC_ALL="C", LANG="C")
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise SubSourceError("The subtitle archive took too long to open")
+    try:
+        proc = subprocess.Popen([tar, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except OSError:
+        raise SubSourceError("Couldn't start the Windows archive reader") from None
+    output, errors = bytearray(), bytearray()
+    overflow = threading.Event()
+
+    def read(pipe, buf, cap):
+        try:
+            while not overflow.is_set():
+                block = pipe.read(min(65536, cap - len(buf) + 1))
+                if not block:
+                    return
+                if len(buf) + len(block) > cap:
+                    overflow.set()
+                    proc.kill()
+                    return
+                buf.extend(block)
+        except (OSError, ValueError):
+            overflow.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    threads = [threading.Thread(target=read, args=(proc.stdout, output, limit), daemon=True),
+               threading.Thread(target=read, args=(proc.stderr, errors, 65536), daemon=True)]
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        proc.wait()
+    finally:
+        for thread in threads:
+            thread.join(timeout=2)
+        proc.stdout.close()
+        proc.stderr.close()
+    if timed_out:
+        raise SubSourceError("The subtitle archive took too long to open")
+    if overflow.is_set() or any(t.is_alive() for t in threads):
+        raise SubSourceError("The subtitle archive is too large or malformed")
+    if proc.returncode or errors:
+        raise SubSourceError("Couldn't open the downloaded RAR or 7z file")
+    return bytes(output)
+
+
+def _tar_rows(output):
+    try:
+        lines = output.decode("utf-8", errors="strict").splitlines()
+    except UnicodeError:
+        raise SubSourceError("The subtitle archive has unsupported filenames") from None
+    if len(lines) > _MAX_ARCHIVE_ENTRIES:
+        raise SubSourceError("The subtitle archive contains too many files")
+    rows = []
+    for line in lines:
+        m = _TAR_ROW.fullmatch(line)
+        if not m:
+            raise SubSourceError("The subtitle archive contains links or unsupported files")
+        mode, links, size, name = m.groups()
+        if mode[0] == "-" and int(links) > 1:
+            raise SubSourceError("The subtitle archive contains links")
+        rows.append((name, int(size), mode[0] == "d"))
+    return rows
+
+
+def _unrar(data, info):
+    tar = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tar.exe")
+    if os.name != "nt" or not os.path.isfile(tar):
+        raise SubSourceError("This Windows installation cannot open RAR or 7z subtitles")
+    deadline = time.monotonic() + _ARCHIVE_TIMEOUT
+    # Only the original compressed input goes on disk. No archive-controlled
+    # file, folder, link, permissions or reparse point is ever created.
+    with tempfile.TemporaryDirectory(prefix="goodmpv-sub-") as folder:
+        if getattr(os.lstat(folder), "st_file_attributes", 0) & 0x400:
+            raise SubSourceError("The temporary archive folder is not safe")
+        src = os.path.join(folder, "download")
+        with open(src, "xb") as f:
+            f.write(data)
+        rows = _tar_rows(_tar_output(tar, ["-tvf", src, "--numeric-owner"], _MAX_LIST_BYTES, deadline))
+        name, expected = _pick_sub(_validate_members(rows), info)
+        # bsdtar accepts *patterns*, not literal strings. Escape brackets
+        # and prove that the exact argument selects just this one member.
+        # Other wildcard characters and backslashes were already rejected.
+        pattern = name.replace("[", r"\[").replace("]", r"\]")
+        selected = _tar_output(tar, ["-tf", src, "--", pattern], _MAX_LIST_BYTES, deadline)
+        try:
+            exact = selected.decode("utf-8", errors="strict").splitlines()
+        except UnicodeError:
+            exact = []
+        if exact != [name]:
+            raise SubSourceError("The subtitle archive member could not be selected safely")
+        content = _tar_output(tar, ["-xOf", src, "--", pattern], expected, deadline)
+        if len(content) != expected:
+            raise SubSourceError("The downloaded subtitle has an invalid size")
+        return name.rsplit("/", 1)[-1], content
+
+
+def _unpack(data, info, disp=""):
+    if not isinstance(data, bytes) or not data or len(data) > _MAX_DOWNLOAD_BYTES:
+        raise SubSourceError("The subtitle download is empty or too large")
+    if data[:2] == b"PK":
+        return _zip_sub(data, info)
+    if data.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00", b"7z\xbc\xaf\x27\x1c")):
+        result = _unrar(data, info)
+        from .console import log
+        log("subtitles", "Opened a " + ("RAR" if data.startswith(b"Rar!") else "7z") + " subtitle archive")
+        return result
+    if data.startswith((b"Rar!", b"7z\xbc", b"MZ", b"\x7fELF", b"\x1f\x8b")):
+        raise SubSourceError("The download isn't a supported subtitle file")
+    m = re.search(r'filename="?([^";]+)', disp or "", re.I)
+    name = _safe_member(m.group(1).strip() if m else "subtitle.srt")
+    if not name.lower().endswith(_RAW_EXTS) or len(data) > _MAX_MEMBER_BYTES:
+        raise SubSourceError("The download isn't a supported subtitle file")
+    if info.get("kind") == "episode":
+        _pick_sub([(name, len(data))], info)  # reject an explicitly different episode
+    return name.rsplit("/", 1)[-1], data
 
 
 # ====================================================================== controller
@@ -436,7 +711,7 @@ class Subtitles(QObject):
         self._st, self._lib = settings, library
         self._player = None
         self._tried = set()
-        self._done.connect(lambda cb, res: cb(res))
+        self._done.connect(self._finish)
         self._check = QTimer(self, singleShot=True, interval=2500)    # let tracks settle after a file loads
         self._check.timeout.connect(self._maybeFetch)
         self._for = ""            # the file the state below belongs to
@@ -448,6 +723,7 @@ class Subtitles(QObject):
         self._resState = ""       # "" | searching | ready | error
         self._resText = ""
         self._job = 0
+        self._syncing = False
 
     # ------------------------------------------------------------ state for QML
     def _emit(self):
@@ -545,6 +821,20 @@ class Subtitles(QObject):
             self._done.emit(lambda r: cb(r) if job == self._job else None, res)
         threading.Thread(target=run, daemon=True).start()
 
+    @Slot(object, object)
+    def _finish(self, cb, res):
+        # GUI-thread guard for post-download loading, sync and result callbacks.
+        # The _bg wrapper still discards callbacks for an obsolete video.
+        try:
+            cb(res)
+        except Exception as exc:
+            from .console import log
+            log("subtitles", "Subtitle completion failed (" + type(exc).__name__ + ")", "error")
+            self._syncing = False
+            if self._resState == "searching":
+                self._resState, self._resText = "error", "Couldn't finish loading subtitles"
+            self._set("error", "Couldn't load the subtitles", "The subtitle could not be loaded. Try again.")
+
     def _key(self):
         return str(self._st.get("ssKey") or "").strip()
 
@@ -624,17 +914,27 @@ class Subtitles(QObject):
 
         def done(res):
             self._syncing = False
+            p = self._player
+            # This callback must release the auto-sync flag even after a
+            # video change, but old results must never overwrite the new
+            # video's status, reload its track, or leave it unscheduled.
+            try:
+                current = p.property("path") if p is not None else ""
+            except RuntimeError:
+                return
+            if current != video:
+                if current:
+                    self._check.start()
+                return
             if isinstance(res, Exception) or not res:
                 self._set("", "")
                 return
             moved = [(tid, f, sh, sc) for tid, f, sh, sc, conf in res if conf >= 0.25 and (abs(sh) >= 0.1 or sc != 1.0)]
-            p = self._player
-            if p is not None and p.property("path") == video:
-                for tid, *_ in moved:
-                    try:
-                        p.mpv.command("sub-reload", str(tid))
-                    except Exception:
-                        pass
+            for tid, *_ in moved:
+                try:
+                    p.mpv.command("sub-reload", str(tid))
+                except Exception:
+                    pass
             if moved:
                 tid, f, sh, sc = moved[0]
                 self._set("done", "Synced to this video",

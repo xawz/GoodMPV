@@ -2,8 +2,8 @@
 import os, shutil, sys
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 out = os.path.abspath(sys.argv[1])
-TYPES = (".py", ".qml", ".json", ".svg", ".png", ".ico", ".txt", ".spec", ".md")
-for n in ("goodmpv", "qml", "packaging"):
+TYPES = (".py", ".qml", ".json", ".svg", ".png", ".ico", ".txt", ".spec", ".md", ".glsl")
+for n in ("goodmpv", "qml", "packaging", "shaders"):
     shutil.rmtree(os.path.join(out, n), ignore_errors=True)
     for d, dirs, names in os.walk(os.path.join(here, n)):
         dirs[:] = [x for x in dirs if x not in ("__pycache__", "repo", "data")]

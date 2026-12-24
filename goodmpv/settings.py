@@ -48,6 +48,43 @@ def hwdec_for(choice, api):
 LIBZOOM = ["50%", "67%", "75%", "80%", "90%", "100%", "110%", "125%", "150%", "175%", "200%"]
 ACCENTS = ["#F59A23", "#4DA3FF", "#E5484D", "#3DD68C", "#B48CFF"]
 
+# The original Anime4K preference names and saved per-show identity are stable.
+_A4K_CHOICES = {
+    "a4k": ("Off", ("Off", "Anime only", "Always")),
+    "a4kMode": ("Automatic", ("Automatic", "A", "B", "C", "A+A", "B+B", "C+A")),
+    "a4kQ": ("High", ("Fast", "High")),
+}
+_A4K_ACTIONS = frozenset(("kAnime4K", "kAnime4KMode", "kA4k_A", "kA4k_B", "kA4k_C",
+                          "kA4k_AA", "kA4k_BB", "kA4k_CA"))
+
+
+def _a4k_value(key, value):
+    if key in _A4K_CHOICES:
+        default, choices = _A4K_CHOICES[key]
+        return value if isinstance(value, str) and value in choices else default
+    if key != "a4kShows":
+        return value
+    if not isinstance(value, dict):
+        return {}
+    clean = {}
+    for show, entry in value.items():
+        if not isinstance(show, str) or not show.strip() or not isinstance(entry, dict):
+            continue
+        # Keep valid old entries and future fields; only remove malformed known
+        # fields that would otherwise force filters or invalid shader presets.
+        entry = dict(entry)
+        if "on" in entry and type(entry["on"]) is not bool:
+            entry.pop("on")
+        if "mode" in entry and (not isinstance(entry["mode"], str) or entry["mode"] not in _A4K_CHOICES["a4kMode"][1]):
+            entry.pop("mode")
+        if entry:
+            clean[show] = entry
+    return clean
+
+
+def _valid_shortcut_list(value):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
 
 def _G(title, rows, note=""):
     return {"title": title, "note": note, "rows": [
@@ -112,6 +149,11 @@ def schema():
                 ["interp", "toggle", "Smooth motion", "Blends frames so 24 fps films pan smoothly on 60 Hz screens, without the “soap opera” look. Times video to your screen’s refresh, which needs a lot of GPU on 144 Hz+ screens with High quality scaling. mpv.net doesn’t do this unless video-sync is set too.", False],
                 ["deint", "select", "Deinterlacing", "Removes the comb-like lines in old TV recordings. Auto only acts on interlaced video.", "Off", ["Auto", "Always", "Off"]],
             ]),
+            _G("Anime upscaling (Anime4K)", [
+                ["a4k", "select", "Anime upscaling", "Sharpens anime and cleans up its lines when the picture is shown bigger than the video, like a 720p or 1080p episode on a 1440p or 4K screen. Anime only uses it for shows and films GoodMPV knows are anime. It switches itself off when the video already fills the window, and if your PC can’t keep up. It makes live action look painted. What you choose with the shortcuts is remembered for that show.", "Off", ["Off", "Anime only", "Always"]],
+                ["a4kMode", "select", "Upscaling mode", "Anime4K’s modes, each for a different kind of video. A: sharp, for most 1080p anime. B: softer, for 720p and anime with ringing around lines. C: cleans noise, for 480p and old DVDs. A+A, B+B and C+A add a second pass for very blurry or old video, and need more from the graphics card. Automatic picks A, B or C from the video’s resolution.", "Automatic", ["Automatic", "A", "B", "C", "A+A", "B+B", "C+A"]],
+                ["a4kQ", "seg", "Upscaling quality", "High is Anime4K’s best, for strong graphics cards (about a GTX 1080 / RTX 2060 or better). Fast is for weaker cards and laptops. If High drops frames, GoodMPV uses Fast by itself.", "High", ["Fast", "High"]],
+            ], "Shortcuts for the video you’re watching (change them in Settings → Shortcuts): Ctrl+1 to Ctrl+6 pick a mode, Ctrl+A turns it on or off, Ctrl+Shift+A tries the next mode. Anime4K by bloc97."),
             _G("HDR and Dolby Vision", [
                 ["dovi", "toggle", "Use Dolby Vision colours", "Reads the Dolby Vision data inside the file so colours come out right, on an SDR screen too. This is what stops Dolby Vision videos looking purple or green.", True],
                 ["tonemap", "select", "HDR tone mapping", "How HDR and Dolby Vision brightness is fitted to a normal (SDR) screen. Auto picks the best method for each video.", "BT.2390", ["Auto", "BT.2390", "Hable", "Reinhard"]],
@@ -243,6 +285,16 @@ def schema():
                 ["kZoom", "key", "Move and zoom the picture", "Hold it, then drag with the left mouse button to move the picture, and scroll to zoom. Press it twice quickly to put the picture back to normal.", ["Z"]],
                 ["kShot", "key", "Screenshot", "Saves the current frame to your screenshot folder.", ["Shift+S"]],
             ]),
+            _G("Anime upscaling (Anime4K)", [
+                ["kAnime4K", "key", "On / off", "Turns Anime4K on or off for the video you’re watching, whatever the setting says, so you can compare.", ["Ctrl+A"]],
+                ["kAnime4KMode", "key", "Next mode", "Tries the next mode on the video you’re watching: Automatic, A, B, C, A+A, B+B, C+A. Turns upscaling on if it was off.", ["Ctrl+Shift+A"]],
+                ["kA4k_A", "key", "Mode A", "Sharp, for most 1080p anime. Press it again to turn upscaling off.", ["Ctrl+1"]],
+                ["kA4k_B", "key", "Mode B", "Softer, for 720p and anime with ringing around lines. Press it again to turn upscaling off.", ["Ctrl+2"]],
+                ["kA4k_C", "key", "Mode C", "Cleans noise, for 480p and old DVDs. Press it again to turn upscaling off.", ["Ctrl+3"]],
+                ["kA4k_AA", "key", "Mode A+A", "Mode A with a second pass, for very blurry video. Needs more from the graphics card.", ["Ctrl+4"]],
+                ["kA4k_BB", "key", "Mode B+B", "Mode B with a second pass. Needs more from the graphics card.", ["Ctrl+5"]],
+                ["kA4k_CA", "key", "Mode C+A", "Mode C, then a sharpening pass. Needs more from the graphics card.", ["Ctrl+6"]],
+            ], "The same keys as Anime4K’s own guide. They act on the video you’re watching; Settings → Video has what happens by itself."),
             _G("Zoom (library and Settings)", [
                 ["kLibIn", "key", "Zoom in", "Draws the library, or Settings while it's open, bigger. Ctrl and the mouse wheel work too.", ["Ctrl+=", "Ctrl++"]],
                 ["kLibOut", "key", "Zoom out", "Draws the library, or Settings while it's open, smaller.", ["Ctrl+-"]],
@@ -294,13 +346,15 @@ class Settings(QObject):
         self._keyRows = [r for _, _, r in _rows(self._schema) if r["type"] == "key"]
         # values with no row in the window
         self._defaults.update({"lastVolume": 70, "winW": 1280, "winH": 720, "lastScreen": "", "winX": None, "winY": None, "perShow": {},
-                               "firstRun": True, "seenVersion": "", "scrollKeys": True, "leftClickKeys": True, "simklToken": "", "simklRefresh": "", "simklExpires": 0, "simklUser": "", "simklPicks": {}, "malOn": False, "malToken": "", "malRefresh": "", "malExpires": 0, "malUser": "", "malClient": "", "malPicks": {}, "wtSaved": [], "lastRoom": "", "skAuto": True, "skClient": "", "ssKey": "", "spPass": ""})
+                               "firstRun": True, "seenVersion": "", "a4kShows": {}, "scrollKeys": True, "leftClickKeys": True, "simklToken": "", "simklRefresh": "", "simklExpires": 0, "simklUser": "", "simklPicks": {}, "malOn": False, "malToken": "", "malRefresh": "", "malExpires": 0, "malUser": "", "malClient": "", "malPicks": {}, "wtSaved": [], "lastRoom": "", "skAuto": True, "skClient": "", "ssKey": "", "spPass": ""})
         self._v = copy.deepcopy(self._defaults)
         plain = False
         try:
             with open(self.path, encoding="utf-8") as f:
                 saved = json.load(f)
             self._v.update({k: v for k, v in saved.items() if k in self._defaults})
+            for key in (*_A4K_CHOICES, "a4kShows"):
+                self._v[key] = _a4k_value(key, self._v[key])
             locked = bool(saved.get("simklToken"))
             malLocked = bool(saved.get("malToken"))
             plain = any(saved.get(k) and not str(saved[k]).startswith(secret.MARK) for k in self.LOCKED)
@@ -336,6 +390,17 @@ class Settings(QObject):
                 if not any("MouseLeft" in self._v[r["key"]] for r in self._keyRows):
                     self._v["kPlay"].append("MouseLeft")
                 self._v["leftClickKeys"] = True            # a later explicit unbind must stay unbound
+            # Restoring Anime4K to an existing profile must not take keys the
+            # user assigned while these rows were absent. Explicit old lists,
+            # including [], stay as saved; only missing/corrupt rows get defaults.
+            added = {r["key"] for r in self._keyRows if r["key"] in _A4K_ACTIONS
+                     and not _valid_shortcut_list(saved.get(r["key"]))}
+            used = {k for r in self._keyRows if r["key"] not in added for k in self._v[r["key"]]}
+            for r in self._keyRows:
+                if r["key"] in added:
+                    keys = [k for k in r["default"] if k not in used]
+                    self._v[r["key"]] = keys
+                    used.update(keys)
         except (OSError, ValueError):
             pass
         self._snapshot = None
@@ -364,6 +429,7 @@ class Settings(QObject):
         and other changes still waiting for Apply aren't saved with it (the zoom keys use this)."""
         if hasattr(value, "toVariant"):
             value = value.toVariant()
+        value = _a4k_value(key, value)
         if self._snapshot is not None:
             self._snapshot[key] = value
             self.set(key, value)
@@ -450,6 +516,7 @@ class Settings(QObject):
     def set(self, key, value):
         if hasattr(value, "toVariant"):
             value = value.toVariant()
+        value = _a4k_value(key, value)
         if isinstance(value, float) and value.is_integer() and isinstance(self._defaults.get(key), int):
             value = int(value)
         if self._v.get(key) == value:

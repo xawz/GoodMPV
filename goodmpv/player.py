@@ -100,6 +100,11 @@ class MpvItem(QObject):
         self._settings = st
         from .settings import extra_options, mpv_options
         self.mpv["watch-later-directory"] = os.path.join(st.folder, "resume")
+        try:                                       # filters (Anime4K) are prepared once, then reused: no stutter next time
+            os.makedirs(os.path.join(st.folder, "cache", "shaders"), exist_ok=True)
+            self.mpv["gpu-shader-cache-dir"] = os.path.join(st.folder, "cache", "shaders")
+        except Exception:
+            pass
         _dropSavedSpeeds(os.path.join(st.folder, "resume"))
         for k, v in mpv_options(st._v).items():
             self._setOpt(k, v)
@@ -158,6 +163,9 @@ class MpvItem(QObject):
         elif key in ("audAnime", "audOther", "subLang", "audRemember", "subRemember", "perShow"):
             if key != "perShow":
                 self._applyLangsNow()
+            if key == "subLang":
+                self._cache.pop("sub", None)
+                self.tracksChanged.emit()
         else:
             new = mpv_options(st._v)
             old = getattr(self, "_lastOpts", {})
@@ -376,6 +384,8 @@ class MpvItem(QObject):
 
     def _tracks(self, kind):
         out = []
+        st = self._settings
+        mine = {str(st.get("subLang") or ""), "English"} if st is not None else {"English"}
         for t in self._g("track-list", []) or []:
             if t.get("type") != kind:
                 continue
@@ -384,7 +394,9 @@ class MpvItem(QObject):
             if t.get("codec"): extra.append(_CODECS.get(str(t["codec"]).lower(), str(t["codec"]).upper()))
             if t.get("demux-channel-count"): extra.append(_channels(t["demux-channel-count"]))
             if t.get("external"): extra.append("External")
-            out.append({"id": t.get("id"), "name": name, "detail": " · ".join(extra), "selected": bool(t.get("selected"))})
+            # subtitles in your language and English come first; the rest wait behind "Other languages"
+            own = kind != "sub" or bool(t.get("selected")) or bool(t.get("external")) or track_lang(t) in mine
+            out.append({"id": t.get("id"), "name": name, "detail": " · ".join(extra), "selected": bool(t.get("selected")), "mine": own})
         return out
 
     def _audioTracks(self):

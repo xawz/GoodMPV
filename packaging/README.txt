@@ -9,6 +9,11 @@ shows, your languages and sound. Simkl, MyAnimeList, SubSource and Syncplay are
 optional. Simkl and MyAnimeList have a "How?" button that shows how to get your free ID.
 With both connected, anime goes to MyAnimeList, movies and TV shows to Simkl.
 
+Anime4K upscaling controls are in Settings > Video; upscaling and preset modes
+can also be chosen with configurable shortcuts. The subtitle menu shows your preferred
+language, English and active/external tracks first, with other languages
+expandable. Supported RAR and 7z subtitle downloads can be opened.
+
 Library search defaults to local files. Choose Simkl to search its online catalog
 of TV shows, movies and anime using your configured Simkl client ID.
 Signing in is not required for catalog browsing, but it is for account actions.
