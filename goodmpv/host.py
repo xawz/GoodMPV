@@ -87,6 +87,8 @@ _u.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
 _u.GetAncestor.restype = wintypes.HWND
 _u.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
 _u.GetWindow.restype = wintypes.HWND
+_u.FindWindowExW.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+_u.FindWindowExW.restype = wintypes.HWND
 _u.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _u.IsWindow.argtypes = (wintypes.HWND,)
 _u.IsWindowVisible.argtypes = (wintypes.HWND,)
@@ -273,6 +275,9 @@ class Host(QRasterWindow):
         self._zOrderBusy = False
         self._zOrderFailed = False
         self._zClosing = False
+        self._fsTaskbarTimer = QTimer(self)
+        self._fsTaskbarTimer.setInterval(500)
+        self._fsTaskbarTimer.timeout.connect(self._repairTaskbarOverlap)
         self._fsMarks = {}
         self._fsMarkFailures = set()
         self._fsMarkBusy = False
@@ -1190,7 +1195,9 @@ class Host(QRasterWindow):
             return ""
         # The actual foreground can always use the previous active fullscreen
         # behavior. Strict monitor coverage is for the inactive lease only.
-        if self._appActive and self._foregroundOwned():
+        # Qt applicationStateChanged can lag the Win32 foreground transfer between
+        # our host and its owned interface. Native ownership is authoritative.
+        if self._foregroundOwned():
             return "active"
         screen = self._fullscreenMonitorBounds()
         if screen is None:
@@ -1265,6 +1272,7 @@ class Host(QRasterWindow):
             _log("window", "Fullscreen foreground geometry monitoring unavailable; inactive priority disabled.", "warn")
 
     def _unwatchFullscreen(self):
+        self._fsTaskbarTimer.stop()
         self._fsWatchEpoch += 1
         self._fsWatchPending = False
         for name in ("_fsLocationHook", "_fsForegroundHook"):
@@ -1341,6 +1349,60 @@ class Host(QRasterWindow):
             self._updateFullscreenZOrder()
 
     @staticmethod
+    def _fullscreenTaskbars():
+        """Only Explorer taskbar HWNDs, refreshed so Explorer restarts are harmless."""
+        result = []
+        for name in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+            h = None
+            for _ in range(8):
+                h = _u.FindWindowExW(None, h, name, None)
+                if not h:
+                    break
+                result.append(h)
+        return result
+
+    def _repairTaskbarOverlap(self):
+        """A late Shell raise can happen long after the initial settle timer.
+
+        Check only real taskbars on our actual fullscreen monitor, while the
+        current foreground policy permits a lease. No taskbar or foreign window
+        is changed; no focus is acquired. No timer in ordinary/windowed mode.
+        """
+        mode = self._fullscreenPriorityMode()
+        if mode != self._fsLeaseMode:
+            self._updateFullscreenZOrder()
+        if not mode:
+            self._fsTaskbarTimer.stop()
+            return
+        if self._zOrderBusy or (self._curtain is not None and self._curtain.opacity() > 0):
+            return
+        screen = self._fullscreenMonitorBounds()
+        if screen is None:
+            return
+        _, (l, t, r, b) = screen
+        bars = set()
+        for taskbar in self._fullscreenTaskbars():
+            rc = wintypes.RECT()
+            if (_u.IsWindowVisible(taskbar) and _u.GetWindowRect(taskbar, ctypes.byref(rc))
+                    and min(r, rc.right) > max(l, rc.left)
+                    and min(b, rc.bottom) > max(t, rc.top)):
+                bars.add(taskbar)
+        if not bars:
+            return
+        # The owned Quick window is transparent. Compare the taskbar against
+        # the video host, not the overlay's hit test, which can mask an overlap.
+        h = self._myHwnd
+        seen = set()
+        for _ in range(256):
+            h = _u.GetWindow(h, 3)   # GW_HWNDPREV: towards front of z-order
+            if not h or h in seen:
+                break
+            if h in bars:
+                self._updateFullscreenZOrder(force=True)
+                break
+            seen.add(h)
+
+    @staticmethod
     def _isTopmost(hwnd):
         return bool(hwnd and _u.IsWindow(hwnd) and
                     _u.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
@@ -1372,6 +1434,11 @@ class Host(QRasterWindow):
             return
         mode = self._fullscreenPriorityMode()
         priority = bool(mode)
+        if priority:
+            if not self._fsTaskbarTimer.isActive():
+                self._fsTaskbarTimer.start()
+        else:
+            self._fsTaskbarTimer.stop()
         if mode != "active":
             self._markFs(False)
         want = self._top or priority

@@ -222,6 +222,13 @@ def native(args):
         wait(app,lambda:host._fs() and reached("active"),"active own fullscreen")
         require(native_rect(c.h)==c.player_rect,"active host covers exact native monitor; temporary topmost and shell marks")
         c.foreground_safe()
+        # A Qt activation notification can lag behind the real native foreground
+        # (e.g. an owned transparent overlay takes focus during entry).
+        host._appActive=False
+        host._updateFullscreenZOrder()
+        require(c.mode()=="active" and c.top() and c.current_marks()==c.targets(),
+                "native foreground stays authoritative while Qt active state lags")
+        host._appActive=True
         c.deactivate(c.other)
         wait(app,lambda:reached("other-monitor"),"other monitor foreground keeps fullscreen")
         require(not host._appActive and native_rect(c.h)==c.player_rect and host._fsForegroundHook and host._fsLocationHook

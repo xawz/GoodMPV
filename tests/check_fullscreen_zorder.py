@@ -248,6 +248,17 @@ def run(args):
         require(True, "bounded fullscreen acquisition repairs a delayed topmost dock without extra activation")
         own_foreground_not_stolen()
 
+        # Explorer can reassert its taskbar well after the initial finite settle.
+        # Use only our test-owned dock, never modify a real taskbar.
+        host._fullscreenTaskbars = lambda: (d,)
+        run_for(1.5)
+        raise_dock()
+        require(above(d,h), "late taskbar reassertion occludes fullscreen after the settle expires")
+        wait(lambda: above(h,d) and (args.one_window or above(hwnd(overlay),d)),
+             "fullscreen must recover from a post-settle taskbar reassertion", timeout=2.0)
+        require(True, "late taskbar stacking repaired without activating player")
+        own_foreground_not_stolen()
+
         # Queue a fresh acquisition then deliberately deactivate before its
         # delayed stages. Old callbacks must not reclaim priority or marks.
         host._queueFullscreenZOrder()
@@ -257,7 +268,8 @@ def run(args):
              "deactivated fullscreen should release temporary topmost")
         rise_count=sum(on for _,on,_ in marks)
         raise_dock();run_for(1.4)
-        require(above(d,h) and not topmost(h) and not marked_now() and sum(on for _,on,_ in marks)==rise_count,
+        require(above(d,h) and not topmost(h) and not marked_now() and sum(on for _,on,_ in marks)==rise_count
+                and not host._fsTaskbarTimer.isActive(),
                 "deactivation cancels delayed repair, unmarks shell and retains normal desktop ordering")
         own_foreground_not_stolen()
 
@@ -270,7 +282,8 @@ def run(args):
         rise_count=sum(on for _,on,_ in marks)
         raise_dock();run_for(1.4)
         require(native_rect(h) == original_window_rect and not marked_now() and sum(on for _,on,_ in marks)==rise_count
-                and above(d,h), "fullscreen exit restores prior geometry and cancels all delayed repairs/marks")
+                and above(d,h) and not host._fsTaskbarTimer.isActive(),
+                "fullscreen exit restores prior geometry and cancels all delayed repairs/marks")
         own_foreground_not_stolen()
 
         # Explicit user-on-top remains distinct from temporary fullscreen
