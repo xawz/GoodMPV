@@ -190,6 +190,9 @@ def schema():
                 ["autoScan", "toggle", "Update the library automatically", "New, renamed and deleted files show up by themselves a few seconds later. Files that arrive while you watch something show up when you’re back in the library.", True],
                 ["posters", "toggle", "Official posters", "Shows each show’s and movie’s official poster. A poster.jpg in the folder always wins.", True],
             ]),
+            _G("Ratings", [
+                ["imdbRatingsPersonal", "toggle", "IMDb ratings fallback (personal use)", "When a title has an exact IMDb ID but Simkl has no IMDb score, download IMDb's official ratings dataset for local, personal non-commercial use only (about 9 MB initially, refreshed weekly when needed). Data is not shared or bundled. Terms: https://www.imdb.com/interfaces/", False],
+            ]),
             _G("Layout", [
                 ["secOrder", "order", "Section order", "The order of the sections in your library, top to bottom. Use the arrows to move a section up or down. Empty sections are always hidden.", "TV shows, Movies, Anime"],
             ]),
@@ -212,7 +215,7 @@ def schema():
         ]},
         {"id": "keys", "label": "Shortcuts", "icon": "M2 6h20v12H2zM6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10", "groups": [
             _G("Playing", [
-                ["kPlay", "key", "Play / pause", "Starts or pauses playback. Clicking the video does the same.", ["Space", "MouseMiddle"]],
+                ["kPlay", "key", "Play / pause", "Starts or pauses playback. Mouse click shortcuts work over the video.", ["Space", "MouseMiddle", "MouseLeft"]],
                 ["kSeekBack", "key", "Skip back", "Jumps back by the step set in Playback.", ["Left", "MouseLeft+WheelDown"]],
                 ["kSeekFwd", "key", "Skip forward", "Jumps forward by the step set in Playback.", ["Right", "MouseLeft+WheelUp"]],
                 ["kFrameBack", "key", "Previous frame", "Steps back one frame.", [","]],
@@ -222,8 +225,8 @@ def schema():
                 ["kSpeedUp", "key", "Faster", "Speeds playback up by 0.15. Hold it to keep going faster until you let go.", ["W"]],
                 ["kSpeedDown", "key", "Slower", "Slows playback down by 0.15. Hold it to keep going slower until you let go.", ["S"]],
                 ["kSpeedReset", "key", "Normal speed", "Puts playback back to normal speed (1×).", ["R"]],
-            ], "Click + and press a key, a combination like Ctrl+F, or a mouse button. Scrolling works too, also while holding the left or "
-               "right mouse button: hold it and scroll. A row can have up to 6. Click a key to remove it; "
+            ], "Click + and press a key, a combination like Ctrl+F, or a mouse button. Release the left or right button to bind a plain click, "
+               "or hold the left or right button and scroll for a scrolling shortcut. A row can have up to 6. Click a key to remove it; "
                "↺ puts a row back to how it was. The same key on two rows turns red. Esc cancels."),
             _G("Sound", [
                 ["kVolUp", "key", "Volume up", "Turns the volume up by 5%. The mouse wheel over the video does the same, unless you give scrolling to another row.", ["Up"]],
@@ -291,7 +294,7 @@ class Settings(QObject):
         self._keyRows = [r for _, _, r in _rows(self._schema) if r["type"] == "key"]
         # values with no row in the window
         self._defaults.update({"lastVolume": 70, "winW": 1280, "winH": 720, "lastScreen": "", "winX": None, "winY": None, "perShow": {},
-                               "firstRun": True, "seenVersion": "", "scrollKeys": True, "simklToken": "", "simklRefresh": "", "simklExpires": 0, "simklUser": "", "simklPicks": {}, "malOn": False, "malToken": "", "malRefresh": "", "malExpires": 0, "malUser": "", "malClient": "", "malPicks": {}, "wtSaved": [], "lastRoom": "", "skAuto": True, "skClient": "", "ssKey": "", "spPass": ""})
+                               "firstRun": True, "seenVersion": "", "scrollKeys": True, "leftClickKeys": True, "simklToken": "", "simklRefresh": "", "simklExpires": 0, "simklUser": "", "simklPicks": {}, "malOn": False, "malToken": "", "malRefresh": "", "malExpires": 0, "malUser": "", "malClient": "", "malPicks": {}, "wtSaved": [], "lastRoom": "", "skAuto": True, "skClient": "", "ssKey": "", "spPass": ""})
         self._v = copy.deepcopy(self._defaults)
         plain = False
         try:
@@ -325,6 +328,14 @@ class Settings(QObject):
                 for r in self._keyRows:
                     self._v[r["key"]] = self._v[r["key"]] + [k for k in r["default"] if "Wheel" in k and k not in used]
                 self._v["scrollKeys"] = True
+            if not saved.get("leftClickKeys"):            # left click used to be hard-wired to play/pause
+                old_play = saved.get("kPlay")
+                if not isinstance(old_play, list) or not all(isinstance(k, str) for k in old_play):
+                    # A sparse legacy file uses the old default list; honour an explicit owner on another row.
+                    self._v["kPlay"] = [k for k in self._defaults["kPlay"] if k != "MouseLeft"]
+                if not any("MouseLeft" in self._v[r["key"]] for r in self._keyRows):
+                    self._v["kPlay"].append("MouseLeft")
+                self._v["leftClickKeys"] = True            # a later explicit unbind must stay unbound
         except (OSError, ValueError):
             pass
         self._snapshot = None

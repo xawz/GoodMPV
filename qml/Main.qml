@@ -21,7 +21,7 @@ ApplicationWindow {
     // ---- settings (everything below follows them live)
     readonly property var st: settings
     readonly property var cfg: settings.values
-    readonly property bool noWindowDrag: zHeld            // read by host.py: drag pans the video then
+    readonly property bool noWindowDrag: zHeld || keyCapture   // pan or capture a shortcut, not a window drag
     readonly property color accent: cfg.accent || "#F59A23"
     readonly property color panel: "#1A1A20"
     readonly property color line: "#26262E"
@@ -164,8 +164,8 @@ ApplicationWindow {
     property double wheelAt: 0
     function scrollVideo(w, held) {
         var d = w.angleDelta.y || w.angleDelta.x          // Alt turns the wheel sideways
+        if (held && (d || w.pixelDelta.y || w.pixelDelta.x)) { surface.used = true; surface.usedAt = Date.now() }
         if (d === 0) return
-        if (held) surface.usedAt = Date.now()
         if (win.zHeld) { video.zoomBy(d > 0 ? 0.1 : -0.1); return }
         var name = settings.wheelName(held, w.modifiers, d > 0), a = win.keymap[name]
         if (!a) {
@@ -200,7 +200,8 @@ ApplicationWindow {
         } else if (!wantHub) {                    // the "open a file" screen
             wantHub = true; return
         } else if (hub.page === "show") {
-            s.push({ kind: "show", id: hub.curId })
+            var route = hub.detailRoute()
+            if (route) s.push({ kind: "show", route: route })
             hub.page = "home"
         } else return
         fwdStack = s
@@ -210,12 +211,15 @@ ApplicationWindow {
         var s = fwdStack.slice(), e = s.pop()
         fwdStack = s
         navigating = true
-        if (e.kind === "show") hub.openShow(e.id)
-        else if (e.kind === "player") playFrom(e.path, e.list && e.list.length ? e.list : [e.path])
+        if (e.kind === "show") {
+            // A remote show has no local library ID. Restore the exact route
+            // (including its origin), and never open an empty detail page.
+            if (!hub.restoreDetail(e.route)) fwdStack = []
+        } else if (e.kind === "player") playFrom(e.path, e.list && e.list.length ? e.list : [e.path])
         navigating = false
     }
     // opening something new forgets the Forward history, like a web browser
-    Connections { target: hub; function onCurIdChanged() { if (!win.navigating) win.fwdStack = [] } }
+    Connections { target: hub; function onDetailOpened() { if (!win.navigating) win.fwdStack = [] } }
     readonly property bool videoOn: !video.idle
     onVideoOnChanged: if (videoOn && !navigating) fwdStack = []
 
@@ -259,7 +263,7 @@ ApplicationWindow {
     function toggleMaximized() { host.toggleMaximized() }
     function toggleMenu(name) { openMenu = openMenu === name ? "" : name; poke() }
 
-    Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle) win.uiShown = false }
+    Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle && !together.startPending) win.uiShown = false }
     Timer { id: flashTimer; interval: 1100; onTriggered: flashBox.opacity = 0 }
 
     // playback progress under the GoodMPV button on the taskbar
@@ -329,12 +333,12 @@ ApplicationWindow {
         }
     }
 
-    // click = pause, double-click = maximise / restore (like the square button), hold Z = drag/scroll to move and zoom
+    // Click shortcuts apply to the video; a left double-click keeps its window action and Z pans/zooms.
     MouseArea {
         id: surface
         anchors.fill: parent
         hoverEnabled: true
-        acceptedButtons: Qt.LeftButton | Qt.RightButton     // right only to hold while scrolling
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
         property double usedAt: 0                            // when scrolling last used the held button: then it isn't a click
         property bool used: false
         onUsedAtChanged: used = true
@@ -343,32 +347,68 @@ ApplicationWindow {
         property real lx: 0
         property real ly: 0
         onPositionChanged: (m) => {
-            if (win.zHeld && (pressedButtons & Qt.LeftButton)) { video.panBy(m.x - lx, m.y - ly); lx = m.x; ly = m.y; return }
+            if (pressedButtons) {
+                if (win.zHeld && (pressedButtons & Qt.LeftButton)) { used = true; video.panBy(m.x - lx, m.y - ly); lx = m.x; ly = m.y; return }
+                if (Math.abs(m.x - lx) + Math.abs(m.y - ly) >= 6) used = true
+            }
             win.poke()
         }
+        onCanceled: used = true
         // A click while a menu is open only closes the menu; it doesn't pause or play.
         // Nor does the click that brings GoodMPV to the front from another app.
         property bool closing: false
         property bool focusing: false
         property double closedAt: 0
         onPressed: (m) => {
-            if (pressedButtons === m.button) used = false
-            if (m.button !== Qt.LeftButton) return
+            if (pressedButtons !== m.button) { used = true; return } // no plain click for overlapping buttons
+            used = false
             lx = m.x; ly = m.y
             focusing = host.focusClick()
             closing = win.openMenu !== ""
-            if (closing) { win.openMenu = ""; closedAt = Date.now() }
+            if (m.button === Qt.LeftButton && closing) { win.openMenu = ""; closedAt = Date.now() }
         }
-        // a single click pauses a moment later, once it's clear no second click follows,
-        // so a double-click only toggles fullscreen and playback never blips
-        property double pausedAt: 0
-        Timer { id: clickPause; interval: 250
-            onTriggered: { if (!video.idle) { video.togglePause(); surface.pausedAt = Date.now(); win.poke() } } }
-        onClicked: (m) => { if (m.button === Qt.LeftButton && !used && !closing && !focusing && !win.zHeld && !video.idle) clickPause.restart() }
+        // Wait for the system double-click interval before dispatching a single click, so
+        // double-click fullscreen never also fires the shortcut (which may not be reversible).
+        property string pendingClickAction: ""
+        function runPendingClick() {
+            var a = pendingClickAction
+            pendingClickAction = ""
+            if (a !== "" && !video.idle && !win.settingsOpen && !win.zHeld &&
+                    win.openMenu === "" && win.keymap["MouseLeft"] === a) win.doAction(a)
+        }
+        Timer {
+            id: clickAction
+            interval: Qt.styleHints.mouseDoubleClickInterval + 10
+            onTriggered: surface.runPendingClick()
+        }
+        function isPlainVideoClick(m) {
+            return !used && !host.clickScrolled(m.button) && !closing && !focusing && !win.zHeld && !video.idle &&
+                    !win.settingsOpen && win.openMenu === "" && Math.abs(m.x - lx) + Math.abs(m.y - ly) < 6
+        }
+        onReleased: (m) => {
+            // Qt can omit its composed clicked signal for a native right click. The matching
+            // release is the boundary we need; a held wheel, move, cancel or UI click is not a tap.
+            if (m.button !== Qt.RightButton || !isPlainVideoClick(m)) return
+            if (win.consoleOpen || wizardLoader.active || updatePanel.visible || welcome.shown ||
+                    (win.uiShown && (m.y < topBar.height || m.y >= bar.y))) return
+            var right = win.keymap["MouseRight"]
+            if (right && right !== "kZoom") win.doAction(right)
+        }
+        onClicked: (m) => {
+            if (m.button !== Qt.LeftButton || !isPlainVideoClick(m)) return
+            var a = win.keymap["MouseLeft"] || ""
+            if (a === "" || a === "kZoom") return
+            // Qt delivered a separate click, not a double-click (for example at another
+            // position). Don't drop the previous single-click shortcut.
+            if (clickAction.running) { clickAction.stop(); runPendingClick() }
+            pendingClickAction = a
+            clickAction.restart()
+        }
         onDoubleClicked: (m) => {
-            if (win.zHeld || m.button !== Qt.LeftButton || Date.now() - usedAt < 700) return
-            if (clickPause.running) clickPause.stop()
-            else if (Date.now() - pausedAt < 700 && !video.idle) video.togglePause()   // slow double-click: undo
+            if (m.button !== Qt.LeftButton) { m.accepted = false; return }
+            clickAction.stop()
+            pendingClickAction = ""
+            if (win.zHeld || Date.now() - usedAt < 700) return
             if (video.idle) win.toggleMaximized(); else win.toggleFullscreen()
         }
         onWheel: (w) => win.scrollVideo(w, pressedButtons)
@@ -430,7 +470,12 @@ ApplicationWindow {
         noticeGap.restart()
     }
     Timer { id: noticeGap; interval: 2800; onTriggered: win.nextNotice() }
-    Connections { target: together; function onNotice(msg) { win.notice(msg) } }
+    Connections {
+        target: together
+        function onNotice(msg) { win.notice(msg) }
+        // Keep the cancel control visible until the start is committed or canceled.
+        function onStartChanged() { win.poke() }
+    }
 
     // ------------------------------------------------------------ library
     // library zoom, like a browser: the pages are laid out smaller or bigger, then scaled to fill
@@ -564,8 +609,9 @@ ApplicationWindow {
 
     Rectangle {
         id: bar
+        objectName: "playbackBar"
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
-        height: 68 * win.k
+        height: 68 * win.k + (controls.twoRows ? controls.rowHeight + controls.rowGap : 0)
         color: "#9E000000"
         visible: !video.idle
         opacity: win.uiShown ? 1 : 0
@@ -644,13 +690,24 @@ ApplicationWindow {
             }
         }
 
-        // buttons
+        // buttons: stay centred where there is room, move within the free space otherwise.
+        // At narrow widths a second row keeps every control available without overlap.
         Item {
+            id: controls
+            objectName: "playbackControls"
             anchors { left: parent.left; right: parent.right; top: seek.bottom; leftMargin: 16; rightMargin: 16 }
-            height: 40 * win.k
+            readonly property real rowHeight: 40 * win.k
+            readonly property real rowGap: 4
+            readonly property real groupGap: 8
+            readonly property bool twoRows: leftGroup.width + playGroup.width + rightGroup.width + 2 * groupGap > width
+            readonly property bool sidesFit: leftGroup.width + rightGroup.width + groupGap <= width
+            height: rowHeight * (twoRows ? 2 : 1) + (twoRows ? rowGap : 0)
 
             Row {
-                anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                id: leftGroup
+                objectName: "playbackLeftGroup"
+                x: 0
+                y: (controls.twoRows ? controls.rowHeight + controls.rowGap : 0) + (controls.rowHeight - height) / 2
                 spacing: 2
                 IconButton { glyph: "library"; iconSize: 16; tip: "Back to the library"; onClicked: win.backToLibrary() }
                 IconButton { glyph: "settings"; tip: "Settings"; onClicked: win.openSettings() }
@@ -676,6 +733,7 @@ ApplicationWindow {
                     }
                 }
                 Text {
+                    objectName: "playbackTime"
                     anchors.verticalCenter: parent.verticalCenter
                     leftPadding: 12
                     text: win.cfg.timeFmt === "Time left" ? "−" + win.fmt(video.duration - video.position) : win.fmt(video.position) + " / " + win.fmt(video.duration)
@@ -684,22 +742,44 @@ ApplicationWindow {
             }
 
             Row {
-                anchors.centerIn: parent
+                id: playGroup
+                objectName: "playbackMiddleGroup"
+                // If the sides cannot share the lower row, keep the right group here.
+                x: {
+                    var start = controls.twoRows ? 0 : leftGroup.width + controls.groupGap
+                    var end = controls.width - width - (controls.twoRows && controls.sidesFit ? 0 : rightGroup.width + controls.groupGap)
+                    return Math.max(start, Math.min((controls.width - width) / 2, end))
+                }
+                y: (controls.rowHeight - height) / 2
                 spacing: 6
                 IconButton { glyph: "prevfile"; iconSize: 16; tip: "Previous file"; enabled: video.hasPrev; onClicked: video.fileStep(-1) }
                 SkipButton { id: backSkip; dir: -1 }
-                IconButton { glyph: video.paused ? "play" : "pause"; iconSize: 20; implicitWidth: 40 * win.k; implicitHeight: 40 * win.k; tip: video.paused ? "Play (Space)" : "Pause (Space)"; onClicked: video.togglePause() }
+                IconButton {
+                    objectName: "playbackPlayPause"
+                    glyph: together.startPending ? "clock" : (video.paused ? "play" : "pause")
+                    iconSize: 20; implicitWidth: 40 * win.k; implicitHeight: 40 * win.k
+                    active: together.startPending; dot: together.startPending ? "#FFC266" : "transparent"
+                    tip: together.startPending ? "Cancel synchronized start" + (together.startText ? "\n" + together.startText : "")
+                                               : (video.paused ? "Play" : "Pause") + win.keyTip("kPlay")
+                    Accessible.name: tip
+                    onClicked: video.togglePause()
+                }
                 SkipButton { id: fwdSkip; dir: 1 }
                 IconButton { glyph: "nextfile"; iconSize: 16; tip: "Next file"; enabled: video.hasNext; onClicked: video.fileStep(1) }
             }
 
             Row {
-                anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                id: rightGroup
+                objectName: "playbackRightGroup"
+                anchors.right: parent.right
+                y: (controls.twoRows && controls.sidesFit ? controls.rowHeight + controls.rowGap : 0) + (controls.rowHeight - height) / 2
                 spacing: 2
-                IconButton { id: togetherBtn; glyph: "together"; tip: together.state === "in" ? "Watch together: " + together.summary : "Watch together"; active: win.openMenu === "together"
-                    badge: together.state === "in" ? String(together.users.length) : ""; badgeColor: together.allReady ? "#5BD69A" : "#FFC266"
+                IconButton { id: togetherBtn; glyph: "together"
+                    tip: together.state === "in" ? "Watch together: " + together.summary + (together.startPending && together.startText ? "\n" + together.startText : "") : "Watch together"
+                    active: win.openMenu === "together"
+                    badge: together.state === "in" ? String(together.users.length) : ""; badgeColor: together.allReady && !together.startPending ? "#5BD69A" : "#FFC266"
                     onClicked: win.toggleMenu("together") }
-                IconButton { id: simklBtn; visible: tracker.curState !== "off"
+                IconButton { id: simklBtn; objectName: "playbackTrackerButton"; visible: tracker.curState !== "off"
                     glyph: tracker.curState === "none" ? "simkl_none" : tracker.curState === "watched" ? "simkl_watched" : "simkl_watching"
                     dim: tracker.curState === "checking" ? 0.5 : 1
                     tip: tracker.curState === "none" ? tracker.curService + ": no match" : tracker.curState === "watched" ? tracker.curService + ": marked as watched" : tracker.curState === "checking" ? tracker.curService + ": looking it up…" : tracker.curService + ": watching"
@@ -1172,7 +1252,11 @@ ApplicationWindow {
                 Column {
                     x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 1
                     Text { text: together.room; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
-                    Text { text: "on " + together.server + (togetherMenu.spread !== "" ? " · " + togetherMenu.spread : ""); color: "#9A9A9A"; font.pixelSize: 11 }
+                    Text {
+                        objectName: "watchTogetherStartStatus"
+                        text: together.startPending ? together.startText : ("on " + together.server + (togetherMenu.spread !== "" ? " · " + togetherMenu.spread : ""))
+                        color: together.startPending ? "#FFC266" : "#9A9A9A"; font.pixelSize: 11
+                    }
                 }
                 Button {
                     id: leaveBtn

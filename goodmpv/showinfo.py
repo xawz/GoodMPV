@@ -5,18 +5,22 @@ Everything is fetched in the background and cached on disk, so pages open instan
 Simkl is asked at most every few hours per show."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import datetime as dt
 import json
+import math
 import os
 import re
 import threading
 import time
 import urllib.parse
 import urllib.request
+import unicodedata
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from . import malpages
+from .console import log as _log
 from .anilist import NotAsked, Offline, key as _akey, season_in
 from .simkl import SimklError, _request
 
@@ -28,6 +32,116 @@ UA = "GoodMPV/1.0 (desktop media player)"
 
 def _key(t):
     return re.sub(r"[^a-z0-9]+", "", (t or "").lower().replace("&", "and"))
+
+
+def _ar_title_key(title):
+    # Match the subtitle controller's exact Unicode normalization. The older
+    # library group key drops non-Latin text and is only a coarse lookup bucket.
+    return "".join(c for c in str(title or "").casefold() if c.isalnum())
+
+
+# Rating links are exact provider title routes, never a title-search URL.
+_SIMKL_TITLE_URL = re.compile(r"https://simkl\.com/(?:tv|anime|movies)/[1-9][0-9]{0,18}")
+_IMDB_TITLE_ID = re.compile(r"tt[0-9]{7,12}")
+_IMDB_TITLE_URL = re.compile(r"https://www\.imdb\.com/title/tt[0-9]{7,12}/")
+
+
+def _simkl_id(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    value = str(value)
+    return value if re.fullmatch(r"[1-9][0-9]{0,18}", value) else ""
+
+
+def _imdb_id(value):
+    return value if isinstance(value, str) and _IMDB_TITLE_ID.fullmatch(value) and int(value[2:]) > 0 else ""
+
+
+def _provider_ids(node):
+    ids = node.get("ids") if isinstance(node, dict) else None
+    return ids if isinstance(ids, dict) else {}
+
+
+def _ids_match(ids, sid, *, require=False):
+    # A present provider ID must agree with the matched resource. Only the
+    # account fallback requires an explicit matching ID (not merely a map key).
+    present = [ids[k] for k in ("simkl", "simkl_id") if k in ids and ids[k] not in (None, "")]
+    return (not require or bool(present)) and all(_simkl_id(i) == sid for i in present)
+
+
+def _rating_kind(kind, account, sid, allowed):
+    """Prefer the actual fetched endpoint; a legacy cache can use a same-ID account kind."""
+    if kind in allowed:
+        return kind
+    if kind not in (None, ""):
+        return ""                   # contradictory kind, never guess another route
+    sk_id = _simkl_id(sid)
+    if sk_id and _ids_match(_provider_ids(account), sk_id, require=True):
+        raw = account.get("kind")
+        raw = "tv" if raw == "shows" else raw
+        if raw in allowed:
+            return raw
+    return ""
+
+
+def _rating_title(value):
+    # Match the exact local-rating resolver, retaining Unicode title identity.
+    # The old account _key deliberately drops non-ASCII; never use it as proof.
+    if not isinstance(value, str):
+        return ""
+    text = unicodedata.normalize("NFKC", value).casefold().replace("&", " and ")
+    return " ".join("".join(c if c.isalnum() else " " for c in text).split())
+
+
+def _rating_titles(node):
+    if not isinstance(node, dict):
+        return set()
+    values = [node.get(k) for k in ("title", "en_title", "title_en", "title_romaji")]
+    aliases = node.get("all_titles")
+    if isinstance(aliases, (list, tuple)):
+        values.extend(aliases)
+    alternatives = node.get("alt_titles")
+    if isinstance(alternatives, (list, tuple)):
+        values.extend(x.get("name") for x in alternatives if isinstance(x, dict))
+    return {key for value in values if (key := _rating_title(value))}
+
+
+def _rating_score(ratings, provider):
+    row = ratings.get(provider) if isinstance(ratings, dict) else None
+    value = row.get("rating") if isinstance(row, dict) else None
+    if isinstance(value, bool):
+        return None
+    try:
+        n = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return n if math.isfinite(n) and 0 < n <= 10 else None
+
+
+def rating_chips(sid, kind, metadata, account=None, *, allow_links=True):
+    """Existing provider ratings with canonical links from the already matched record."""
+    ids = _provider_ids(metadata)
+    sk_id = _simkl_id(sid)
+    simkl_url = imdb_url = ""
+    if allow_links and ((sk_id and _ids_match(ids, sk_id)) or
+                        (isinstance(sid, int) and sid < 0 and kind == "anime")):
+        if sk_id and kind in ("tv", "anime", "movies"):
+            simkl_url = f"https://simkl.com/{kind}/{sk_id}"
+        direct = _imdb_id(ids.get("imdb"))
+        account_ids = _provider_ids(account)
+        fallback = _imdb_id(account_ids.get("imdb")) if sk_id and _ids_match(account_ids, sk_id, require=True) else ""
+        # Do not choose between conflicting exact IDs for the same resource.
+        imdb = "" if direct and fallback and direct != fallback else direct or fallback
+        if imdb:
+            imdb_url = f"https://www.imdb.com/title/{imdb}/"
+    ratings = metadata.get("ratings") if isinstance(metadata, dict) else {}
+    chips = []
+    for provider, label, url in (("simkl", "Simkl", simkl_url), ("imdb", "IMDb", imdb_url)):
+        score = _rating_score(ratings, provider)
+        if score is not None:
+            chips.append({"text": f"{score:.1f} {label}", "star": provider == "simkl",
+                          "provider": provider, "url": url})
+    return chips, simkl_url
 
 
 def _when(s):
@@ -192,10 +306,21 @@ class ShowInfo(QObject):
         self._metaBusy = False
         self._calAt = 0
         self._rev = 0
+        self._rating_links = frozenset()
+        self._rating_sources = None
+        self._catalog_mem = OrderedDict()
+        self._catalog_hints = OrderedDict()
+        self._catalog_retry = OrderedDict()
+        self._catalog_busy = set()
+        self._catalog_limit_until = 0.0
+        self._catalog_closed = False
+        self._catalog_dir = os.path.join(self._dir, "catalog")
+        settings.valueChanged.connect(self._catalog_setting_changed)
         self._done.connect(lambda cb, res: cb(res))
         simkl.changed.connect(self._onSimkl)
         mal.changed.connect(self._onSimkl)
         mal.matched.connect(self._bump)
+        library.scanningChanged.connect(self._arLocalChanged)
         self._calTimer = QTimer(self, interval=3 * 3600 * 1000)
         self._calTimer.timeout.connect(self.refreshCalendar)
         self._calTimer.start()
@@ -433,20 +558,55 @@ class ShowInfo(QObject):
         return out
 
     # ------------------------------------------------------------ which Simkl show is this?
-    def _idFor(self, title, path):
+    def _idFor(self, title, path, *, with_evidence=False):
+        def result(sid, exact):
+            return (sid, exact) if with_evidence else sid
         picks = self._st.get("simklPicks") or {}
         p = picks.get(title)
         if p:
             ids = p.get("ids") or {}
             sid = ids.get("simkl") or ids.get("simkl_id")
             if sid:
-                return int(sid)
+                return result(int(sid), True)
         m = self._sk._matches.get(path) if path else None
         if m and m.get("show"):
             sid = (m["show"].get("ids") or {}).get("simkl") or (m["show"].get("ids") or {}).get("simkl_id")
             if sid:
-                return int(sid)
-        return self._byTitle.get(_key(title))
+                return result(int(sid), True)
+        return result(self._byTitle.get(_key(title)), False)
+
+    def _ratingLocalMatch(self, title, path, sid, data, exact):
+        if exact:
+            return True                       # existing explicit pick or matched file ID
+        show = data.get("show") if isinstance(data, dict) else None
+        sid_text = _simkl_id(sid)
+        if not isinstance(show, dict) or not sid_text or not _ids_match(_provider_ids(show), sid_text):
+            return False
+        key = _rating_title(title)
+        if not key:
+            return False
+        account = self._remote.get(sid) or {}
+        # A same-ID account record can provide a localized alias, but a title
+        # collision or unrelated account record is not identity evidence.
+        account_verified = _ids_match(_provider_ids(account), sid_text, require=True)
+        titles = _rating_titles(show)
+        if account_verified:
+            titles.update(_rating_titles(account))
+        if key not in titles:
+            return False
+        local = self._lib.item(path) if path else {}
+        year = str((local or {}).get("year") or "")
+        detail_year = str(show.get("year") or (account.get("year") if account_verified else "") or "")
+        if year and detail_year and year != detail_year:
+            return False
+        # A title-only fallback is ambiguous if another matching account entry
+        # cannot be excluded by the local year. Don't display another show's score.
+        for other, item in self._remote.items():
+            if other != sid and key in _rating_titles(item):
+                other_year = str(item.get("year") or "")
+                if not year or not other_year or year == other_year:
+                    return False
+        return True
 
     # ------------------------------------------------------------ fetching
     def _cachePath(self, sid):
@@ -517,21 +677,314 @@ class ShowInfo(QObject):
             self._fetch(sid, kind)
         return d
 
+    # ------------------------------------------------------------ public exact catalog pages
+    def attachRatingSources(self, sources):
+        self._rating_sources = sources
+        sources.changed.connect(self._bump)
+
+    @Slot(str, "QVariant")
+    def _catalog_setting_changed(self, key, value):
+        if key == "skClient":
+            self._catalog_retry.clear()
+            self._catalog_limit_until = 0.0
+            self._bump()
+
+    def closeCatalog(self):
+        self._catalog_closed = True
+        self._catalog_mem.clear()
+        self._catalog_hints.clear()
+        self._catalog_retry.clear()
+
+    @staticmethod
+    def _catalog_valid(doc, sid, kind):
+        if not isinstance(doc, dict) or doc.get("kind") != kind:
+            return False
+        show = doc.get("show")
+        if not isinstance(show, dict) or not isinstance(show.get("title"), str) or not show["title"].strip():
+            return False
+        typed = {"tv": ("show", "tv"), "anime": ("anime",), "movies": ("movie", "movies")}
+        return (kind in typed and (not show.get("type") or show["type"] in typed[kind]) and
+                _ids_match(_provider_ids(show), _simkl_id(sid), require=True) and isinstance(doc.get("eps"), list))
+
+    @Slot("QVariantMap")
+    def rememberCatalogResult(self, card):
+        # One validated public result, not an account association. Keep a
+        # small snapshot so an exact detail response missing a rating doesn't
+        # throw away the genuine score Simkl supplied just before the click.
+        sid = _simkl_id(card.get("sid"))
+        kind = card.get("kind")
+        ids = _provider_ids(card)
+        if not sid or kind not in ("tv", "anime", "movies") or card.get("source") != "simkl" or not _ids_match(ids, sid, require=True):
+            return
+        ratings = card.get("ratings") or {}
+        actual = {provider: {"rating": score} for provider in ("simkl", "imdb", "mal")
+                  if (score := _rating_score(ratings, provider)) is not None}
+        key = (int(sid), kind)
+        self._catalog_hints[key] = (_imdb_id(ids.get("imdb")), actual)
+        self._catalog_hints.move_to_end(key)
+        while len(self._catalog_hints) > 48:
+            self._catalog_hints.popitem(last=False)
+
+    def _catalog_with_hint(self, doc, sid, kind):
+        hint = self._catalog_hints.get((int(sid), kind))
+        if not hint or not self._catalog_valid(doc, sid, kind):
+            return doc
+        show = doc["show"]
+        ids = dict(_provider_ids(show))
+        known, ratings = hint
+        direct = _imdb_id(ids.get("imdb"))
+        conflict = bool(known and direct and known != direct)
+        if known and not direct:
+            ids["imdb"] = known
+        combined = dict(show.get("ratings")) if isinstance(show.get("ratings"), dict) else {}
+        for provider, row in ratings.items():
+            if provider == "imdb" and conflict:
+                continue
+            if _rating_score(combined, provider) is None:
+                combined[provider] = row
+        return dict(doc, show=dict(show, ids=ids, ratings=combined))
+
+    def _catalog_file(self, sid, kind):
+        return os.path.join(self._catalog_dir, f"{kind}-{sid}.json")
+
+    def _catalog_remember(self, key, doc):
+        self._catalog_mem[key] = doc
+        self._catalog_mem.move_to_end(key)
+        while len(self._catalog_mem) > 48:
+            self._catalog_mem.popitem(last=False)
+
+    def _catalog_cached(self, sid, kind):
+        key = (sid, kind)
+        if key in self._catalog_mem:
+            self._catalog_mem.move_to_end(key)
+            return self._catalog_mem[key]
+        # Reuse validated account data, but do not grow the account-memory
+        # cache with arbitrary catalog browsing.
+        doc = self._mem.get(sid)
+        if not self._catalog_valid(doc, sid, kind):
+            doc = None
+            for path in (self._catalog_file(sid, kind), self._cachePath(sid)):
+                try:
+                    if os.path.getsize(path) > 16 * 1024 * 1024:
+                        continue
+                    with open(path, encoding="utf-8") as f:
+                        candidate = json.load(f)
+                    if self._catalog_valid(candidate, sid, kind):
+                        doc = candidate
+                        break
+                except (OSError, ValueError, TypeError):
+                    continue
+        self._catalog_remember(key, doc)
+        return doc
+
+    def _catalog_store(self, sid, kind, doc):
+        self._catalog_remember((sid, kind), doc)
+        # Bound our separate disk cache without touching existing account data.
+        try:
+            os.makedirs(self._catalog_dir, exist_ok=True)
+            path = self._catalog_file(sid, kind)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(doc, f, ensure_ascii=False)
+            os.replace(tmp, path)
+            rows = []
+            for entry in os.scandir(self._catalog_dir):
+                if re.fullmatch(r"(?:tv|anime|movies)-[1-9][0-9]*\.json", entry.name) and entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    rows.append((st.st_mtime, st.st_size, entry.path))
+            rows.sort(reverse=True)
+            total = 0
+            for index, (_, size, file) in enumerate(rows):
+                total += size
+                if index >= 96 or total > 48 * 1024 * 1024:
+                    os.unlink(file)
+        except OSError:
+            pass
+
+    def _catalog_fetch(self, sid, kind, cid):
+        key = (sid, kind)
+        if self._catalog_closed or key in self._catalog_busy or len(self._catalog_busy) >= 2:
+            return
+        self._catalog_busy.add(key)
+        _log("library", f"Simkl catalog: loading exact {kind} #{sid}")
+
+        def work():
+            show = _request("GET", f"/{kind}/{sid}", cid, "", params={"extended": "full"}, timeout=15)
+            doc = {"at": time.time(), "kind": kind, "show": show, "eps": []}
+            if not self._catalog_valid(doc, sid, kind):
+                raise SimklError("Invalid exact Simkl detail", "schema")
+            if kind != "movies":
+                eps = _request("GET", f"/{kind}/episodes/{sid}", cid, "", params={"extended": "full"}, timeout=15)
+                if not isinstance(eps, list) or any(not isinstance(e, dict) for e in eps):
+                    raise SimklError("Invalid Simkl episode data", "schema")
+                doc["eps"] = eps
+            return doc
+
+        def done(res):
+            self._catalog_busy.discard(key)
+            if self._catalog_closed:
+                return
+            if isinstance(res, Exception):
+                status = getattr(res, "status", 0)
+                message = ("Simkl detail is rate limited. Try again later." if status == 429 else
+                           "Simkl client access is unavailable." if status in (401, 403, 412) else
+                           "Simkl title unavailable." if status == 404 else
+                           "Could not load exact Simkl details. Try again later.")
+                due = time.monotonic() + (900 if status == 429 else 300)
+                if status == 429:
+                    self._catalog_limit_until = due
+                self._catalog_retry[key] = (due, message)
+                self._catalog_retry.move_to_end(key)
+                while len(self._catalog_retry) > 96:
+                    self._catalog_retry.popitem(last=False)
+                _log("library", f"Simkl catalog: exact {kind} #{sid} unavailable", "warn")
+            else:
+                self._catalog_retry.pop(key, None)
+                self._catalog_store(sid, kind, res)
+                _log("library", f"Simkl catalog: loaded exact {kind} #{sid}")
+            self._bump()
+
+        self._bg(work, done)
+
+    def _catalog_doc(self, sid, kind):
+        if not _simkl_id(sid) or kind not in ("tv", "anime", "movies"):
+            return None, {"error": "Invalid Simkl title identity."}
+        sid = int(sid)
+        doc = self._catalog_cached(sid, kind)
+        try:
+            age = time.time() - float(doc.get("at") or 0) if doc else STALE + 1
+        except (ValueError, TypeError):
+            age = STALE + 1
+        if doc and 0 <= age <= STALE:
+            return doc, {}
+        cid = self._sk._cid()
+        if not cid:
+            return doc, {} if doc else {"error": "Configure a Simkl client ID to load catalog details."}
+        retry = self._catalog_retry.get((sid, kind))
+        if retry and time.monotonic() < retry[0]:
+            return doc, {} if doc else {"error": retry[1]}
+        if time.monotonic() < self._catalog_limit_until:
+            return doc, {} if doc else {"error": "Simkl detail is rate limited. Try again later."}
+        self._catalog_fetch(sid, kind, cid)
+        return doc, {} if doc else {"loading": True}
+
+    # ------------------------------------------------------------ on-demand ratings
+    @Slot()
+    def enableImdbRatings(self):
+        self._st.setKeep("imdbRatingsPersonal", True)
+
+    def _imdb_enrich(self, metadata, sid, kind, account=None, *, allow_links=True):
+        """Supplement only a missing real IMDb score; do not mutate tracker data."""
+        state = {"imdbRatingState": "unavailable", "imdbRatingOffer": False, "imdbAttribution": ""}
+        value = metadata
+        ratings = metadata.get("ratings") or {}
+        if _rating_score(ratings, "imdb") is not None:
+            state["imdbRatingState"] = "available"
+            return value, state
+        sources = self._rating_sources
+        if not allow_links or sources is None:
+            return value, state
+        ids = _provider_ids(metadata)
+        known = _imdb_id(ids.get("imdb"))
+        if isinstance(sid, int) and sid < 0 and not known:
+            # Exact MAL entry -> verified Simkl anime; never guess a title or
+            # inherit a different MAL season's IMDb rating.
+            matched = sources.for_mal(-sid)
+            if matched.get("state") == "checking":
+                state["imdbRatingState"] = "checking"
+            known = _imdb_id(_provider_ids(matched).get("imdb"))
+            if known:
+                value = dict(metadata, ids=dict(ids, imdb=known))
+            score = _rating_score(matched.get("ratings"), "imdb")
+            if score is not None:
+                value = dict(value, ratings=dict(ratings, imdb=dict(matched["ratings"]["imdb"])))
+                state["imdbRatingState"] = "available"
+                return value, state
+        sk_id = _simkl_id(sid)
+        if sk_id:
+            if not _ids_match(ids, sk_id):
+                return value, state
+            account_ids = _provider_ids(account)
+            fallback = _imdb_id(account_ids.get("imdb")) if _ids_match(account_ids, sk_id, require=True) else ""
+            if known and fallback and known != fallback:
+                return value, state
+            known = known or fallback
+        if not known:
+            return value, state
+        result = sources.imdb_rating(known)
+        state["imdbRatingState"] = result.get("state", "unavailable")
+        state["imdbRatingOffer"] = state["imdbRatingState"] == "disabled"
+        score = _rating_score({"imdb": result}, "imdb")
+        if state["imdbRatingState"] == "available" and score is not None:
+            from .rating_sources import IMDB_ATTRIBUTION
+            value = dict(value, ids=dict(_provider_ids(value), imdb=known),
+                         ratings=dict(value.get("ratings") or {}, imdb={"rating": score, "votes": result.get("votes", 0)}))
+            state["imdbAttribution"] = IMDB_ATTRIBUTION
+        return value, state
+
+    def _local_rating(self, title, category, path):
+        # Ratings-only results leave local playback, seasons and tracking UI intact.
+        kind = {"movie": "movies", "anime": "anime", "tv": "tv"}.get(category)
+        sources = self._rating_sources
+        value = {"title": title, "chips": [], "imdbRatingState": "unavailable"}
+        if not kind or sources is None or not title:
+            return value
+        local = self._lib.item(path) if path else {}
+        year = (local or {}).get("year") or 0
+        pick = (self._st.get("simklPicks") or {}).get(title) or {}
+        if pick and (pick.get("kind") in ("movie", "movies")) != (kind == "movies"):
+            pick = {}
+        match = (self._sk._matches.get(path) or {}) if path else {}
+        chosen = match.get("movie" if kind == "movies" else "show") or pick
+        ids = _provider_ids(chosen)
+        sid = _simkl_id(ids.get("simkl") or ids.get("simkl_id"))
+        metadata = {}
+        if sid and _ids_match(ids, sid, require=True):
+            sid = int(sid)
+            account = (self._movies if kind == "movies" else self._remote).get(sid) or {}
+            actual_kind = _rating_kind(None, account, sid, ("movies",) if kind == "movies" else ("tv", "anime")) or kind
+            doc, status = self._catalog_doc(sid, actual_kind)
+            metadata = dict(doc["show"], kind=actual_kind) if doc else dict(chosen, kind=actual_kind)
+            if status.get("loading"):
+                value["imdbRatingState"] = "checking"
+        else:
+            metadata = sources.for_local(title, year, kind)
+            if metadata.get("state") == "checking":
+                value["imdbRatingState"] = "checking"
+            sid = _simkl_id(_provider_ids(metadata).get("simkl") or _provider_ids(metadata).get("simkl_id"))
+            account = {}
+        if not sid:
+            return value
+        sid = int(sid)
+        actual_kind = metadata.get("kind") or kind
+        enriched, state = self._imdb_enrich(metadata, sid, actual_kind, account)
+        if value["imdbRatingState"] == "checking" and state["imdbRatingState"] == "unavailable":
+            state["imdbRatingState"] = "checking"
+        chips, _ = rating_chips(sid, actual_kind, enriched, account)
+        self._rememberRatingLinks(title, chips)
+        value.update(state, chips=chips)
+        return value
+
     # ------------------------------------------------------------ the show page
     @Slot(str, str, str, result="QVariantMap")
     def forShow(self, title, category, path):
-        if not self._on() or category == "movie":
-            return {}
+        self.clearRatingLinks()
+        if category == "movie" or not self._on():
+            return self._local_rating(title, category, path)
         if self._tr.ownsMal(path):
-            return self._malShow(title, path)
+            return self._malShow(title, path) or self._local_rating(title, category, path)
         if not self._skOn():
-            return {}
-        sid = self._idFor(title, path)
+            return self._local_rating(title, category, path)
+        sid, exact = self._idFor(title, path, with_evidence=True)
         if not sid:
-            return {}
+            return self._local_rating(title, category, path)
         d = self._get(sid, "anime" if category == "anime" else "tv")
         if not d:
             return {"loading": True}
+        if not self._ratingLocalMatch(title, path, sid, d, exact):
+            # The account title fallback is not an exact match; preserve local
+            # playback/seasons and resolve only the correct local ratings lazily.
+            return self._local_rating(title, category, path)
         return self._build(sid, d, category == "anime", self._remap(path, d))
 
     def _remap(self, path, d):
@@ -559,20 +1012,28 @@ class ShowInfo(QObject):
         return {}
 
     @Slot(int, str, result="QVariantMap")
-    def forId(self, sid, kind):
-        """Info for a show or movie straight from Simkl (it isn't in your folder)."""
-        if not self._on() or not sid:
+    @Slot(int, str, bool, result="QVariantMap")
+    def forId(self, sid, kind, public=False):
+        """Info for an exact Simkl or MAL title, including public catalog pages."""
+        self.clearRatingLinks()
+        if not sid:
             return {}
         if sid < 0:
-            return self._malEntryPage(sid) if self._malOn() else {}
-        d = self._get(sid, kind)
-        if not d:
-            return {"loading": True}
+            return self._malEntryPage(sid) if self._malOn() and not public else {}
+        if public or not self._skOn():
+            d, status = self._catalog_doc(sid, kind)
+            if not d:
+                return status
+            d = self._catalog_with_hint(d, sid, kind)
+        else:
+            d = self._get(sid, kind)
+            if not d:
+                return {"loading": True}
         if kind == "movies" or d.get("kind") == "movies":
             return self._buildMovie(sid, d)
         return self._build(sid, d, kind == "anime" or d.get("kind") == "anime")
 
-    def _build(self, sid, d, anime, remap=None, mine=None):
+    def _build(self, sid, d, anime, remap=None, mine=None, *, allow_rating_links=True):
         remap = remap or {}
         show, eps = d["show"], d["eps"]
         mine = (self._remote.get(sid) or {}) if mine is None else mine
@@ -590,6 +1051,7 @@ class ShowInfo(QObject):
             when = _when(e.get("date"))
             aired = bool(e.get("aired")) or (when is not None and when <= now)
             rows.append({"season": s, "sk": sk, "episode": n, "code": _code(s, n), "title": e.get("title") or "",
+                         "malWatch": (-int(e["mal"]), int(e["malEp"])) if sid < 0 else None,
                          "aired": aired, "watched": (sk, n) in seen, "when": when,
                          "img": (e["img"] if e["img"].startswith("https://") else f"{IMG_HOST}/episodes/{e['img']}_w.jpg") if e.get("img") else ""})
         rows.sort(key=lambda r: (r["season"], r["episode"]))
@@ -604,14 +1066,14 @@ class ShowInfo(QObject):
             bits.append(show["network"])
         if show.get("runtime"):
             bits.append(f"{show['runtime']} min")
-        chips = []
-        rt = show.get("ratings") or {}
-        if (rt.get("simkl") or {}).get("rating"):
-            chips.append({"text": f"{rt['simkl']['rating']:.1f} Simkl", "star": True})
-        if (rt.get("imdb") or {}).get("rating"):
-            chips.append({"text": f"{rt['imdb']['rating']:.1f} IMDb", "star": False})
-        if (rt.get("mal") or {}).get("rating"):
-            chips.append({"text": f"{rt['mal']['rating']:.2f} MAL", "star": sid < 0})
+        rating_kind = _rating_kind(d.get("kind"), mine, sid, ("tv", "anime"))
+        allowed = allow_rating_links and d.get("kind") != "movies"
+        rated_show, imdb_state = self._imdb_enrich(show, sid, rating_kind, mine, allow_links=allowed)
+        chips, simkl_url = rating_chips(sid, rating_kind, rated_show, mine, allow_links=allowed)
+        self._rememberRatingLinks(name, chips)
+        score = _rating_score(show.get("ratings"), "mal")
+        if score is not None:
+            chips.append({"text": f"{score:.2f} MAL", "star": sid < 0})
         if sid < 0 and show.get("rank"):
             chips.append({"text": f"#{show['rank']} on MyAnimeList", "star": False})
         if show.get("certification"):
@@ -661,22 +1123,30 @@ class ShowInfo(QObject):
         by_season = {}
         for r in rows:
             ext = r["aired"] and not r["watched"]
+            ar_query = self._arQuery(sid, name, show.get("year") or mine.get("year"), r["sk"], r["episode"])
+            if ar_query:
+                ar_query["localSeason"] = r["season"]
+                if r["malWatch"]:
+                    # MAL pages can combine seasons/cours; watch eligibility follows
+                    # the actual entry and its relative episode, not the page number.
+                    ar_query["watch_service_id"], ar_query["watch_episode"] = r["malWatch"]
             by_season.setdefault(r["season"], []).append({
                 "season": r["season"], "skSeason": r["sk"], "episode": r["episode"], "code": r["code"], "title": r["title"],
+                "arQuery": ar_query,
                 "aired": r["aired"], "watched": r["watched"], "ext": ext, "img": r["img"],
                 "extUrl": ext_url(name, r["season"], r["episode"], anime) if ext else "",
                 "alt": alt_episode(name, show.get("en_title"), r["season"], r["episode"], anime) if ext else {},
                 "when": ("aired " + _date(r["when"], False)) if r["aired"] and r["when"] else (_date(r["when"]) + " · " + _rel(r["when"]) if r["when"] else ("" if r["aired"] else "Date not announced")),
                 "soon": bool(r["when"]) and not r["aired"] and _days(r["when"]) <= 7})
         mal = str((show.get("ids") or {}).get("mal") or "")
-        return {"ok": True, "title": name, "altTitle": show.get("en_title") or "", "anime": anime,
+        return {**imdb_state, "ok": True, "title": name, "altTitle": show.get("en_title") or "", "anime": anime,
                 "watching": mine.get("status") == "watching",
                 "wide": (show["fanart"] if show["fanart"].startswith("https://") else f"{IMG_HOST}/fanart/{show['fanart']}_w.jpg") if show.get("fanart") else poster_url(show.get("poster")),
                 "service": "Simkl",
                 "malUrl": ("https://myanimelist.net/anime/" + mal if mal.isdigit() else
                            "https://myanimelist.net/anime.php?cat=anime&q=" + urllib.parse.quote(name)) if anime else "",
                 "badge": label, "badgeGreen": status == "airing", "line": " · ".join(bits),
-                "simklUrl": f"https://simkl.com/{'anime' if anime else 'tv'}/{sid}", "sid": sid,
+                "simklUrl": simkl_url, "sid": sid,
                 "poster": poster_url(show.get("poster")),
                 "chips": chips, "overview": (show.get("overview") or "").strip(), "next": next_,
                 "progress": prog, "info": info, "seasons": {str(k): v for k, v in by_season.items()},
@@ -704,6 +1174,11 @@ class ShowInfo(QObject):
                 mine = have.get(e["episode"])
                 if mine is not None:
                     mine = dict(mine)
+                    mine["arQuery"] = dict(e.get("arQuery") or {})
+                    if mine["arQuery"] and e["watched"] and mine.get("partial") and not mine.get("watched"):
+                        # Existing merged-row semantics allow a local rewatch in
+                        # progress to be displayed as unwatched despite service history.
+                        mine["arQuery"]["watch_local_rewatch"] = True
                     if e.get("img"):
                         mine["still"] = e["img"]            # the official still instead of a frame from the file
                     if e["aired"] and not e["watched"] and not mine.get("watched"):
@@ -715,6 +1190,7 @@ class ShowInfo(QObject):
                 if not e["aired"] and not e["soon"] and any(not x["aired"] and x["episode"] < e["episode"] for x in eps):
                     continue                                    # only the next one or two still to come
                 have[e["episode"]] = {"simkl": True, "season": n, "skSeason": e.get("skSeason", n), "episode": e["episode"], "code": e["code"],
+                                       "arQuery": e.get("arQuery") or {},
                                       "label": f"Episode {e['episode']}" + (" · " + e["title"] if e["title"] and not e["title"].lower().startswith("episode") else ""),
                                       "info": e["code"] + (" · " + e["when"] if e["aired"] and e["when"] else ""), "missing": e["aired"], "future": not e["aired"],
                                       "watched": e["watched"], "ext": e["ext"], "extUrl": e["extUrl"], "alt": e["alt"],
@@ -762,6 +1238,28 @@ class ShowInfo(QObject):
             second = {"url": _uindex(q, 2, True), "icon": "uindex_logo.png", "tip": f"Find {code} on uindex.org, biggest first"}
         return [{"url": "https://ext.to/browse/?q=" + urllib.parse.quote(q) + "&cat=2&sub_cat=71&sort=size&order=desc",
                  "icon": "ext_logo.png", "tip": f"Find {code} on ext.to, biggest first", "code": code}, dict(second, code=code)]
+
+    def _rememberRatingLinks(self, title, chips):
+        # At most two URLs: those actually issued for the current detail model.
+        self._rating_links = frozenset((c["provider"], c["url"], str(title)) for c in chips if c.get("url"))
+
+    @Slot()
+    def clearRatingLinks(self):
+        self._rating_links = frozenset()
+
+    @Slot(str, str, str, result=bool)
+    def openRatingLink(self, provider, url, title):
+        if not all(isinstance(v, str) for v in (provider, url, title)):
+            return False
+        pattern = {"simkl": _SIMKL_TITLE_URL, "imdb": _IMDB_TITLE_URL}.get(provider)
+        if (not pattern or not pattern.fullmatch(url) or
+                (provider, url, title) not in self._rating_links):
+            return False
+        label = "Simkl" if provider == "simkl" else "IMDb"
+        safe_title = " ".join("".join(c for c in title if c.isprintable()).split())[:160]
+        _log("library", f"Opening {label} rating for {safe_title}")
+        self.openUrl(url)
+        return True
 
     @Slot(str)
     def openUrl(self, url):
@@ -989,12 +1487,11 @@ class ShowInfo(QObject):
             bits.append(", ".join(mv["genres"][:3]))
         if mv.get("runtime"):
             bits.append(_hm(mv["runtime"]))
-        chips = []
-        rt = mv.get("ratings") or {}
-        if (rt.get("simkl") or {}).get("rating"):
-            chips.append({"text": f"{rt['simkl']['rating']:.1f} Simkl", "star": True})
-        if (rt.get("imdb") or {}).get("rating"):
-            chips.append({"text": f"{rt['imdb']['rating']:.1f} IMDb", "star": False})
+        rating_kind = _rating_kind(d.get("kind"), mine, sid, ("movies",))
+        allowed = d.get("kind") not in ("tv", "anime")
+        rated_movie, imdb_state = self._imdb_enrich(mv, sid, rating_kind, mine, allow_links=allowed)
+        chips, simkl_url = rating_chips(sid, rating_kind, rated_movie, mine, allow_links=allowed)
+        self._rememberRatingLinks(name, chips)
         if mv.get("certification"):
             chips.append({"text": mv["certification"], "star": False})
         if mine.get("rating"):
@@ -1003,11 +1500,11 @@ class ShowInfo(QObject):
             chips.append({"text": "On your list · " + _STATUS.get(mine["status"], mine["status"]), "star": False})
         rel = _when(mv.get("released"))
         added = _when(mine.get("added"))
-        return {"ok": True, "movie": True, "title": name, "badge": badge, "badgeGreen": green, "line": " · ".join(bits),
+        return {**imdb_state, "ok": True, "movie": True, "title": name, "badge": badge, "badgeGreen": green, "line": " · ".join(bits),
                 "chips": chips, "overview": (mv.get("overview") or "").strip(), "next": nxt,
                 "ext": {"label": "Find on ext.to", "url": movie_ext_url(name, year)},
                 "alt": {"url": _uindex(f"{name} {year}" if year else name, 1), "icon": "uindex_logo.png", "tip": "Find on uindex.org"},
-                "simklUrl": f"https://simkl.com/movies/{sid}", "poster": poster_url(mv.get("poster")),
+                "simklUrl": simkl_url, "poster": poster_url(mv.get("poster")),
                 "watched": mine.get("status") == "completed",
                 "released": bool(th and th <= now) or bool(dg and dg <= now),
                 "details": [{"k": "Released", "v": (rel.strftime("%b ") + str(rel.day) + rel.strftime(", %Y")) if rel else "—"},
@@ -1130,12 +1627,10 @@ class ShowInfo(QObject):
     def _unwatched(it):
         return max(0, int(it.get("total") or 0) - int(it.get("notAired") or 0) - int(it.get("count") or 0))
 
-    def _nextUp(self, sid, it):
-        """'S03 E01': what to watch next. Simkl names none once you've seen the newest episode, also when
-        you skipped earlier ones: then it's the first aired episode you haven't seen."""
-        anime = it.get("kind") == "anime"
+    def _nextCode(self, sid, it):
+        """Exact episode code behind My List's next-to-watch caption."""
         if it.get("next"):
-            return _short(it["next"], anime)
+            return str(it["next"])
         seen = {tuple(w) for w in it.get("watched") or []}
         if seen:
             d = self._get(sid, self._kind(it)) or {}
@@ -1143,8 +1638,124 @@ class ShowInfo(QObject):
                           if e.get("type") == "episode" and e.get("aired") and e.get("episode"))
             todo = [k for k in todo if k not in seen]
             if todo:
-                return _short("S%02dE%02d" % todo[0], anime)
-        return f"{self._unwatched(it)} left"
+                return "S%02dE%02d" % todo[0]
+        return ""
+
+    def _nextUp(self, sid, it):
+        code = self._nextCode(sid, it)
+        return _short(code, it.get("kind") == "anime") if code else f"{self._unwatched(it)} left"
+
+    @staticmethod
+    def _arQuery(sid, title, year, season, episode):
+        """An identified episode, independent of whether it exists in your folder."""
+        try:
+            year, season, episode = int(year or 0), int(season), int(episode)
+        except (TypeError, ValueError):
+            return {}
+        if not str(title or "").strip() or season < 1 or episode < 1:
+            return {}
+        return {"kind": "episode", "title": str(title).strip(), "year": year,
+                "season": season, "episode": episode, "service_id": int(sid or 0)}
+
+    def isArabicWatched(self, path, query):
+        """Known watched evidence for this exact AR target; GUI thread only, no I/O."""
+        query = query if isinstance(query, dict) else {}
+        episode_query = query.get("kind") == "episode"
+        sid = season = episode = 0
+        remote_watched = False
+        if episode_query:
+            try:
+                sid = int(query.get("service_id") or 0)
+                season, episode = int(query["season"]), int(query["episode"])
+                if sid > 0 and season > 0 and episode > 0:
+                    item = self._remote.get(sid) or {}
+                    remote_watched = any(pair == (season, episode) or pair == [season, episode]
+                                         for pair in item.get("watched") or ())
+                elif sid < 0 and self._malOn():
+                    # On a My List card, MAL's id and next episode are already
+                    # entry-relative. For a combined detail page, use its exact part.
+                    watch_sid = int(query.get("watch_service_id", sid))
+                    watch_ep = int(query.get("watch_episode", episode))
+                    remote_watched = (watch_sid < 0 and watch_ep > 0 and
+                                      watch_ep in self._mal.watchedOf(-watch_sid))
+            except (KeyError, TypeError, ValueError):
+                return False
+        exact_title = _ar_title_key(query.get("title")) if episode_query else ""
+        candidates = [path] if path else []
+        if episode_query and isinstance(query.get("watch_local_paths"), (list, tuple)):
+            candidates.extend(query["watch_local_paths"])
+        for candidate in candidates:
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            item = self._lib._byPath.get(candidate)
+            if not item:
+                continue
+            if episode_query:
+                # Revalidate current parsed identity, including remapped local season,
+                # rather than trusting an old path or another release of another episode.
+                try:
+                    local_season = int(query.get("localSeason", season))
+                    year = int(query.get("year") or 0)
+                    local_year = int(item.get("year") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if (item.get("kind") != "episode" or item.get("season") != local_season or
+                        item.get("episode") != episode or not exact_title or
+                        _ar_title_key(item.get("show")) != exact_title or
+                        (year and local_year and year != local_year)):
+                    continue
+            if self._lib.isWatched(candidate):
+                return True
+            # This flag comes only from an exact merged detail row that the
+            # established UI considers a local unwatched rewatch. It is never set on
+            # an hourly/current-next card. Local watched always takes precedence.
+            if candidate == path and query.get("watch_local_rewatch") is True:
+                return False
+        return remote_watched
+
+    def _arLocalPaths(self, query, groups, kind):
+        """Only local versions of this exact next-up episode, not any episode of its show."""
+        if not query:
+            return []
+        title = _ar_title_key(query["title"])
+        if not title:
+            return []
+        matches = []
+        # Legacy Library groups can merge different non-Latin titles. Search
+        # the existing bucket (including an empty ASCII key), then validate
+        # the actual parsed episode's title before selecting any local path.
+        for group in groups.get((kind, _key(query["title"])), []):
+            for e in group.get("eps") or []:
+                if (e.get("kind") != "episode" or e.get("season") != query["season"] or
+                        e.get("episode") != query["episode"] or _ar_title_key(e.get("show")) != title):
+                    continue
+                year = e.get("year") or 0
+                if year and query["year"] and str(year) != str(query["year"]):
+                    continue
+                if e.get("path"):
+                    matches.append(e["path"])
+        return matches
+
+    def _arLocalPath(self, query, groups, kind):
+        # Multiple different versions have no single selected release; still check the remote episode.
+        matches = self._arLocalPaths(query, groups, kind)
+        return matches[0] if len(matches) == 1 else ""
+
+    def _myListCard(self, sid, it, groups):
+        kind = self._kind(it)
+        code = self._nextCode(sid, it)
+        cap = _short(code, kind == "anime") if code else f"{self._unwatched(it)} left"
+        match = re.fullmatch(r"(?:S(\d+))?E(\d+)", code.strip().upper())
+        query = self._arQuery(sid, it.get("title"), it.get("year"),
+                              int(match.group(1) or 1), int(match.group(2))) if match else {}
+        paths = self._arLocalPaths(query, groups, kind)
+        path = paths[0] if len(paths) == 1 else ""
+        if query and paths:
+            # Watch-only metadata; the selector still does not choose between releases.
+            query["watch_local_paths"] = paths
+        return self._card(sid, it, kind, cap=cap, cnt=self._unwatched(it), arQuery=query,
+                          arPath=path, arWatched=self.isArabicWatched(path, query),
+                          arTarget=_code(query["season"], query["episode"]) if query else "")
 
     def _makeLists(self):
         if not self._on():
@@ -1170,7 +1781,12 @@ class ShowInfo(QObject):
                 latest[sid] = max(latest.get(sid, 0), w.timestamp())
         watching = [(sid, it) for sid, it in self._remote.items() if it.get("status") == "watching" and self._unwatched(it) > 0]
         watching.sort(key=lambda x: (self._unwatched(x[1]) == 0, -latest.get(x[0], 0), -_ts(x[1].get("lastAt"))))
-        mylist = [self._card(sid, it, self._kind(it), cap=self._nextUp(sid, it), cnt=self._unwatched(it)) for sid, it in watching]
+        # Index just the already parsed show groups (never touch video files here).
+        groups = {}
+        for kind in ("tv", "anime"):
+            for group in getattr(self._lib, "_items", {}).get(kind, []):
+                groups.setdefault((kind, _key(group.get("title"))), []).append(group)
+        mylist = [self._myListCard(sid, it, groups) for sid, it in watching]
 
         # airing next: shows you watch or plan to, and movies you plan to see
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1252,6 +1868,31 @@ class ShowInfo(QObject):
             plan["Movies" if k == "movies" else ("Anime" if k == "anime" else "TV")].append(c)
         self._lists = {"recent": recent, "mylist": mylist, "airing": airing, "plan": plan,
                        "today": now.strftime("Today is %A, %B ") + str(now.day)}
+
+    def _arLocalChanged(self):
+        if self._lib.scanning or not self._lists.get("mylist"):
+            return
+        groups = {}
+        for kind in ("tv", "anime"):
+            for group in getattr(self._lib, "_items", {}).get(kind, []):
+                groups.setdefault((kind, _key(group.get("title"))), []).append(group)
+        rows, changed = [], False
+        for card in self._lists["mylist"]:
+            query = dict(card.get("arQuery") or {})
+            query.pop("watch_local_paths", None)
+            paths = self._arLocalPaths(query, groups, card.get("kind"))
+            path = paths[0] if len(paths) == 1 else ""
+            if query and paths:
+                query["watch_local_paths"] = paths
+            watched = self.isArabicWatched(path, query)
+            if (path != card.get("arPath", "") or query != card.get("arQuery", {}) or
+                    watched != card.get("arWatched", False)):
+                card = dict(card, arPath=path, arQuery=query, arWatched=watched)
+                changed = True
+            rows.append(card)
+        if changed:
+            self._lists = dict(self._lists, mylist=rows)
+            self._bump()
 
     def _listsP(self):
         return self._lists

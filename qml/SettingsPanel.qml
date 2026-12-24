@@ -7,6 +7,7 @@ import QtQuick.Shapes
 // Cancel puts back what you had when you opened it; Apply / Done save to disk.
 Item {
     id: root
+    objectName: "shortcutSettingsPanel"
     anchors.fill: parent
     signal closed()
 
@@ -24,7 +25,10 @@ Item {
 
     Connections { target: settings; function onChanged() { root.dirty = settings.dirty() } }
     Component.onCompleted: { settings.begin(); dirty = false; forceActiveFocus() }
-    Keys.onEscapePressed: finish()
+    Keys.onEscapePressed: {
+        if (capturing !== "") stopCapture()
+        else finish()
+    }
     // zoom keys (Settings → Shortcuts → Zoom) work here too and zoom this window
     function hasKey(action, name) {
         var l = vals[action]
@@ -70,6 +74,7 @@ Item {
         if (a === "" || name === "") return
         if (a === "kZoom" && name.indexOf("Mouse") + name.indexOf("Wheel") > -2) { say("This one needs a key you can hold."); return }
         if (["kLibIn", "kLibOut", "kLibReset"].indexOf(a) >= 0 && name.indexOf("Wheel") >= 0) { say("Scrolling shortcuts work over the video. Here, Ctrl and the wheel already zooms."); return }
+        if (["kLibIn", "kLibOut", "kLibReset"].indexOf(a) >= 0 && (name === "MouseLeft" || name === "MouseRight")) { say("Mouse click shortcuts work over the video."); return }
         var other = settings.bindKey(a, name)
         keyNote = other !== "" ? settings.keyLabel(name) + " is also on " + other + ". Remove one of the red ones." : ""
         if (keyNote !== "") noteT.restart()
@@ -85,19 +90,37 @@ Item {
             if (n !== "") root.takeKey(n)
         }
     }
-    MouseArea {                            // while waiting: a mouse button or scrolling becomes the key, a plain click cancels
+    MouseArea {                            // while waiting: a button or scrolling becomes the shortcut
         id: capMouse
         anchors.fill: parent; z: 1000
         property int held: 0               // left / right held down: the scroll that follows goes with it
+        property real downX: 0
+        property real downY: 0
+        property bool invalidClick: false
+        onPositionChanged: (m) => {
+            if (held && Math.abs(m.x - downX) + Math.abs(m.y - downY) >= 6) invalidClick = true
+        }
         // stays a moment after the first notch, so the rest of the scroll doesn't move the list
         visible: root.capturing !== "" || pressed || capWheel.running
         Timer { id: capWheel; interval: 400 }
         acceptedButtons: Qt.AllButtons
-        onReleased: (m) => { held &= ~m.button; if (root.capturing !== "") root.stopCapture() }
-        onCanceled: held = 0
+        // Only record a plain click on release; a wheel event first records the chord instead.
+        onReleased: (m) => {
+            var wasHeld = (held & m.button) !== 0
+            held &= ~m.button
+            if (root.capturing === "") return
+            if (wasHeld && !held && !invalidClick && !host.clickScrolled(m.button) && Math.abs(m.x - downX) + Math.abs(m.y - downY) < 6)
+                root.takeKey(m.button === Qt.RightButton ? "MouseRight" : "MouseLeft")
+            else root.stopCapture()
+        }
+        onCanceled: { held = 0; invalidClick = true }
         onPressed: (m) => {
             if (root.capturing === "") return
-            if (m.button === Qt.LeftButton || m.button === Qt.RightButton) held |= m.button
+            if (m.button === Qt.LeftButton || m.button === Qt.RightButton) {
+                invalidClick = held !== 0
+                if (!held) { downX = m.x; downY = m.y }
+                held |= m.button
+            }
             else if (m.button === Qt.BackButton) root.takeKey("MouseBack")
             else if (m.button === Qt.ForwardButton) root.takeKey("MouseForward")
             else if (m.button === Qt.MiddleButton) root.takeKey("MouseMiddle")
@@ -105,7 +128,7 @@ Item {
         }
         onWheel: (w) => {
             w.accepted = true
-            var d = w.angleDelta.y || w.angleDelta.x
+            var d = w.angleDelta.y || w.angleDelta.x || w.pixelDelta.y || w.pixelDelta.x
             capWheel.restart()
             if (d !== 0 && root.capturing !== "") root.takeKey(settings.wheelName(held, w.modifiers, d > 0))
         }
@@ -796,6 +819,7 @@ Item {
                     model: kr.keys
                     Rectangle {                       // a key: click it to remove it (it turns red under the mouse)
                         id: chip
+                        objectName: "shortcutChip-" + row.key + "-" + modelData
                         // the other rows with the same key: then it's red everywhere it is
                         readonly property string clash: { root.vals; return settings.keyClash(row.key, modelData) }
                         height: 26; radius: 6
@@ -814,12 +838,13 @@ Item {
                     }
                 }
                 Rectangle {                                   // + : press a key for this row
+                    objectName: "shortcutAdd-" + row.key
                     height: 26; radius: 6
                     visible: kr.capturing || kr.keys.length < 6
                     width: kr.capturing ? capT.implicitWidth + 20 : 28
                     color: kr.capturing ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16) : (addM.containsMouse ? "#2A2A32" : "transparent")
                     border.color: kr.capturing ? root.accent : "#3A3A44"
-                    Text { id: capT; anchors.centerIn: parent; text: kr.capturing ? (capMouse.held ? "Now scroll up or down…" : "Press a key or scroll…") : "+"
+                    Text { id: capT; anchors.centerIn: parent; text: kr.capturing ? (capMouse.held ? "Release to bind, or scroll." : "Click, key or scroll.") : "+"
                         color: kr.capturing ? root.accent : root.text2; font.pixelSize: kr.capturing ? 12 : 15; font.weight: Font.DemiBold }
                     MouseArea { id: addM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                         onClicked: kr.capturing ? root.stopCapture() : root.startCapture(row.key) }

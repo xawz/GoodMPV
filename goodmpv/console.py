@@ -161,6 +161,11 @@ def _urlopen(url, *a, **kw):
     try:
         r = _real_urlopen(url, *a, **kw)
     except urllib.error.HTTPError as e:
+        # Only explicitly marked Wikipedia summary probes treat 404 as an expected miss.
+        if (e.code == 404 and req is not None and getattr(req, "goodmpv_expected_404", False)
+                and method == "GET" and p.netloc == "en.wikipedia.org"
+                and p.path.startswith("/api/rest_v1/page/summary/")):
+            raise
         log(src, f"{method} {where} → {e.code} in {round((time.perf_counter() - t0) * 1000)} ms", "warn")
         raise
     except Exception as e:

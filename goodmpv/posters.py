@@ -7,7 +7,11 @@ known), so a wrong show's poster is never used. Returns an image URL or None.
 A network failure raises, so the caller can try again later instead of giving up.
 """
 import json
+import os
 import re
+import threading
+import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -26,10 +30,12 @@ def _year_ok(want, got):
         return True
 
 
-def _get(url, data=None, headers=None):
+def _get(url, data=None, headers=None, expected_404=False):
     h = {"User-Agent": UA, "Accept": "application/json"}
     h.update(headers or {})
     req = urllib.request.Request(url, data=data, headers=h, method="POST" if data else "GET")
+    # A missing guessed Wikipedia page is an ordinary lookup result, not a network error.
+    req.goodmpv_expected_404 = expected_404
     with urllib.request.urlopen(req, timeout=15) as r:
         return json.loads(r.read())
 
@@ -72,17 +78,105 @@ def itunes(title, year):
     return None
 
 
+# Wikipedia's specific article guesses can miss even if another poster provider works.
+# Cache only HTTP 404, per normalized article (not per film/provider), with a finite
+# lifetime so an article added later can be found. The condition also coalesces
+# simultaneous requests for the same missing article from poster worker threads.
+_WIKI_MISS_TTL = 7 * 86400
+_WIKI_MISS_LIMIT = 8192
+_wiki_cond = threading.Condition()
+_wiki_misses = {}
+_wiki_pending = set()
+_wiki_cache_path = None
+
+
+def configure_wiki_cache(folder):
+    """Load this profile's negative article cache before poster workers start."""
+    global _wiki_cache_path, _wiki_misses
+    with _wiki_cond:
+        _wiki_cache_path = os.path.join(folder, "wiki-summary-misses.json")
+        try:
+            with open(_wiki_cache_path, encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            saved = {}
+        now = time.time()
+        misses = {k: v for k, v in saved.items() if _fresh_wiki_miss(v, now)} if isinstance(saved, dict) else {}
+        _wiki_misses = dict(sorted(misses.items(), key=lambda kv: kv[1])[-_WIKI_MISS_LIMIT:])
+
+
+def _fresh_wiki_miss(stamp, now):
+    return isinstance(stamp, (int, float)) and 0 <= now - stamp < _WIKI_MISS_TTL
+
+
+def _remember_wiki_miss(key):
+    # Called under the condition lock; memory cache remains useful if disk is unavailable.
+    now = time.time()
+    _wiki_misses[key] = now
+    if len(_wiki_misses) > _WIKI_MISS_LIMIT:
+        for old in sorted(_wiki_misses, key=_wiki_misses.get)[:-_WIKI_MISS_LIMIT]:
+            del _wiki_misses[old]
+    if _wiki_cache_path:
+        try:
+            with open(_wiki_cache_path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(_wiki_misses, f)
+            os.replace(_wiki_cache_path + ".tmp", _wiki_cache_path)
+        except OSError:
+            pass
+
+
+def _wiki_article(title):
+    # Wikipedia treats spaces and underscores alike. Retain the spelling and
+    # punctuation of the article: different case-sensitive titles can exist.
+    return re.sub(r"[\s_]+", "_", unicodedata.normalize("NFC", title)).strip("_")
+
+
+def _wiki_summary(key):
+    with _wiki_cond:
+        while key in _wiki_pending:
+            _wiki_cond.wait()
+        stamp = _wiki_misses.get(key)
+        if _fresh_wiki_miss(stamp, time.time()):
+            return None
+        _wiki_misses.pop(key, None)
+        _wiki_pending.add(key)
+    try:
+        return _get("https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(key, safe=""),
+                    expected_404=True)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        e.close()
+        with _wiki_cond:
+            _remember_wiki_miss(key)
+        return None
+    finally:
+        with _wiki_cond:
+            _wiki_pending.discard(key)
+            _wiki_cond.notify_all()
+
+
+def can_lookup(kind, title, year=0):
+    """Do not send episode placeholders from a filename (or an old library cache) to providers."""
+    t = " ".join((title or "").replace("_", " ").split())
+    if not t:
+        return False
+    # S1 (23) is a season/episode shorthand, not enough information to identify a film.
+    # Older releases stripped its final parenthesis; accept both spellings here.
+    return not (kind == "movie" and re.fullmatch(r"s\s*\d{1,2}\s*\(\s*\d{1,3}\s*\)?", t, re.I))
+
+
 def wikipedia(title, year):
     """A film's Wikipedia article shows its official poster. Tries "Title (2021 film)",
     "Title (film)", then "Title", and only accepts a page described as a film."""
+    if not can_lookup("movie", title, year):
+        return None
+    title = " ".join(title.replace("_", " ").split())
     tries = ([f"{title} ({year} film)"] if year else []) + [f"{title} (film)", title]
-    for t in tries:
-        try:
-            r = _get("https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(t.replace(" ", "_")))
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                continue
-            raise
+    for t in dict.fromkeys(_wiki_article(t) for t in tries):
+        r = _wiki_summary(t)
+        if r is None:
+            continue
         desc = (r.get("description") or "").lower()
         img = (r.get("originalimage") or r.get("thumbnail") or {}).get("source")
         if img and r.get("type") == "standard" and "film" in desc and (not year or str(year) in desc or str(year) in t):
@@ -92,6 +186,8 @@ def wikipedia(title, year):
 
 def poster_url(kind, title, year):
     """kind: 'tv', 'anime' or 'movie'."""
+    if not can_lookup(kind, title, year):
+        return None
     if kind == "movie":
         return wikipedia(title, year) or itunes(title, year) or anilist(title, year, movie=True)
     if kind == "anime":

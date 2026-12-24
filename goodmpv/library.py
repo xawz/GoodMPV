@@ -59,11 +59,12 @@ _JUNK = re.compile(
     r"hdr10\+?|hdr|dv|dovi|sdr|x26[45]|h\.?26[45]|hevc|avc|vc-1|aac|ac3|e-?ac-?3|ddp?\d?|dts(-hd)?|truehd|atmos|flac|"
     r"10bit|8bit|proper|repack|internal|amzn|nf|hmax|dsnp|atvp|multi|dual[ ._-]?audio|extended|unrated|imax|"
     r"director'?s[ ._-]?cut|theatrical|remaster(ed)?|criterion|complete|stabilized)\b.*$", re.I)
-_GENERIC_DIR = re.compile(r"^(new folder( \(\d+\))?|season ?\d+|s\d+|specials?|extras?|movies?|tv ?shows?|shows|series|anime|"
+_GENERIC_DIR = re.compile(r"^(new folder( \(\d+\))?|(?:season|s)[ ._-]?\d+|specials?|extras?|movies?|tv ?shows?|shows|series|anime|"
                           r"downloads?|videos?|torrents?|complete|disc ?\d+|cd ?\d+)$", re.I)
 
 SE = re.compile(r"(?:^|[ ._\-\[(])[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})(?:[-Ee]+(\d{1,3}))?(?=$|[ ._\-\])])")
 XE = re.compile(r"(?:^|[ ._\-\[(])(\d{1,2})x(\d{2,3})(?=$|[ ._\-\])])")
+PAREN_SE = re.compile(r"(?:^|[ ._\-\[])[Ss](\d{1,2})[ ._-]*\((\d{1,3})(?:\)|(?=$))(?=$|[ ._\-\])])")
 ANIME_EP = re.compile(r"\s-\s(?:E|Ep|EP)?(\d{1,4})(?:v\d)?(?=\s|$|\[|\(|\.)")
 BARE_EP = re.compile(r"(?:^|[ ._\-\[(])(?:E|Ep|Episode|#)[ ._]?(\d{1,4})(?:v\d)?(?=$|[ ._\-\])\[(])", re.I)
 TAIL_EP = re.compile(r"[ ._\-](\d{1,4})(?:v\d)?(?:[ ._\-]*(?:[\[(][^\])]*[\])]|(?i:\d{3,4}p|4k|uhd|hdr\d*|dv|x26[45]|h\.?26[45]|hevc|avc|web-?dl|web-?rip|web|blu-?ray|bdrip|aac|flac|10bit)))*$")   # "Show 9 [1080p]"
@@ -111,6 +112,9 @@ def parse(path, root="", meta=None):
         out.update(kind="episode", season=m["season"], episode=m["episode"], show=show,
                    epTitle=m.get("epTitle") or info.get("epTitle", ""),
                    category=info["category"] if info["kind"] == "episode" else m["category"])
+        y = m.get("year") or info.get("year") or meta.get("year")
+        if str(y).isdigit() and 1930 <= int(y) <= 2030:
+            out["year"] = int(y)
         if _key(out["epTitle"]) == _key(out["show"]):
             out["epTitle"] = ""
     elif info["kind"] == "episode":
@@ -162,6 +166,12 @@ def _parse_name(path, root="", name=None):
     info["remux"] = bool(re.search(r"\bremux\b", name, re.I))
 
     m = SE.search(name) or XE.search(name)
+    if not m and not in_movies and not (root and re.fullmatch(r"movies?|films?", os.path.basename(os.path.normpath(root)), re.I)):
+        # "S1 (23)" (often a generic download name) can identify an episode only
+        # if the name or folders identify the show. Do not invent a movie from it.
+        pm = PAREN_SE.search(name)
+        if pm and (_clean(name[:pm.start()]) or _show_from_dirs(parts)):
+            m = pm
     if m:
         season, ep = int(m.group(1)), int(m.group(2))
         show = _clean(name[:m.start()])
@@ -198,6 +208,7 @@ def _parse_name(path, root="", name=None):
             show = _show_from_dirs(parts)
         ym = re.search(r"[ (]+((?:19|20)\d{2})\)?$", show)       # "The Grand Tour 2016" -> "The Grand Tour"
         if ym and 1930 <= int(ym.group(1)) <= 2030:              # (but keep "Blade Runner 2099")
+            info["year"] = int(ym.group(1))
             show = show[:ym.start()].strip()
         info["show"] = _title_case(show) or "Unknown"
         info["category"] = "anime" if (in_anime or group) else "tv"
@@ -622,12 +633,18 @@ class Library(QObject):
     def _metaSave(self):
         if self._meta is None or not self._metaDirty:
             return
-        os.makedirs(os.path.join(self._settings.folder, "thumbs"), exist_ok=True)
-        p = os.path.join(self._settings.folder, "thumbs", "meta.json")
-        with open(p + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(dict(self._meta), f)        # a copy: picture threads may be adding to it
-        os.replace(p + ".tmp", p)
+        # Clear before snapshotting so a worker changing metadata during the save
+        # can mark it dirty again rather than losing that notification.
         self._metaDirty = False
+        try:
+            os.makedirs(os.path.join(self._settings.folder, "thumbs"), exist_ok=True)
+            p = os.path.join(self._settings.folder, "thumbs", "meta.json")
+            with open(p + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(dict(self._meta), f)
+            os.replace(p + ".tmp", p)
+        except OSError:
+            self._metaDirty = True
+            raise
 
     def stillFor(self, video):
         d = os.path.join(self._settings.folder, "thumbs")
@@ -738,16 +755,21 @@ class Library(QObject):
             return
         self._metaGet("")
         now = time.time()
-        jobs = []
+        jobs, seen = [], set()
         for lst in self._items.values():
             for x in lst:
-                if self._folderArt(x["folder"]) or self._has(self.posterFor(x)):
+                out = self.posterFor(x)
+                if out in seen or self._folderArt(x["folder"]) or self._has(out):
                     continue
-                miss = self._meta.get("posterMiss:" + self.posterFor(x), {}).get("miss", 0)
-                if now - miss < 7 * 86400:                 # Simkl had nothing last week: don't ask every start
+                miss = self._meta.get("posterMiss:" + out, {}).get("miss", 0)
+                if now - miss < 7 * 86400:                 # no provider had a poster last week: don't ask every start
                     continue
+                retry = self._meta.get("posterRetry:" + out, {}).get("retry", 0)
+                if now - retry < 15 * 60:                  # temporary error: do not retry on every immediate refresh
+                    continue
+                seen.add(out)
                 kind = "movie" if "versions" in x else ("anime" if x.get("category") == "anime" else "tv")
-                jobs.append((kind, x["title"], x.get("year") or 0, self.posterFor(x)))
+                jobs.append((kind, x["title"], x.get("year") or 0, out))
         if not jobs:
             return
         self._postersBusy = True
@@ -776,7 +798,12 @@ class Library(QObject):
                 if not os.path.isfile(out):
                     self._meta["posterMiss:" + out] = {"miss": time.time()}
                     self._metaDirty = True
+                if self._meta.pop("posterRetry:" + out, None) is not None:
+                    self._metaDirty = True
             except Exception as e:
+                # Distinct from a genuine no-result: retry after a short cooldown.
+                self._meta["posterRetry:" + out] = {"retry": time.time()}
+                self._metaDirty = True
                 print("GoodMPV: poster failed for", title, e)
 
         def work():
@@ -1202,6 +1229,29 @@ class Library(QObject):
         self.changed.emit()
 
     # ------------------------------------------------------------ models for QML
+    @staticmethod
+    def _arFields(file, target=""):
+        # The badge identifies only the exact file the card represents or plays.
+        if not file or not file.get("path"):
+            return {"arPath": "", "arTarget": "No exact local file selected"}
+        label = file.get("code") or (f"S{file['season']:02d}E{file['episode']:02d}" if file.get("kind") == "episode"
+                                     else file.get("label") or file.get("file") or os.path.basename(file["path"]))
+        return {"arPath": file["path"], "arTarget": (target + ": " if target else "") + label}
+
+    @staticmethod
+    def _nextEpisode(eps):
+        # Shared by grouped card and Play/Resume, never a show-wide subtitle assertion.
+        nxt = None
+        played = [e for e in eps if e["last"]]
+        if played:
+            last = max(played, key=lambda e: e["last"])
+            i = eps.index(last)
+            if not last["watched"] or last["partial"]:
+                nxt = last
+            elif i + 1 < len(eps) and not eps[i + 1]["watched"]:
+                nxt = eps[i + 1]
+        return nxt or next((e for e in eps if not e["watched"] and e["season"] > 0), None) or next((e for e in eps if not e["watched"]), None)
+
     def _epRow(self, e):
         h = self._h(e["path"])
         dur = self._dur(e["path"])
@@ -1215,7 +1265,7 @@ class Library(QObject):
         still = self.stillFor(e["path"])
         watched = bool(h.get("watched"))
         partial = self._stopped(h, dur) if watched else frac > 0.01
-        return {"path": e["path"], "code": code, "label": label, "season": e.get("season", 0) if e["kind"] == "episode" else 0,
+        return {**self._arFields(dict(e, code=code)), "path": e["path"], "code": code, "label": label, "season": e.get("season", 0) if e["kind"] == "episode" else 0,
                 "episode": e.get("episode", 0), "watched": watched, "progress": frac if partial else 0, "partial": partial,
                 "last": h.get("last", 0), "info": " · ".join(b for b in (code, _q(e)) if b),
                 "len": _len(dur), "left": (_len(dur - pos) + " left") if partial and dur else "",
@@ -1235,7 +1285,7 @@ class Library(QObject):
                 sub += (" · " if sub else "") + vs[0]["quality"]
             last = max((hh.get("last", 0) for hh in h), default=0)
             ed = next((v["edition"] for v in vs if v["edition"]), "")
-            return {"id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "movie",
+            return {**self._arFields(vs[0], "Default version"), "id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "movie",
                     "watched": watched, "badge": ed.upper(), "isNew": False, "last": last}
         eps = [self._epRow(e) for e in x["eps"]]
         seasons = sorted({e["season"] for e in eps if e["season"] > 0})
@@ -1245,7 +1295,8 @@ class Library(QObject):
         newest = max((e["last"] for e in eps), default=0)
         # NEW EPISODE: something you haven't watched arrived after you last watched this show
         is_new = bool(newest) and any(self._added(e["path"]) > newest for e in unwatched)
-        return {"id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "show",
+        nxt = self._nextEpisode(eps) or (eps[0] if eps else None)
+        return {**self._arFields(nxt, "Next to play"), "id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "show",
                 "watched": not unwatched, "badge": "", "isNew": is_new, "last": newest}
 
     def _sections(self):
@@ -1328,7 +1379,7 @@ class Library(QObject):
                 bits.append(f["edition"])
         bits.append(left_txt if frac > 0.01 else "Up next")
         still = self.stillFor(f["path"])
-        return {"id": x["id"], "title": x["title"], "sub": " · ".join(bits), "path": f["path"], "progress": frac, "bg": bg, "fg": fg,
+        return {**self._arFields(f, "Continue watching"), "id": x["id"], "title": x["title"], "sub": " · ".join(bits), "path": f["path"], "progress": frac, "bg": bg, "fg": fg,
                 "art": self._art(x), "still": ("file:///" + still.replace("\\", "/")) if self._has(still) else "",
                 "left": int(left / 60), "kind": "show" if "eps" in x else "movie"}
 
@@ -1351,7 +1402,7 @@ class Library(QObject):
                 partial = self._stopped(h, dur) if watched else dur and pos / dur > 0.01
                 still = self.stillFor(v["path"])
                 name = (v["edition"] + (" Edition" if v["edition"] and "edition" not in v["edition"].lower() and "cut" not in v["edition"].lower() else "")) if v["edition"] else "Theatrical"
-                vers.append({"path": v["path"], "label": name, "name": name, "file": v["file"],
+                vers.append({**self._arFields(v), "path": v["path"], "label": name, "name": name, "file": v["file"],
                              "info": _q(v) + (" · Remux" if v["remux"] else ""), "len": _len(dur),
                              "watched": watched, "partial": bool(partial), "progress": pos / dur if partial else 0,
                              "left": (_len(dur - pos) + " left") if partial else "",
@@ -1368,16 +1419,7 @@ class Library(QObject):
         for e in eps:
             seasons.setdefault(e["season"], []).append(e)
         card["seasons"] = [{"label": f"Season {s}" if s > 0 else "Specials", "eps": seasons[s]} for s in sorted(seasons, key=lambda s: (s == 0, s))]
-        nxt = None
-        played = [e for e in eps if e["last"]]
-        if played:                                   # carry on from the episode you watched most recently
-            last = max(played, key=lambda e: e["last"])
-            i = eps.index(last)
-            if not last["watched"] or last["partial"]:
-                nxt = last
-            elif i + 1 < len(eps) and not eps[i + 1]["watched"]:
-                nxt = eps[i + 1]
-        nxt = nxt or next((e for e in eps if not e["watched"] and e["season"] > 0), None) or next((e for e in eps if not e["watched"]), None)
+        nxt = self._nextEpisode(eps)
         card["resume"] = ({"path": nxt["path"], "label": ("Resume " if nxt["progress"] > 0 else "Play ") + nxt["code"]} if nxt else
                           {"path": eps[0]["path"], "label": "Watch again"} if eps else {})
         card["paths"] = [e["path"] for e in eps]

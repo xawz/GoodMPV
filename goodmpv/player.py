@@ -34,7 +34,7 @@ VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".
 _OBSERVED = ["eof-reached", "sub-scale", "volume-max", "time-pos", "duration", "pause", "volume", "mute", "media-title", "filename",
              "track-list", "chapter-list", "aid", "sid", "audio-device", "audio-device-list",
              "demuxer-cache-time", "idle-active", "video-zoom", "playlist-pos", "playlist-count",
-             "sub-delay", "audio-delay", "sub-scale", "path", "video-params"]
+             "sub-delay", "audio-delay", "sub-scale", "path", "video-params", "seeking", "paused-for-cache"]
 
 
 class MpvItem(QObject):
@@ -55,6 +55,9 @@ class MpvItem(QObject):
         super().__init__(parent)
         self._v = {k: None for k in _OBSERVED}
         self._cache = {}
+        # Watch together installs these optional callbacks; ordinary playback stays unchanged.
+        self.syncToggle = None
+        self.syncDisrupt = None
         self.mpv = mpv.MPV(
             **({"wid": str(int(HOST.winId()))} if HOST is not None else {}),
             vo="gpu-next",
@@ -254,6 +257,7 @@ class MpvItem(QObject):
         files = [f for f in files if f]
         if not files:
             return
+        self._syncDisruption()
         if len(files) == 1 and os.path.isfile(files[0]):
             # one file: queue the whole folder so next/previous and auto-next work
             folder, name = os.path.split(os.path.abspath(files[0]))
@@ -308,6 +312,8 @@ class MpvItem(QObject):
         if prev == value and name != "eof-reached":
             return
         self._v[name] = value
+        if name in ("seeking", "paused-for-cache"):
+            return                       # the room samples these; no need to redraw the interface
         if name in _LOGGED:
             try:
                 self._logProp(name, value, prev)
@@ -469,6 +475,7 @@ class MpvItem(QObject):
     @Slot()
     def stop(self):
         """Back to the library: remember the position, then unload."""
+        self._syncDisruption()
         if self._idle():
             return
         if self._settings is not None and self._settings.get("resume"):
@@ -479,6 +486,7 @@ class MpvItem(QObject):
     def removeCurrent(self):
         """Drop the playing file from the playlist: mpv moves to the next one (or stops), closing the file."""
         if not self._idle():
+            self._syncDisruption()
             self.mpv.command("playlist-remove", "current")
 
     @Slot(bool)
@@ -532,20 +540,71 @@ class MpvItem(QObject):
     def _path(self): return str(self._g("path", "") or "")
     path = Property(str, _path, notify=changed)
 
+    # Room start preparation must inspect the current core state, not an older Qt mirror.
+    # A paused core is idle by definition; "core-idle" is not a buffering/readiness check.
+    def _syncValue(self, name):
+        try:
+            value = self.mpv._get_property(name)
+            if value is not None:
+                return value
+        except Exception:
+            pass
+        return self._g(name)
+
+    def syncPaused(self):
+        value = self._syncValue("pause")
+        return self._paused() if value is None else bool(value)
+
+    def syncPosition(self):
+        value = self._syncValue("time-pos")
+        try:
+            value = float(value)
+            if math.isfinite(value):
+                return max(0.0, value)
+        except (TypeError, ValueError):
+            pass
+        return self._position()
+
+    def syncReady(self):
+        # Require a current native file identity: a stale mirror must never
+        # authorize a countdown for a closed or replaced video.
+        if self._idle():
+            return False
+        try:
+            idle = self.mpv._get_property("idle-active")
+            path = self.mpv._get_property("path")
+        except Exception:
+            return False
+        duration = self._duration()
+        # A path change in mpv can precede the queued Qt notification.
+        if (idle is not False or not path or str(path) != self._path()
+                or not math.isfinite(duration) or duration <= 0):
+            return False
+        return (self._syncValue("seeking") is False
+                and self._syncValue("paused-for-cache") is False)
+
+    def _syncDisruption(self):
+        if self.syncDisrupt is not None:
+            self.syncDisrupt()
+
     @Slot()
     def togglePause(self):
         if not self._idle():
+            if self.syncToggle is not None and self.syncToggle():
+                return
             self.mpv.cycle("pause")
 
     @Slot(float, bool)
     def seekFraction(self, f, exact):
         if self._duration() > 0:
+            self._syncDisruption()
             _log("player", f"Seek to {_clock(max(0.0, min(1.0, f)) * self._duration())}")
             self.mpv.seek(max(0.0, min(1.0, f)) * 100, "absolute-percent", "exact" if exact else "keyframes")
 
     @Slot(float)
     def seekBy(self, s):
         if not self._idle():
+            self._syncDisruption()
             _log("player", f"Seek {'+' if s >= 0 else '−'}{abs(s):g} s")
             self.mpv.seek(s, "relative")   # precision follows hr-seek (Precise seeking)
 
@@ -553,11 +612,13 @@ class MpvItem(QObject):
     def frameStep(self, d):
         if self._idle():
             return
+        self._syncDisruption()
         self.mpv.command("frame-step" if d > 0 else "frame-back-step")
 
     @Slot(int)
     def chapterStep(self, d):
         if self._chapters():
+            self._syncDisruption()
             self.mpv.command("add", "chapter", d)
         else:
             self.seekBy(60 * d)
@@ -578,6 +639,7 @@ class MpvItem(QObject):
 
     @Slot(int)
     def fileStep(self, d):
+        self._syncDisruption()
         if self._settings is not None and self._settings.get("resume"):
             self.mpv.command("write-watch-later-config")
         self.mpv.command("playlist-next" if d > 0 else "playlist-prev")
@@ -607,6 +669,7 @@ class MpvItem(QObject):
     @Slot(float, result=float)
     def speedBy(self, d):
         """Faster or slower by d, between 0.25 and 4. 0 = back to normal. Returns the new speed."""
+        self._syncDisruption()
         new = round(max(0.25, min(4.0, self._userSpeed() + d)), 2) if d else 1.0
         self.mpv.speed = new * self._nudge
         _log("player", f"Speed {new:g}x")

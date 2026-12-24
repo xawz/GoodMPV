@@ -1,4 +1,16 @@
 [
+ {"version": "1.2.0", "date": "2026-12-24", "items": [
+  "Search your Library locally or switch to Simkl to discover TV shows, movies and anime online, with category filters and exact title pages.",
+  "Simkl and IMDb rating chips now link to their exact title pages. Ratings are available for movies, TV and anime when verified metadata exists.",
+  "Optional IMDb ratings fallback: explicitly enable the official personal, non-commercial dataset download when an exact IMDb title has no score. Ratings are stored locally and refreshed when needed.",
+  "My List shows Arabic subtitle availability for the exact next episode and each unwatched episode row, with SubSource and embedded status and the last check time. Known missing next episodes are rechecked hourly while the app is running.",
+  "Watch together can prepare and coordinate playback starts on compatible GoodMPV clients playing the same confirmed media. Mixed or older clients keep standard Syncplay behavior; buffering and network delay can still affect timing.",
+  "Bind plain left and right clicks to playback actions independently of held-button wheel shortcuts. Double-click fullscreen and existing scroll combinations are preserved.",
+  "Playback controls and Library cards, headers and episode actions reflow as the window shrinks or the Library is zoomed.",
+  "Fullscreen uses improved window stacking while active without changing your Stay on top preference.",
+  "Fixed blank detail pages when navigating Back and Forward after opening a recently watched remote show.",
+  "Improved episode filename identification, poster matching and caching, and reduced repeated expected missing-page diagnostic messages."
+ ]},
  {"version": "1.1.0", "date": "2026-12-17", "items": [
   "GoodMPV updates itself: a button in the library tells you when there is a new version and what changed.",
   "The library refreshes by itself when files arrive or go, and when your Simkl or MyAnimeList changes.",

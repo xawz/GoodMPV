@@ -64,10 +64,12 @@ _u.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _u.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
 
 WM_MOUSEACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK = 0x0021, 0x0201, 0x0203
+WM_RBUTTONDOWN, WM_RBUTTONDBLCLK = 0x0204, 0x0206
 WM_MOVE, WM_SIZE, WM_ACTIVATE, WM_NCACTIVATE, WM_WINDOWPOSCHANGED = 0x0003, 0x0005, 0x0006, 0x0086, 0x0047
 WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SYSCOMMAND = 0x0083, 0x0084, 0x00A1, 0x0112
 HTCAPTION, HTTRANSPARENT = 2, -1
-GWL_STYLE = -16
+GWL_STYLE, GWL_EXSTYLE = -16, -20
+WS_EX_TOPMOST = 0x00000008
 WS_CAPTION, WS_THICKFRAME, WS_MINIMIZEBOX, WS_MAXIMIZEBOX, WS_SYSMENU = 0x00C00000, 0x00040000, 0x00020000, 0x00010000, 0x00080000
 _u.GetWindowLongPtrW.restype = ctypes.c_ssize_t
 _u.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
@@ -75,6 +77,13 @@ _u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 _u.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
 _u.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 _u.IsZoomed.argtypes = (wintypes.HWND,)
+_u.GetForegroundWindow.restype = wintypes.HWND
+_u.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+_u.GetAncestor.restype = wintypes.HWND
+_u.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+_u.GetWindow.restype = wintypes.HWND
+_u.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+_u.IsWindow.argtypes = (wintypes.HWND,)
 
 
 class _NCCALCSIZE_PARAMS(ctypes.Structure):
@@ -88,7 +97,10 @@ class _MONITORINFO(ctypes.Structure):
 _u.MonitorFromWindow.restype = wintypes.HANDLE
 _u.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
 _u.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_MONITORINFO))
+SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOOWNERZORDER = 0x0004, 0x0010, 0x0200
+HWND_TOPMOST, HWND_NOTOPMOST = wintypes.HWND(-1), wintypes.HWND(-2)
+GA_ROOTOWNER = 3
 
 
 class _EdgeFilter(QAbstractNativeEventFilter):
@@ -123,6 +135,12 @@ class _DragToMove(QObject):
 
     def eventFilter(self, obj, ev):
         t = ev.type()
+        # Track wheel consumption before Qt Quick routes (or discards) a scroll update.
+        # An item may never see a pixel-only touchpad event or a wheel over another control.
+        if t in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
+            self.host._wheeledButtons &= ~ev.button().value
+        elif t == QEvent.Wheel and (not ev.angleDelta().isNull() or not ev.pixelDelta().isNull()):
+            self.host._wheeledButtons |= ev.buttons().value
         if t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
             self.start = ev.globalPosition()
         elif t in (QEvent.MouseButtonRelease, QEvent.Wheel):      # hold left + scroll is a shortcut, not a drag
@@ -210,6 +228,13 @@ class Host(QRasterWindow):
         self._overlay = None
         self._ovHwnd = 0
         self._appActive = True
+        # This is the configured Stay on top preference, not the temporary
+        # fullscreen foreground priority.
+        self._top = False
+        self._fullscreenRaised = False
+        self._zOrderBusy = False
+        self._zOrderFailed = False
+        self._zClosing = False
         self.windowStateChanged.connect(lambda *_: self._stateChanged())
         self.activeChanged.connect(self._forwardFocus)
         QGuiApplication.instance().applicationStateChanged.connect(self._appState)
@@ -219,6 +244,12 @@ class Host(QRasterWindow):
     _cursorHidden = False
     _focusPending = False
     _focusClick = False
+    _wheeledButtons = 0
+
+    @Slot(int, result=bool)
+    def clickScrolled(self, button):
+        """True if this button was held through any wheel input since its last press."""
+        return bool(self._wheeledButtons & button)
 
     @Slot(result=bool)
     def focusClick(self):
@@ -298,6 +329,7 @@ class Host(QRasterWindow):
 
     def attach(self, overlay):
         self._overlay = overlay
+        overlay.activeChanged.connect(self._queueFullscreenZOrder)
         if self.oneWindow:
             self._attachChild(overlay)
             return
@@ -315,6 +347,7 @@ class Host(QRasterWindow):
         self._filter = _EdgeFilter(self)
         QGuiApplication.instance().installNativeEventFilter(self._filter)
         self._sync()
+        self._updateFullscreenZOrder()
         overlay.requestActivate()
 
     def _attachChild(self, overlay):
@@ -336,6 +369,7 @@ class Host(QRasterWindow):
         self._topT = QTimer(self); self._topT.setInterval(500); self._topT.timeout.connect(self._keepOnTop); self._topT.start()
         self._resizeT = QTimer(self); self._resizeT.setSingleShot(True); self._resizeT.setInterval(0)
         self._resizeT.timeout.connect(self._renewChild)
+        self._updateFullscreenZOrder()
         overlay.requestActivate()
 
     def _newChild(self):
@@ -544,14 +578,21 @@ class Host(QRasterWindow):
 
     def _appState(self, state):
         active = state == Qt.ApplicationActive
+        changed = active != self._appActive
+        self._appActive = active
+        if changed:
+            # Relinquish temporary fullscreen priority before taking a
+            # potentially costly preview on Alt+Tab. No activation is requested.
+            self._updateFullscreenZOrder(force=active)
+            if active:
+                self._queueFullscreenZOrder()
         if not active and not self.oneWindow and self.isVisible() and not (self.windowStates() & Qt.WindowMinimized):
             try:
                 self._picture()                   # leaving GoodMPV (Alt+Tab, a click elsewhere): keep a fresh picture
             except Exception:
                 pass
-        if active == self._appActive:
+        if not changed:
             return
-        self._appActive = active
         if self._ovHwnd and not self.oneWindow and self.isVisible():
             _u.SendMessageW(self._hwnd(), WM_NCACTIVATE, 1 if active else 0, 0)
 
@@ -559,12 +600,17 @@ class Host(QRasterWindow):
         # Clicking our title bar or the taskbar button activates us: hand the keyboard to the interface.
         if self.isActive() and self._overlay is not None:
             self._overlay.requestActivate()
+        self._queueFullscreenZOrder()
 
     def _sx(self): return self.x()
     def _sy(self): return self.y()
 
     def closeEvent(self, ev):
         self.closing.emit()
+        self._zClosing = True
+        self._updateFullscreenZOrder()
+        if self._fsOn:
+            self._markFs(False)
         if getattr(self, "_winHook", None):
             _u.UnhookWinEvent(self._winHook); self._winHook = None
         self._ovHwnd = 0
@@ -604,13 +650,15 @@ class Host(QRasterWindow):
             msg = wintypes.MSG.from_address(int(message))
         except Exception:
             return False, 0
+        if msg.message == WM_ACTIVATE and msg.hWnd in (self._myHwnd, self._ovHwnd):
+            self._queueFullscreenZOrder()
         # Windows asks this before a click brings a window forward: remember when another app was in
         # front, so that click only focuses GoodMPV and doesn't also pause the video.
         if msg.message == WM_MOUSEACTIVATE:
             pid = wintypes.DWORD()
             _u.GetWindowThreadProcessId(wintypes.HWND(_u.GetForegroundWindow()), ctypes.byref(pid))
             self._focusPending = pid.value != os.getpid()
-        elif msg.message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK):
+        elif msg.message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONDBLCLK):
             self._focusClick, self._focusPending = self._focusPending, False
         if msg.message == WM_NCHITTEST and msg.hWnd == self._ovHwnd and self._ovHwnd:
             x, y = ctypes.c_short(msg.lParam & 0xFFFF).value, ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
@@ -727,6 +775,9 @@ class Host(QRasterWindow):
         if self._waitOk >= 4 or self._waitN >= 40:        # ~4 frames drawn at the new size, at most 0.65 s
             self._waitT.stop()
             self._curtain.lift()
+            # The independent transition curtain must stay above the player
+            # until it lifts. Now it is safe to raise the real fullscreen.
+            self._updateFullscreenZOrder(force=True)
 
     def _mpvWindows(self):
         out = []
@@ -780,6 +831,7 @@ class Host(QRasterWindow):
             _log("window", f"Window {st} · {self.width()}×{self.height()}")
         self.stateChanged.emit()
         self._sync()
+        self._updateFullscreenZOrder()
 
     # Fullscreen is done by hand: the window keeps its style and Windows state (normal or
     # maximised) and is simply placed over the whole monitor, then put back. Qt's own fullscreen
@@ -808,12 +860,10 @@ class Host(QRasterWindow):
         else:
             mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
             _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
-            m, w = mi.rcMonitor, mi.rcWork
-            if _u.IsZoomed(h) and (w.left, w.top, w.right, w.bottom) == (m.left, m.top, m.right, m.bottom):
-                # maximised with a hidden taskbar already fills the screen: fullscreen would look
-                # exactly the same, so F / double-click go back to a normal window instead
-                self.toggleMaximized()
-                return
+            m = mi.rcMonitor
+            # Even if maximized already covers the monitor (auto-hide or a
+            # replacement dock that reserves no work area), fullscreen has its
+            # own foreground z-order and remains a separate explicit action.
             self._smooth(self._enterFs, (m.left, m.top, m.right, m.bottom))
 
     def _place(self, l, t, r, b):
@@ -829,11 +879,10 @@ class Host(QRasterWindow):
         _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
         m = mi.rcMonitor
         self._fsOn = True
-        if _u.IsZoomed(h):
-            # maximised: same window rect, NCCALCSIZE above now gives it the whole monitor
-            self._place(*self._fsRect)
-        else:
-            self._place(m.left, m.top, m.right, m.bottom)
+        # Give both normal and maximized outer windows the physical monitor
+        # rect. For a zoomed window NCCALCSIZE also sets its client to rcMonitor.
+        # The previous native window rect is still restored on exit.
+        self._place(m.left, m.top, m.right, m.bottom)
         self._markFs(True)
         self._stateChanged()
 
@@ -860,15 +909,80 @@ class Host(QRasterWindow):
     def setWindowTitle(self, t):
         self.setTitle(t)
 
+    # ------------------------------------------------------------ fullscreen z-order
+    def _ownsWindow(self, hwnd):
+        h = self._myHwnd
+        return bool(h and hwnd and (hwnd == h or hwnd == self._ovHwnd or
+                                   _u.GetAncestor(hwnd, GA_ROOTOWNER) == h))
+
+    def _foregroundOwned(self):
+        # A foreground check at the native boundary also covers the owned QML
+        # window (two-window mode) and child interface (one-window mode).
+        return self._ownsWindow(_u.GetForegroundWindow())
+
+    def _fullscreenPriority(self):
+        return bool(self._fsOn and not self._zClosing and self._appActive and
+                    self.isVisible() and not self._min() and self._foregroundOwned())
+
+    def _queueFullscreenZOrder(self, *_):
+        if self._fsOn and not self._zClosing:
+            # Activation/ownership events can precede Win32's foreground
+            # update. Recheck after returning to the GUI event loop.
+            QTimer.singleShot(0, lambda: self._updateFullscreenZOrder(force=True))
+
+    @staticmethod
+    def _isTopmost(hwnd):
+        return bool(hwnd and _u.IsWindow(hwnd) and
+                    _u.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+
+    def _updateFullscreenZOrder(self, force=False):
+        # Keep the user's windowed Stay on top setting independent of the
+        # temporary fullscreen lease. Do not recreate Qt's window or activate it.
+        h = self._myHwnd
+        if not h or not _u.IsWindow(h) or self._zOrderBusy:
+            return
+        priority = self._fullscreenPriority()
+        want = self._top or priority
+        old_priority = self._fullscreenRaised
+        overlay = self._ovHwnd if not self.oneWindow else 0
+        overlay_valid = bool(overlay and _u.IsWindow(overlay))
+        needs_native = (self._isTopmost(h) != want or
+                        (overlay_valid and self._isTopmost(overlay) != want))
+        # Enter/reactivate above any existing topmost dock. Do not enumerate
+        # other applications or run a global z-order polling loop.
+        raise_again = priority and (force or not old_priority)
+        if (needs_native or raise_again) and want and self._curtain is not None and self._curtain.opacity() > 0:
+            return      # the transition frame must stay above us until it lifts
+        ok = True
+        if needs_native or raise_again:
+            self._zOrderBusy = True
+            try:
+                flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                insert = HWND_TOPMOST if want else HWND_NOTOPMOST
+                ok = bool(_u.SetWindowPos(h, insert, 0, 0, 0, 0, flags))
+                # Ownership normally propagates the band change; explicitly
+                # synchronize a real *owned top-level* interface if needed.
+                # A one-window child is never a desktop topmost window.
+                if overlay_valid and (raise_again or self._isTopmost(overlay) != want):
+                    ok = bool(_u.SetWindowPos(overlay, insert, 0, 0, 0, 0, flags)) and ok
+            finally:
+                self._zOrderBusy = False
+        if not ok:
+            if not self._zOrderFailed:
+                _log("window", "Could not update fullscreen window priority.", "warn")
+                self._zOrderFailed = True
+            return
+        self._zOrderFailed = False
+        if priority != old_priority:
+            self._fullscreenRaised = priority
+            _log("window", ("Fullscreen foreground priority enabled" if priority else
+                            "Fullscreen foreground priority released" +
+                            (" (Stay on top retained)" if self._top else "")))
+
     @Slot(bool)
     def setOnTop(self, on):
-        # Straight Win32: changing Qt window flags can recreate the window, which would
-        # cut mpv off from the window it draws into.
-        if getattr(self, "_top", False) == on:
-            return
-        self._top = on
-        HWND_TOPMOST, HWND_NOTOPMOST = wintypes.HWND(-1), wintypes.HWND(-2)
-        _u.SetWindowPos(self._hwnd(), HWND_TOPMOST if on else HWND_NOTOPMOST, 0, 0, 0, 0, 0x0001 | 0x0002 | SWP_NOACTIVATE)
+        self._top = bool(on)
+        self._updateFullscreenZOrder()
 
     @Slot(int, int)
     def resizeCentered(self, w, h):

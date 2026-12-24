@@ -289,13 +289,21 @@ def main():
     host.show()
     player.HOST = host
     library = Library(settings)
+    from goodmpv.subavailability import ArabicSubtitleStatus
+    arStatus = ArabicSubtitleStatus(settings, library, app)
     simkl = Simkl(settings, library)
     from goodmpv.showinfo import ShowInfo
     from goodmpv.mal import Mal
     from goodmpv.tracker import Tracker
     mal = Mal(settings, library)
     tracker = Tracker(settings, library, simkl, mal)
+    from goodmpv.global_search import GlobalSearch
+    from goodmpv.rating_sources import RatingSources
+    globalSearch = GlobalSearch(settings, simkl, app)
+    ratingSources = RatingSources(settings, simkl, app)
     showInfo = ShowInfo(settings, library, simkl, mal, tracker)
+    showInfo.attachRatingSources(ratingSources)
+    arStatus.startMyListRefresh(showInfo)
 
     def open_page(url):
         if os.environ.get("GOODMPV_SELFTEST"):
@@ -306,8 +314,11 @@ def main():
         QDesktopServices.openUrl(QUrl(url))
     mal.openPage.connect(open_page)
     from goodmpv import posters
+    posters.configure_wiki_cache(settings.folder)
 
     def poster_source(kind, title, year):
+        if not posters.can_lookup(kind, title, year):
+            return None
         # anime: MyAnimeList when it's connected, never Simkl then
         if mal.property("active") and (kind == "anime" or (kind == "movie" and year)):
             try:
@@ -332,10 +343,12 @@ def main():
     ctx.setContextProperty("settings", settings)
     ctx.setContextProperty("host", host)
     ctx.setContextProperty("library", library)
+    ctx.setContextProperty("arStatus", arStatus)
     ctx.setContextProperty("simkl", simkl)
     ctx.setContextProperty("mal", mal)
     ctx.setContextProperty("tracker", tracker)
     ctx.setContextProperty("showInfo", showInfo)
+    ctx.setContextProperty("globalSearch", globalSearch)
     ctx.setContextProperty("together", together)
     ctx.setContextProperty("subs", subs)
     ctx.setContextProperty("logs", logs)
@@ -371,6 +384,10 @@ def main():
     if os.environ.get("GOODMPV_SELFTEST"):
         _selftest(engine, os.environ["GOODMPV_SELFTEST"])
     code = app.exec()
+    globalSearch.close()
+    ratingSources.close()
+    showInfo.closeCatalog()
+    arStatus.close()
     app._autoSync.stop()
     together.leave(quiet=True)
     library.saveHistory()

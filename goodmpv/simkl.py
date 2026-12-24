@@ -7,6 +7,7 @@ results come back to the GUI thread through queued signals. Anything that fails
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -63,6 +64,170 @@ def _request(method, path, client_id, token="", body=None, params=None, timeout=
     except (urllib.error.URLError, OSError) as e:
         raise SimklError(f"Can't reach Simkl ({getattr(e, 'reason', e)})") from None
     return json.loads(raw) if raw.strip() else None
+
+
+# Official mixed-catalog text search: one request, with the provider's own
+# endpoint_type and canonical ID. This never writes user state or infers an ID
+# from a title, slug, or rating. See api.simkl.org/api-reference/simkl/search-by-text.
+CATALOG_SEARCH_LIMIT = 24
+# Dynamic Simkl search is uncached server work. The new catalogue search and
+# lazy local rating resolver share this worker-only lease (never block the UI).
+_CATALOG_SEARCH_LOCK = threading.Lock()
+
+
+def _catalog_int(value, maximum=2147483647):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        return 0
+    if not re.fullmatch(r"[0-9]{1,10}", str(value)):
+        return 0
+    n = int(value)
+    return n if 0 < n <= maximum else 0
+
+
+def _catalog_text(value, limit=300):
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit] if all(c.isprintable() or c.isspace() for c in value) else ""
+
+
+def _catalog_poster(value):
+    if not isinstance(value, str):
+        return ""
+    # The documented API value is an image path fragment, not a network URL.
+    # Keep only known safe Simkl image paths, including old cached direct URLs.
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,80}(?:/[A-Za-z0-9_-]{1,80}){0,3}", value):
+        return f"https://simkl.in/posters/{value}_m.webp"
+    if re.fullmatch(r"https://simkl\.in/posters/[A-Za-z0-9_-]{1,80}(?:/[A-Za-z0-9_-]{1,80}){0,3}\.(?:jpg|png|webp)", value):
+        return value
+    return ""
+
+
+def _catalog_ratings(value):
+    out = {}
+    if not isinstance(value, dict):
+        return out
+    for provider in ("simkl", "imdb", "mal"):
+        row = value.get(provider)
+        if not isinstance(row, dict) or isinstance(row.get("rating"), bool):
+            continue
+        try:
+            rating = float(row.get("rating"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(rating) or not 0 < rating <= 10:
+            continue
+        # Zero/missing votes are not evidence for a new score; keep the actual
+        # supplied score (some providers omit votes), never invent a vote count.
+        score = {"rating": rating}
+        if row.get("votes") == 0 and not isinstance(row.get("votes"), bool):
+            score["votes"] = 0
+        else:
+            votes = _catalog_int(row.get("votes"))
+            if votes:
+                score["votes"] = votes
+        rank = _catalog_int(row.get("rank")) if provider == "mal" else 0
+        if rank:
+            score["rank"] = rank
+        out[provider] = score
+    return out
+
+
+def _catalog_row(row):
+    if not isinstance(row, dict):
+        return None
+    kind = row.get("endpoint_type")
+    ids = row.get("ids")
+    title = _catalog_text(row.get("title"))
+    if kind not in ("tv", "anime", "movies") or not title or not isinstance(ids, dict):
+        return None
+    present = [ids[k] for k in ("simkl_id", "simkl") if k in ids and ids[k] not in (None, "")]
+    stable = [_catalog_int(v) for v in present]
+    if not stable or not stable[0] or any(v != stable[0] for v in stable):
+        return None
+    sid = stable[0]
+    exact_ids = {"simkl_id": sid, "simkl": sid}
+    imdb = ids.get("imdb")
+    imdb = imdb if isinstance(imdb, str) and re.fullmatch(r"tt[0-9]{7,12}", imdb) and int(imdb[2:]) else ""
+    if imdb:
+        exact_ids["imdb"] = imdb
+    for provider in ("tmdb", "tvdb", "mal", "anidb", "anilist", "kitsu"):
+        value = _catalog_int(ids.get(provider))
+        if value:
+            exact_ids[provider] = str(value)
+    slug = ids.get("slug")
+    slug = slug if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,180}", slug) else ""
+    if slug:
+        exact_ids["slug"] = slug
+    ratings = _catalog_ratings(row.get("ratings"))
+    simkl_rating, imdb_rating = ratings.get("simkl", {}), ratings.get("imdb", {})
+    return {"sid": sid, "kind": kind, "source": "simkl", "title": title,
+            "year": _catalog_int(row.get("year"), 9999), "poster": _catalog_poster(row.get("poster")),
+            "ids": exact_ids, "ratings": ratings, "imdbId": imdb,
+            "simklRating": simkl_rating.get("rating", 0), "imdbRating": imdb_rating.get("rating", 0),
+            "simklVotes": simkl_rating.get("votes", 0), "imdbVotes": imdb_rating.get("votes", 0),
+            "url": f"https://simkl.com/{kind}/{sid}" + (f"/{slug}" if slug else "")}
+
+
+def search_catalog(client_id, token, query, *, request=None):
+    """Search Simkl's catalog, independently of a user's library or watchlist.
+
+    This is a synchronous worker helper: the UI controller owns debouncing,
+    cancellation, bounded cache and rate-limit backoff. V1 supports client_id
+    alone; V2 may require an existing user token for search. No auth retry here.
+    """
+    if not isinstance(client_id, str) or not client_id.strip():
+        raise SimklError("Configure a Simkl client ID to search", "client_id", 412)
+    if not isinstance(query, str):
+        raise SimklError("Invalid search text", "query")
+    query = " ".join(query.split())
+    if not query:
+        return []
+    if len(query) > 200 or not all(c.isprintable() for c in query):
+        raise SimklError("Invalid search text", "query")
+    try:
+        with _CATALOG_SEARCH_LOCK:
+            raw = (request or _request)("GET", "/search/all", client_id.strip(), token or "",
+                                        params={"q": query, "extended": "full", "limit": CATALOG_SEARCH_LIMIT}, timeout=12)
+    except SimklError as exc:
+        # Never echo a provider payload, URL, query or key in UI/console errors.
+        status = exc.status if isinstance(exc.status, int) else 0
+        if status == 429:
+            code = exc.code if exc.code in ("rate_limit", "user_limit_exceeded", "app_limit_exceeded") else "rate_limit"
+            raise SimklError("Simkl search is rate limited", code, status) from None
+        if status in (401, 403):
+            # The controller may explicitly authenticate only when the provider
+            # says its AUTH V2 search requires a user token. Never echo other codes.
+            code = "user_token_required" if exc.code == "user_token_required" else "auth"
+            raise SimklError("Simkl search requires a valid sign-in", code, status) from None
+        if status == 412:
+            raise SimklError("Simkl client ID is unavailable or invalid", "client_id", status) from None
+        if status >= 500:
+            raise SimklError("Simkl search service is unavailable", "server", status) from None
+        if not status:
+            raise SimklError("Could not reach Simkl search", "network", status) from None
+        raise SimklError("Simkl search request failed", "http", status) from None
+    except (OSError, TimeoutError):
+        raise SimklError("Could not reach Simkl search", "network") from None
+    except Exception:
+        raise SimklError("Invalid Simkl search response", "schema") from None
+    if not isinstance(raw, list):
+        raise SimklError("Invalid Simkl search response", "schema")
+    # IDs are globally unique across Simkl's catalogs. Preserve server relevance
+    # order, dedupe repeated results, and discard any contradictory type for an ID.
+    found, conflicted = {}, set()
+    for row in raw[:CATALOG_SEARCH_LIMIT]:
+        card = _catalog_row(row)
+        if card is None:
+            continue
+        sid = card["sid"]
+        if sid in found and found[sid]["kind"] != card["kind"]:
+            conflicted.add(sid)
+        else:
+            found.setdefault(sid, card)
+    results = [card for sid, card in found.items() if sid not in conflicted]
+    if raw and not results:
+        raise SimklError("Invalid Simkl search results", "schema")
+    return results
 
 
 def _refresh(client_id, refresh_token):

@@ -9,6 +9,25 @@ shows, your languages and sound. Simkl, MyAnimeList, SubSource and Syncplay are
 optional. Simkl and MyAnimeList have a "How?" button that shows how to get your free ID.
 With both connected, anime goes to MyAnimeList, movies and TV shows to Simkl.
 
+Library search defaults to local files. Choose Simkl to search its online catalog
+of TV shows, movies and anime using your configured Simkl client ID.
+Signing in is not required for catalog browsing, but it is for account actions.
+
+My List's SubSource icon shows Arabic subtitle availability for the exact next
+episode and individual unwatched episodes. Hover for SubSource, embedded
+subtitle status and last checked time. An online listing does not guarantee
+compatibility with your release.
+
+You can optionally enable the IMDb ratings fallback for personal,
+non-commercial use only in Settings > Library > Ratings. It downloads roughly
+9 MB initially, stores its index locally and refreshes it when needed.
+Terms: https://www.imdb.com/interfaces/
+Information courtesy of IMDb (https://www.imdb.com). Used with permission.
+
+Watch together coordinates playback starts with compatible GoodMPV clients on
+the same confirmed media. Older or mixed clients use standard Syncplay behavior.
+Network and buffering differences may still affect synchronization.
+
 Windows may say "Windows protected your PC" because the app isn't signed:
 press "More info", then "Run anyway".
 
