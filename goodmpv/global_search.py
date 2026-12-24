@@ -203,14 +203,17 @@ class GlobalSearch(QObject):
         self._available = bool(cid)
         key = (_credential_scope(cid, token), query.casefold()) if cid and _MIN_QUERY <= len(query) <= _MAX_QUERY else None
         same = key is not None and self._key == key
-        old_kind = self._kind
+        old_query, old_kind = self._query, self._kind
         self._query, self._kind = query, kind
         if same:
             # One /search/all response serves the type filters without
             # multiplying HTTP requests. Equivalent typing is not a new job.
             if self._state == "ready" and self._all_rows is not None:
                 self._display(self._all_rows)
-            elif old_kind != kind:
+            elif old_query != query or old_kind != kind:
+                # QML binds the exact normalized query as well as the type.
+                # Case-only equivalent edits must publish even during an
+                # error/loading state, without issuing another request.
                 self.changed.emit()
             return
         self._forget_current()

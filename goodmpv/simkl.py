@@ -548,11 +548,11 @@ class Simkl(QObject):
         if not pick:
             return None
         if pick["kind"] == "movie":
-            return {"type": "movie", "movie": {"title": pick["title"], "ids": pick["ids"]}}
+            return {"type": "movie", "movie": {"title": pick["title"], "ids": pick["ids"]}, "_goodmpv_match": "manual"}
         if it["kind"] != "episode":
             return None
         return {"type": "episode", "show": {"title": pick["title"], "ids": pick["ids"]},
-                "episode": {"season": it["season"], "episode": it["episode"]}}
+                "episode": {"season": it["season"], "episode": it["episode"]}, "_goodmpv_match": "manual"}
 
     def _identify(self, path, call=None):
         """What is this file on Simkl? A picked title wins, else Simkl's /search/file."""
@@ -563,9 +563,14 @@ class Simkl(QObject):
         res = call("POST", "/search/file", body) if call else _request("POST", "/search/file", self._cid(), self._token(), body)
         if not res or not isinstance(res, dict) or not res.get("type"):
             res = self._byTitle(path)
-        if not res:
-            raise SimklError("Simkl didn't recognise " + os.path.basename(path))
-        return res
+            if not res:
+                raise SimklError("Simkl didn't recognise " + os.path.basename(path))
+            # Useful for the existing tracking fallback, not exact identity
+            # evidence for hiding a separate catalogue result.
+            return dict(res, _goodmpv_match="title")
+        # Remember provenance in the local match cache only. Existing tracking
+        # payloads select the show's/movie's IDs, not this private marker.
+        return dict(res, _goodmpv_match="file")
 
     def _byTitle(self, path):
         """Fallback when Simkl's filename matcher doesn't know a title yet (new shows): search the
@@ -830,7 +835,8 @@ class Simkl(QObject):
                 for k, r in res[:12]:
                     out.append({"title": r.get("title", "?"),
                                 "year": str(r.get("year") or "") + (" · anime" if k == "anime" and kind != "anime" else ""),
-                                "kind": "movie" if kind == "movie" else "show", "ids": r["ids"]})
+                                "kind": "movie" if kind == "movie" else "show", "ids": r["ids"],
+                                "catalog_kind": "movies" if k == "movie" else k})
             self._results = out
             self._bump()
         self._bg(work, done)
@@ -846,6 +852,8 @@ class Simkl(QObject):
         key = it.get("show") if it["kind"] in ("episode", "special") else it.get("title")
         picks = dict(self._st.get("simklPicks") or {})
         picks[key] = {"kind": r["kind"], "title": r["title"], "ids": r["ids"]}
+        if r.get("catalog_kind") in ("tv", "anime", "movies"):
+            picks[key]["catalog_kind"] = r["catalog_kind"]
         self._st.set("simklPicks", picks)
         self._st.save()
         for p in [p for p in self._matches if self._lib.item(p).get("show" if r["kind"] == "show" else "title") == key]:

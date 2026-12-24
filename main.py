@@ -86,6 +86,12 @@ def _selftest(engine, out_dir):
             lib = engine.rootContext().contextProperty("library")
             state["library"] = {"state": lib.scanState, "scanning": lib.scanning,
                                 "count": len(lib._byPath)}
+        if os.environ.get("GOODMPV_SEARCH_TEST"):
+            from PySide6.QtCore import QObject
+            hub = root.findChild(QObject, "libraryHub")
+            search = engine.rootContext().contextProperty("globalSearch")
+            state["search"] = {"scope": hub.property("searchScope"), "open": hub.property("searchOpen"),
+                               "localHits": hub.property("localHitCount"), "online": search.state}
         if os.environ.get("GOODMPV_TASKBAR_TEST"):        # isolated selftest only
             from goodmpv.native_taskbar import taskbar_properties
             state["taskbar"] = {"host": taskbar_properties(hh), "overlay": taskbar_properties(oh)}
@@ -243,6 +249,15 @@ def _selftest(engine, out_dir):
                 for _ in range(abs(n)):
                     QGuiApplication.sendEvent(root, QWheelEvent(c, root.mapToGlobal(c), QPoint(), QPoint(0, 120 if n > 0 else -120),
                                                                 _Qt.NoButton, mods, _Qt.NoScrollPhase, False))
+            elif os.environ.get("GOODMPV_SEARCH_TEST") and step.startswith("library-search:"):
+                from PySide6.QtCore import QObject, QMetaObject
+                hub = root.findChild(QObject, "libraryHub")
+                if not hub.property("searchOpen"):
+                    QMetaObject.invokeMethod(hub, "toggleSearch")
+                root.findChild(QObject, "librarySearchField").setProperty("text", step.split(":", 1)[1])
+            elif os.environ.get("GOODMPV_SEARCH_TEST") and step == "library-only":
+                from PySide6.QtCore import QObject
+                root.findChild(QObject, "libraryHub").setProperty("searchScope", "library")
             elif step != "-":
                 root.setProperty("selftestCmd", step)
             QTimer.singleShot(1200, lambda: shot(i))

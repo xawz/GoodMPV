@@ -28,6 +28,7 @@ Rectangle {
     signal openSettings()
     signal toast(string msg)
     signal detailOpened()
+    signal searchFocusReleased()
     property string roomText: ""
     property string roomTip: ""
 
@@ -39,7 +40,12 @@ Rectangle {
     readonly property color text1: "#F2F2F4"
     readonly property color text2: "#A0A0AA"
     property string page: "home"          // "home" | "show"
-    onPageChanged: if (page !== "show" && typeof showInfo !== "undefined" && typeof showInfo.clearRatingLinks === "function") showInfo.clearRatingLinks()
+    onPageChanged: {
+        // Result selection can change pages before a passive tap completes.
+        // Leave the search query/open state intact, but release its typing focus.
+        if (page !== "home" && searchHasFocus) releaseSearchFocus()
+        if (page !== "show" && typeof showInfo !== "undefined" && typeof showInfo.clearRatingLinks === "function") showInfo.clearRatingLinks()
+    }
     property var cur: ({})
     property string curId: ""
     property bool myListDetail: false    // episode badges only on details opened from My list
@@ -62,13 +68,60 @@ Rectangle {
     readonly property bool siOk: si.ok === true
     readonly property var seasonsAll: siOk ? showInfo.seasons(cur.seasons || [], si) : (cur.seasons || [])
     property string query: ""
-    property string searchScope: "library"   // global requests require an explicit Simkl selection
+    property string searchScope: "all"   // All combines the local Library and debounced Simkl catalogue search.
     property string searchKind: "all"
+    readonly property bool searchHasFocus: searchOpen && searchField.activeFocus
+    property int searchSession: 0
     readonly property string onlineQuery: query.trim().replace(/\s+/g, " ")
-    readonly property bool globalSearchActive: searchOpen && searchScope === "simkl" && page === "home" && hub.visible
+    readonly property bool globalSearchActive: searchOpen && searchScope === "all" && page === "home" && hub.visible
     readonly property bool globalSearchCurrent: typeof globalSearch !== "undefined" &&
                                                        globalSearch.query === onlineQuery && globalSearch.kind === searchKind
-    readonly property var globalCards: globalSearchActive && globalSearchCurrent ? globalSearch.results : []
+
+    function localSectionKind(section) {
+        var label = String(section.label || "").toLowerCase()
+        return label === "tv shows" ? "tv" : label === "movies" ? "movies" : label === "anime" ? "anime" : ""
+    }
+    // Use one filtered local result model for the displayed sections, count,
+    // and exact remote de-duplication. No category filters change the normal
+    // home screen until a search query is entered.
+    readonly property var localSearchSections: {
+        var out = [], secs = library.sections
+        var kind = searchOpen && query !== "" ? searchKind : "all"
+        for (var i = 0; i < secs.length; i++) {
+            var sec = secs[i]
+            if (kind !== "all" && localSectionKind(sec) !== kind) continue
+            var hits = (sec.items || []).filter(function (item) { return hub.matches(item.title) })
+            if (hits.length) out.push({ label: sec.label, items: hits })
+        }
+        return out
+    }
+    readonly property int localHitCount: {
+        var count = 0
+        for (var i = 0; i < localSearchSections.length; i++) count += localSearchSections[i].items.length
+        return count
+    }
+    readonly property var localVisibleIds: {
+        var ids = []
+        for (var i = 0; i < localSearchSections.length; i++)
+            for (var j = 0; j < localSearchSections[i].items.length; j++) {
+                var id = String(localSearchSections[i].items[j].id || "")
+                if (id) ids.push(id)
+            }
+        return ids
+    }
+    readonly property var rawGlobalCards: globalSearchActive && globalSearchCurrent ? globalSearch.results : []
+    readonly property var globalCards: {
+        var rows = rawGlobalCards
+        if (!rows.length || !localVisibleIds.length) return rows
+        if (typeof showInfo !== "undefined" && typeof showInfo.filterCatalogDuplicates === "function") {
+            showInfo.rev; tracker.rev
+            // Only verified exact provider identity may hide a duplicate of
+            // a matching local card. Similar titles remain distinct.
+            var filtered = showInfo.filterCatalogDuplicates(rows, localVisibleIds)
+            return filtered === undefined || filtered === null ? rows : filtered
+        }
+        return rows
+    }
     function syncGlobalSearch() {
         if (typeof globalSearch === "undefined") return
         if (!globalSearchActive || onlineQuery.length < 2) { globalSearch.cancel(); return }
@@ -83,15 +136,34 @@ Rectangle {
         if (page === "home" && homeFlick) homeFlick.contentY = 0
         syncGlobalSearch()
     }
+    function releaseSearchFocus() {
+        // Do not override focus acquired by the control the user actually clicked.
+        if (!searchField.activeFocus) return
+        // Let Main hand off the still-active text field deterministically to
+        // its shortcut item; clear directly only if Main cannot claim focus.
+        searchFocusReleased()
+        if (searchField.activeFocus) searchField.focus = false
+    }
+    function blurSearchAt(point) {
+        if (!searchHasFocus || !point) return
+        var fieldPoint = searchField.mapFromItem(hub, point.x, point.y)
+        if (searchField.contains(fieldPoint)) return
+        var togglePoint = searchToggle.mapFromItem(hub, point.x, point.y)
+        if (searchToggle.contains(togglePoint)) return
+        releaseSearchFocus()
+    }
     function closeSearch() {
+        searchSession++
+        releaseSearchFocus()
         searchOpen = false
         searchField.text = ""
-        searchScope = "library"
+        searchScope = "all"
         searchKind = "all"
     }
     function toggleSearch() {
         if (searchOpen) { closeSearch(); return }
-        searchScope = "library"; searchKind = "all"
+        searchSession++
+        searchScope = "all"; searchKind = "all"
         page = "home"; searchOpen = true
         searchField.forceActiveFocus()
     }
@@ -372,17 +444,39 @@ Rectangle {
                 width: hub.searchOpen ? 220 : 0
                 Behavior on width { NumberAnimation { duration: 120 } }
                 height: 32
-                placeholderText: hub.searchScope === "simkl" ? "Search Simkl titles" : "Search your library"; placeholderTextColor: "#5E5E66"
+                placeholderText: hub.searchScope === "all" ? "Search Library and Simkl" : "Search your library"; placeholderTextColor: "#5E5E66"
                 color: hub.text1; font.pixelSize: 13; leftPadding: 10; selectByMouse: true
                 background: Rectangle { radius: 8; color: "#17171C"; border.color: searchField.activeFocus ? hub.accent : "#2E2E36" }
                 onTextChanged: { hub.query = text.trim(); if (hub.page !== "home" && text !== "") hub.page = "home" }
                 Keys.onEscapePressed: hub.closeSearch()
             }
-            HeadBtn { objectName: "librarySearchToggle"; icon: "search"; tip: "Search library or Simkl"; onClicked: hub.toggleSearch() }
+            HeadBtn { id: searchToggle; objectName: "librarySearchToggle"; icon: "search"; tip: "Search Library and Simkl"; onClicked: hub.toggleSearch() }
             HeadBtn { icon: "settings"; tip: "Settings"; onClicked: hub.openSettings() }
         }
     }
     property bool searchOpen: false
+
+    // Observe the ancestor's pointer events, rather than putting a separate
+    // glass pane above the controls. DragThreshold uses a passive grab.
+    TapHandler {
+        id: searchOutsideTap
+        enabled: hub.searchOpen && hub.visible
+        target: null
+        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+        gesturePolicy: TapHandler.DragThreshold
+        property bool focusedAtPress: false
+        property int sessionAtPress: -1
+        onPressedChanged: if (pressed) {
+            focusedAtPress = hub.searchHasFocus
+            sessionAtPress = hub.searchSession
+        }
+        onTapped: (p, button) => {
+            if (!focusedAtPress) return
+            var point = Qt.point(p.position.x, p.position.y)
+            var session = sessionAtPress
+            Qt.callLater(() => { if (hub.searchSession === session) hub.blurSearchAt(point) })
+        }
+    }
 
     component HeadBtn: Item {
         id: hb
@@ -629,6 +723,7 @@ Rectangle {
             onClicked: (m) => {
                 m.accepted = true
                 if (moved || m.button !== pressedButton || pressedIdentity !== ab.targetIdentity) return
+                hub.releaseSearchFocus() // the badge owns this completed click, so explicitly release typing focus
                 if (m.button === Qt.LeftButton) ab.refreshTarget()
                 else if (m.button === Qt.MiddleButton) ab.openTitlePage()
             }
@@ -963,78 +1058,34 @@ Rectangle {
                     width: parent.width; spacing: 8
                     SecTitle { anchors.verticalCenter: undefined; text: "Search"; rightPadding: 6 }
                     Repeater {
-                        model: [{ k: "library", t: "Library" }, { k: "simkl", t: "Simkl" }]
+                        model: [{ k: "all", t: "All" }, { k: "library", t: "Library" }]
                         Pill {
                             objectName: "librarySearchScope-" + modelData.k
                             anchors.verticalCenter: undefined; label: modelData.t; on: hub.searchScope === modelData.k
-                            onClicked: { hub.searchScope = modelData.k; homeFlick.contentY = 0 }
+                            onClicked: { hub.searchScope = modelData.k; homeFlick.contentY = 0; hub.releaseSearchFocus() }
                         }
                     }
                     Pill {
                         objectName: "librarySearchClear"
                         anchors.verticalCenter: undefined; label: "Clear"; visible: hub.query !== ""
-                        onClicked: { searchField.text = ""; searchField.forceActiveFocus() }
+                        onClicked: { searchField.text = ""; hub.releaseSearchFocus() }
                     }
                 }
                 Flow {
                     objectName: "librarySearchTypeFilters"
-                    visible: hub.searchScope === "simkl"
                     width: parent.width; spacing: 6
+                    Text { text: "Type"; color: hub.text2; font.pixelSize: 13; topPadding: 6; rightPadding: 6 }
                     Repeater {
-                        model: [{ k: "all", t: "All" }, { k: "tv", t: "TV Shows" },
+                        model: [{ k: "all", t: "Any type" }, { k: "tv", t: "TV Shows" },
                                 { k: "movies", t: "Movies" }, { k: "anime", t: "Anime" }]
                         Pill {
                             objectName: "librarySearchType-" + modelData.k
                             anchors.verticalCenter: undefined; label: modelData.t; on: hub.searchKind === modelData.k
-                            onClicked: hub.searchKind = modelData.k
+                            onClicked: { hub.searchKind = modelData.k; hub.releaseSearchFocus() }
                         }
                     }
                 }
             }
-            Column {
-                id: simklSearch
-                objectName: "librarySimklSearchResults"
-                visible: hub.searchOpen && hub.searchScope === "simkl"
-                width: parent.width; spacing: 14; bottomPadding: 34
-                readonly property string resultState: typeof globalSearch === "undefined" ? "unavailable" :
-                                                      hub.globalSearchCurrent ? globalSearch.state :
-                                                      hub.onlineQuery.length < 2 ? "idle" : "loading"
-                readonly property string resultMessage: typeof globalSearch !== "undefined" && hub.globalSearchCurrent ? globalSearch.message : ""
-                Flow {
-                    width: parent.width; spacing: 8
-                    Image { source: "icons/simkl_logo.png"; width: 20; height: 20; fillMode: Image.PreserveAspectFit
-                        sourceSize: Qt.size(Math.ceil(20 * Screen.devicePixelRatio * hub.zk), Math.ceil(20 * Screen.devicePixelRatio * hub.zk)); smooth: true; mipmap: true }
-                    SecTitle { anchors.verticalCenter: undefined; text: "Simkl results" }
-                    Text { text: "Online" + (simklSearch.resultState === "ready" ? " · " + hub.globalCards.length : ""); color: hub.text2; font.pixelSize: 13; topPadding: 4 }
-                }
-                Text {
-                    objectName: "libraryGlobalSearchStatus"
-                    visible: hub.onlineQuery.length < 2 || simklSearch.resultState !== "ready" || hub.globalCards.length === 0
-                    width: parent.width; font.pixelSize: 14; wrapMode: Text.WordWrap
-                    color: simklSearch.resultState === "error" || simklSearch.resultState === "unavailable" ? "#FFB8B8" : hub.text2
-                    text: hub.onlineQuery.length < 2 ? "Type at least two characters to search Simkl." :
-                          simklSearch.resultState === "loading" ? "Searching Simkl..." :
-                          simklSearch.resultMessage || (simklSearch.resultState === "ready" ? "No matching titles on Simkl." :
-                          simklSearch.resultState === "unavailable" ? "Simkl search is unavailable." :
-                          simklSearch.resultState === "error" ? "Could not search Simkl. Try again." : "Waiting to search Simkl...")
-                }
-                Button {
-                    objectName: "libraryGlobalSearchRetry"
-                    visible: simklSearch.resultState === "error" && typeof globalSearch !== "undefined"
-                    text: "Try again"; height: 32; leftPadding: 12; rightPadding: 12
-                    onClicked: if (typeof globalSearch.retry === "function") globalSearch.retry()
-                               else hub.syncGlobalSearch()
-                    contentItem: Text { text: parent.text; color: hub.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
-                    background: Rectangle { radius: 7; color: parent.hovered ? "#292930" : "#1C1C22"; border.color: "#34343C" }
-                }
-                Flow {
-                    objectName: "libraryGlobalSearchCards"
-                    visible: hub.globalCards.length > 0
-                    width: parent.width; spacing: 14
-                    Repeater { model: hub.globalCards; SkCard { card: modelData; searchResult: true } }
-                }
-            }
-
             // the first scan of a folder: nothing to show yet
             Item {
                 visible: library.scanning && library.sections.length === 0 && hub.query === ""
@@ -1043,7 +1094,7 @@ Rectangle {
             }
             // empty / no folder
             Column {
-                visible: !library.scanning && library.sections.length === 0 && hub.query === "" && (!hub.searchOpen || hub.searchScope === "library")
+                visible: !library.scanning && library.sections.length === 0 && hub.query === ""
                 width: parent.width; spacing: 12; topPadding: 80
                 Text { anchors.horizontalCenter: parent.horizontalCenter; text: settings.values.libPath ? "Nothing found in your library folder" : "Choose your library folder"
                     color: hub.text1; font.pixelSize: 20; font.weight: Font.DemiBold }
@@ -1225,22 +1276,16 @@ Rectangle {
                 objectName: "libraryLocalSearchSummary"
                 visible: hub.query !== ""
                 width: parent.width; spacing: 8; bottomPadding: 16
-                readonly property int hitCount: {
-                    var count = 0, secs = library.sections
-                    for (var i = 0; i < secs.length; i++)
-                        for (var j = 0; j < secs[i].items.length; j++)
-                            if (hub.matches(secs[i].items[j].title)) count++
-                    return count
-                }
+                readonly property int hitCount: hub.localHitCount
                 Text { text: "Library matches · " + parent.hitCount; color: hub.text1; font.pixelSize: 18; font.weight: Font.DemiBold }
                 Text { visible: parent.hitCount === 0; width: parent.width; wrapMode: Text.WordWrap
                     text: "Nothing in your library matches “" + hub.query + "”"; color: hub.text2; font.pixelSize: 14 }
             }
 
             Repeater {
-                model: library.sections
+                model: hub.localSearchSections
                 Column {
-                    readonly property var hits: modelData.items.filter(function (x) { return hub.matches(x.title) })
+                    readonly property var hits: modelData.items
                     visible: !hub.skHome && hits.length > 0
                     width: homeCol.width; spacing: 14; bottomPadding: 34
                     Row {
@@ -1260,6 +1305,51 @@ Rectangle {
                         Connections { target: homeFlick; function onContentYChanged() { secFlow.more() } }
                         onHeightChanged: Qt.callLater(more)
                     }
+                }
+            }
+
+            Column {
+                id: simklSearch
+                objectName: "librarySimklSearchResults"
+                visible: hub.searchOpen && hub.searchScope === "all" && hub.query !== ""
+                width: parent.width; spacing: 14; bottomPadding: 34
+                readonly property string resultState: typeof globalSearch === "undefined" ? "unavailable" :
+                                                      hub.globalSearchCurrent ? globalSearch.state :
+                                                      hub.onlineQuery.length < 2 ? "idle" : "loading"
+                readonly property string resultMessage: typeof globalSearch !== "undefined" && hub.globalSearchCurrent ? globalSearch.message : ""
+                Flow {
+                    width: parent.width; spacing: 8
+                    Image { source: "icons/simkl_logo.png"; width: 20; height: 20; fillMode: Image.PreserveAspectFit
+                        sourceSize: Qt.size(Math.ceil(20 * Screen.devicePixelRatio * hub.zk), Math.ceil(20 * Screen.devicePixelRatio * hub.zk)); smooth: true; mipmap: true }
+                    SecTitle { anchors.verticalCenter: undefined; text: "Simkl results" }
+                    Text { text: "Online" + (simklSearch.resultState === "ready" ? " · " + hub.globalCards.length : ""); color: hub.text2; font.pixelSize: 13; topPadding: 4 }
+                }
+                Text {
+                    objectName: "libraryGlobalSearchStatus"
+                    visible: hub.onlineQuery.length < 2 || simklSearch.resultState !== "ready" || hub.globalCards.length === 0
+                    width: parent.width; font.pixelSize: 14; wrapMode: Text.WordWrap
+                    color: simklSearch.resultState === "error" || simklSearch.resultState === "unavailable" ? "#FFB8B8" : hub.text2
+                    text: hub.onlineQuery.length < 2 ? "Type at least two characters to search Simkl." :
+                          simklSearch.resultState === "loading" ? "Searching Simkl..." :
+                          simklSearch.resultState === "ready" && hub.rawGlobalCards.length > 0 && hub.globalCards.length === 0 ? "Matching Simkl titles already appear in your Library." :
+                          simklSearch.resultMessage || (simklSearch.resultState === "ready" ? "No matching titles on Simkl." :
+                          simklSearch.resultState === "unavailable" ? "Simkl search is unavailable." :
+                          simklSearch.resultState === "error" ? "Could not search Simkl. Try again." : "Waiting to search Simkl...")
+                }
+                Button {
+                    objectName: "libraryGlobalSearchRetry"
+                    visible: simklSearch.resultState === "error" && typeof globalSearch !== "undefined"
+                    text: "Try again"; height: 32; leftPadding: 12; rightPadding: 12
+                    onClicked: if (typeof globalSearch.retry === "function") globalSearch.retry()
+                               else hub.syncGlobalSearch()
+                    contentItem: Text { text: parent.text; color: hub.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
+                    background: Rectangle { radius: 7; color: parent.hovered ? "#292930" : "#1C1C22"; border.color: "#34343C" }
+                }
+                Flow {
+                    objectName: "libraryGlobalSearchCards"
+                    visible: hub.globalCards.length > 0
+                    width: parent.width; spacing: 14
+                    Repeater { model: hub.globalCards; SkCard { card: modelData; searchResult: true } }
                 }
             }
         }

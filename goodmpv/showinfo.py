@@ -23,6 +23,7 @@ from . import malpages
 from .console import log as _log
 from .anilist import NotAsked, Offline, key as _akey, season_in
 from .simkl import SimklError, _request
+from .search_identity import filter_catalog_duplicates
 
 STALE = 6 * 3600                 # refetch a show's details/episodes after this long
 CAL_URL = os.environ.get("GOODMPV_SIMKL_CAL", "https://data.simkl.in/calendar/{}.json")
@@ -1905,6 +1906,41 @@ class ShowInfo(QObject):
                "Release date": lambda c: -c["released"]}.get(sort, lambda c: c["rank"])
         rows.sort(key=key)
         return rows
+
+    @Slot("QVariantList", "QVariantList", result="QVariantList")
+    def filterCatalogDuplicates(self, remoteRows, visibleLocalIds):
+        """Keep local playback cards and hide only proven same-ID online duplicates.
+
+        No matching, metadata fetch, account refresh or rating request here.
+        """
+        if not remoteRows or not visibleLocalIds:
+            return list(remoteRows or [])
+        items = getattr(self._lib, "_items", {})
+        accounts = list(self._remote.values()) + list(self._movies.values())
+        visible = {v for v in visibleLocalIds if isinstance(v, str)}
+        cached = {}
+        sources = getattr(self, "_rating_sources", None)
+        peek = getattr(sources, "peek_local", None)
+        if peek:
+            for kind, groups in items.items():
+                if kind not in ("tv", "anime", "movies"):
+                    continue
+                for row in groups:
+                    ident = row.get("id")
+                    if ident not in visible:
+                        continue
+                    if kind == "movies":
+                        year = row.get("year")
+                    else:
+                        years = {ep.get("year") for ep in row.get("eps") or [] if ep.get("year")}
+                        year = next(iter(years)) if len(years) == 1 else 0
+                    if year:
+                        value = peek(row.get("title"), year, kind)
+                        if value:
+                            cached[ident] = value
+        return filter_catalog_duplicates(remoteRows, visibleLocalIds, items,
+                                         self._st.get("simklPicks") or {},
+                                         getattr(self._sk, "_matches", {}), accounts, cached)
 
     @Slot(int, str, result=str)
     def localFor(self, sid, title):

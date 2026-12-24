@@ -505,6 +505,13 @@ ApplicationWindow {
         onPlay: (path, playlist) => win.playFrom(path, playlist)
         onOpenSettings: win.openSettings()
         onToast: (m) => win.toast(m)
+        // Transfer focus directly while Hub's search field still holds it.
+        // Clearing it first can leave Qt's internal root item focused.
+        onSearchFocusReleased: {
+            if (hub.searchHasFocus && !win.settingsOpen && !win.consoleOpen && !wizardLoader.active &&
+                    !updatePanel.visible && !welcome.shown && win.openMenu === "")
+                keys.forceActiveFocus()
+        }
     }
     MouseArea {                                    // Ctrl + mouse wheel over the library: zoom
         anchors.fill: parent; z: 1

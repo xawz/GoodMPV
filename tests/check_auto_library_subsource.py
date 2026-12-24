@@ -300,6 +300,43 @@ def run(args, base):
             require(account_calls["sk:/sync/all-items/shows"]==1 and len(scans)>=1,
                     "launch scan refreshes cached local paths, full Simkl read only once")
 
+            if args.search_badge_only:
+                # Combined-search passive outside-click handler must neither
+                # consume a badge action nor route it to the containing card.
+                root.setProperty("selftestCmd","library")
+                yield from wait(lambda:hub.isVisible() and player.property("idle"),"open synthetic Library")
+                shelf=find("libraryMyListShelf")
+                yield from wait(lambda:shelf is not None and state(2,shelf)=="available","Home exact next E02")
+                field=find("librarySearchField")
+                toggle=find("librarySearchToggle")
+                click(toggle)
+                yield from wait(lambda:hub.property("searchOpen") and field.property("activeFocus"),"open/focus blank search")
+                yield 220
+                b=badge(2,shelf)
+                initial=Counter(ss_calls)
+                before_probe=probes[2]
+                clock.advance(1)
+                with lock:online_episodes.discard(2)
+                long_manual.set()
+                click(b)
+                yield from wait(manual_entered.is_set,"actual focused search clicks through to LMB badge")
+                yield 180  # passive focus handoff is deliberately deferred until click finishes
+                require(not field.property("activeFocus") and hub.property("searchOpen") and hub.property("page")=="home",
+                        f"empty search loses focus without swallowing exact badge LMB or opening parent card; focus={field.property('activeFocus')} open={hub.property('searchOpen')} page={hub.property('page')}")
+                manual_release.set();long_manual.clear()
+                yield from wait(lambda:not ar._pending and state(2,shelf)=="missing","exact refreshed E02")
+                require(ss_calls[2]==initial[2]+1 and probes[2]==before_probe+1 and not ss_calls[1] and not ss_calls[4],
+                        "actual clicked badge still checks only exact E02")
+                click(field)
+                yield from wait(lambda:field.property("activeFocus"),"focus blank field again")
+                b=badge(2,shelf)
+                click(b,Qt.MiddleButton)
+                yield from wait(lambda:opened==[SS_URL],"actual focused search clicks through to MMB badge")
+                yield 150
+                require(hub.property("page")=="home" and hub.property("searchOpen") and not field.property("activeFocus") and not invalid,
+                        "middle click releases search focus and opens exact SubSource page only, no parent route/real network")
+                return
+
             # Nearby schedule nudges and ticks cannot cause a second HTTP request.
             for _ in range(6):
                 sched._nudge(delay=0)
@@ -465,6 +502,7 @@ if __name__=="__main__":
     p.add_argument("--screen",required=True)
     p.add_argument("--one-window",action="store_true")
     p.add_argument("--lib-dir")
+    p.add_argument("--search-badge-only",action="store_true",help="run only search focus / exact badge click interaction")
     with tempfile.TemporaryDirectory(prefix="goodmpv-auto-library-ss-",ignore_cleanup_errors=True) as folder:
         sys.exit(run(p.parse_args(),Path(folder)))
 

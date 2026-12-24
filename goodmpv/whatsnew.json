@@ -4,7 +4,8 @@
   "Restored subtitle language folding: English, your preferred language and active/external tracks appear first, with other languages available in an expandable section.",
   "Restored RAR and 7z subtitle download support with bounded archive handling, and recovery when subtitle synchronization encounters an error.",
   "The Library refreshes automatically at startup and keeps account lists up to date with rate-limited background checks. Unavailable drives retain their cached library instead of appearing empty.",
-  "Left-click a SubSource badge to recheck its exact episode, or middle-click to open the verified SubSource title or season page when available."
+  "Left-click a SubSource badge to recheck its exact episode, or middle-click to open the verified SubSource title or season page when available.",
+  "Search defaults to All, showing local Library matches first and Simkl results without verified duplicates. Choose Library for local-only search, and click outside the search field to leave it without interrupting the clicked control."
  ]},
  {"version": "1.2.0", "date": "2026-12-24", "items": [
   "Search your Library locally or switch to Simkl to discover TV shows, movies and anime online, with category filters and exact title pages.",

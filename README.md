@@ -19,6 +19,7 @@ Your settings, accounts and history stay in the `data` folder next to GoodMPV.ex
 - **Subtitles:** Preferred, English, active and external subtitle tracks appear first, with other languages expandable. Supported RAR and 7z subtitle downloads can be opened and synchronization errors are handled without leaving the menu stuck.
 - **Library refresh:** The configured folder is checked when GoodMPV starts, with efficient automatic file-change and account updates. The last complete library is retained if its drive is unavailable.
 - **SubSource badges:** Left-click to explicitly recheck the exact episode, or middle-click to open its verified SubSource title/season page. Automatic checks remain rate-limited.
+- **Search:** All is the default search scope, with fast local matches first and Simkl results alongside them. Choose Library for local-only results. Verified duplicate titles are shown only once.
 
 ## What's new in 1.2.0
 
@@ -32,7 +33,7 @@ See [all releases](../../releases) for the full change history.
 
 ## Library and online services
 
-- **Simkl catalog:** Open Library search and choose **Simkl** to search online. Choose All, TV Shows, Movies or Anime to filter results. A configured Simkl client ID is required; account sign-in is optional for catalog browsing but required for account actions.
+- **Search:** The default **All** scope combines local Library matches with the Simkl catalog, with local results first. Choose **Library** to search only your files, and use the separate media type filters to narrow either scope. Simkl catalog searches require a configured client ID; account sign-in is optional for catalog browsing but required for account actions.
 - **Ratings:** GoodMPV displays IMDb and Simkl scores only when it has the real rating and an exact title match. If Simkl doesn't provide the IMDb score, you may explicitly enable the optional IMDb ratings fallback for **personal, non-commercial use only**. It downloads roughly 9 MB initially, indexes the data locally and refreshes it weekly when needed. You can turn it off in Settings > Library > Ratings. The dataset is not bundled or shared. [IMDb dataset terms](https://www.imdb.com/interfaces/).
 - **Arabic subtitles:** When configured, the app checks SubSource and supported local embedded subtitle metadata for exact episode targets, not whole shows. The SubSource icon is normal for availability, dimmed for confirmed absence, more subdued for unknown/checking and red for errors. Hover for the episode, SubSource and embedded status, and last check time. Known missing next episodes can be checked again hourly while GoodMPV is open. An online listing does not guarantee subtitle compatibility with a particular video release.
 - **Watch together:** Coordinated start is designed to reduce timing differences in compatible rooms. Network delay, buffering and different media can still affect synchronization; perfect frame synchronization is not guaranteed.

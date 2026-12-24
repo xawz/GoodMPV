@@ -14,8 +14,9 @@ can also be chosen with configurable shortcuts. The subtitle menu shows your pre
 language, English and active/external tracks first, with other languages
 expandable. Supported RAR and 7z subtitle downloads can be opened.
 
-Library search defaults to local files. Choose Simkl to search its online catalog
-of TV shows, movies and anime using your configured Simkl client ID.
+Library search defaults to All: local matches first, followed by the Simkl
+online catalog of TV shows, movies and anime. Choose Library for local-only
+results. Online browsing requires a configured Simkl client ID.
 Signing in is not required for catalog browsing, but it is for account actions.
 The Library checks your folder on startup and keeps account lists current with
 rate-limited background checks. Unavailable drives retain the cached Library.

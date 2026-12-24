@@ -264,6 +264,93 @@ class GlobalSearchChecks(unittest.TestCase):
             finally:
                 release.set()
 
+    def test_combined_scope_switches_reuse_one_mixed_search(self):
+        # All and Simkl scopes use the same remote request API. Library-only
+        # cancels remote work; the actual Library filter is separate QML/model.
+        results = [card("Show", 1, "tv"), card("Movie", 2, "movies"), card("Anime", 3, "anime")]
+        with patch.object(simkl, "search_catalog", return_value=results) as api:
+            svc, _ = self.make()
+            svc.request("pending query", "all")
+            svc.cancel()  # switch to Library before debounce
+            drain()
+            api.assert_not_called()
+            self.assertEqual("idle", svc.state)
+            svc.request("combined query", "all")
+            wait(lambda: svc.state == "ready")
+            self.assertEqual([1, 2, 3], [r["sid"] for r in svc.results])
+            svc.request("combined query", "tv")  # type filter, same mixed response
+            self.assertEqual([1], [r["sid"] for r in svc.results])
+            svc.request("combined query", "tv")  # All -> Simkl, same query/type
+            self.assertEqual([1], [r["sid"] for r in svc.results])
+            svc.cancel()  # Library only
+            self.assertEqual([], svc.results)
+            svc.request("combined query", "movies")  # back to All, cached data
+            self.assertEqual("ready", svc.state)
+            self.assertEqual([2], [r["sid"] for r in svc.results])
+            self.assertEqual(1, api.call_count)
+
+    def test_scope_return_uses_inflight_same_query_without_duplicate(self):
+        entered, release = threading.Event(), threading.Event()
+        def provider(cid, token, query):
+            entered.set()
+            if not release.wait(4):
+                raise AssertionError("worker not released")
+            return [card("Exact", 23)]
+        with patch.object(simkl, "search_catalog", side_effect=provider) as api:
+            svc, settings = self.make()
+            try:
+                svc.request("combined query", "all")
+                wait(entered.is_set)
+                svc.cancel()
+                self.assertEqual("idle", svc.state)
+                self.assertEqual([], svc.results)
+                settings.set("simklToken", "irrelevant-private-token")
+                svc.request("combined query", "tv")
+                wait(lambda: svc._waiting)
+                self.assertEqual([], svc.results)
+                release.set()
+                wait(lambda: svc.state == "ready")
+                self.assertEqual([23], [r["sid"] for r in svc.results])
+                self.assertEqual(1, api.call_count)
+                self.assertEqual(0, svc._simkl.token_reads)
+            finally:
+                release.set()
+
+    def test_library_only_cancels_explicit_auth_fallback(self):
+        entered, release = threading.Event(), threading.Event()
+        def provider(cid, token, query):
+            entered.set()
+            if not release.wait(4):
+                raise AssertionError("worker not released")
+            raise simkl.SimklError("unsafe", code="user_token_required", status=401)
+        with patch.object(simkl, "search_catalog", side_effect=provider) as api:
+            svc, _ = self.make(token="synthetic-account-token")
+            try:
+                svc.request("protected catalogue", "all")
+                wait(entered.is_set)
+                svc.cancel()  # Library only prior to auth-required response
+                release.set()
+                wait(lambda: not svc._active)
+                self.assertEqual("idle", svc.state)
+                self.assertEqual([], svc.results)
+                self.assertEqual(0, svc._simkl.token_reads)
+                self.assertEqual(1, api.call_count)
+            finally:
+                release.set()
+
+    def test_equivalent_query_edit_notifies_without_repeating_error(self):
+        with patch.object(simkl, "search_catalog", side_effect=simkl.SimklError("synthetic", status=503)) as api:
+            svc, _ = self.make()
+            svc.request("combined query", "all")
+            wait(lambda: svc.state == "error")
+            events = []
+            svc.changed.connect(lambda: events.append(svc.query))
+            svc.request("COMBINED QUERY", "all")
+            self.assertEqual("COMBINED QUERY", svc.query)
+            self.assertEqual(["COMBINED QUERY"], events)
+            self.assertEqual("error", svc.state)
+            self.assertEqual(1, api.call_count)
+
     def test_exact_card_validation(self):
         good = card("Exact", 7, "tv")
         self.assertEqual([7], [r["sid"] for r in gs._cards([

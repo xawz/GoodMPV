@@ -368,6 +368,22 @@ class RatingSources(QObject):
             return {}
         return self._get(("local", cid, canon, year, kind), (cid, title, year, kind), {"state": "checking"})
 
+    def peek_local(self, title, year, kind):
+        """Return only an existing fresh, verified local identity; never enqueue."""
+        canon, year, cid = _title(title), _year(year), self._sk._cid()
+        if self._stop.is_set() or not canon or not year or kind not in _KINDS or not cid:
+            return {}
+        cached = self._cache.get(("local", cid, canon, year, kind))
+        if not cached or time.monotonic() >= cached[0]:
+            return {}
+        doc = cached[1]
+        sid = _sid(_ids(doc))
+        if not sid or not isinstance(doc, dict) or doc.get("kind") != kind:
+            return {}
+        # Only the identity matters here, not scores. A copy prevents search
+        # consumers from mutating the existing rating result/cache.
+        return {"kind": kind, "ids": dict(_ids(doc))}
+
     def imdb_rating(self, value):
         ident = imdb_id(value)
         if not ident:
