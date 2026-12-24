@@ -795,7 +795,7 @@ ApplicationWindow {
                 anchors.right: parent.right
                 y: (controls.twoRows && controls.sidesFit ? controls.rowHeight + controls.rowGap : 0) + (controls.rowHeight - height) / 2
                 spacing: 2
-                IconButton { id: togetherBtn; glyph: "together"
+                IconButton { id: togetherBtn; objectName: "watchTogetherButton"; glyph: "together"
                     tip: together.state === "in" ? "Watch together: " + together.summary + (together.startPending && together.startText ? "\n" + together.startText : "") : "Watch together"
                     active: win.openMenu === "together"
                     badge: together.state === "in" ? String(together.users.length) : ""; badgeColor: together.allReady && !together.startPending ? "#5BD69A" : "#FFC266"
@@ -1225,20 +1225,30 @@ ApplicationWindow {
 
     MenuPanel {
         id: togetherMenu
+        objectName: "watchTogetherMenu"
         visible: win.openMenu === "together" && win.uiShown
         width: 380
         property var clocks: ({})
-        onVisibleChanged: if (visible) clocks = together.clocks()
+        onVisibleChanged: if (visible) {
+            clocks = together.clocks()
+            if (togScroll) togScroll.contentY = 0
+        }
         Timer { running: togetherMenu.visible && togetherMenu.inRoom; interval: 100; repeat: true; onTriggered: togetherMenu.clocks = together.clocks() }
         readonly property string spread: {                // the furthest ahead minus the furthest behind
-            var lo = 0, hi = 0, n = 0
-            for (var k in clocks) { var c = clocks[k]; if (c.t === "–") continue; n++; lo = Math.min(lo, c.s); hi = Math.max(hi, c.s) }
-            return n > 1 ? (hi - lo).toFixed(1) + " s apart" : ""
+            var lo = Infinity, hi = -Infinity, n = 0, estimated = false
+            for (var k in clocks) {
+                var c = clocks[k]
+                if (c.comparable !== true || !c.t || c.t === "-" || c.t === "\u2013" || !isFinite(Number(c.s))) continue
+                n++; lo = Math.min(lo, Number(c.s)); hi = Math.max(hi, Number(c.s))
+                if (c.estimated === true) estimated = true
+            }
+            return n > 1 ? (estimated ? "\u2248 " : "") + (hi - lo).toFixed(1) + " s apart" : ""
         }
-        height: togCol.implicitHeight + 12
+        height: Math.min(togCol.implicitHeight + 12, Math.max(0, bar.y - topBar.height - 16))
         x: visible ? win.menuX(togetherBtn, width) : 0
         anchors { bottom: bar.top; bottomMargin: 8 }
         readonly property bool inRoom: together.state === "in"
+        onInRoomChanged: if (togScroll) togScroll.contentY = 0
         readonly property bool custom: serverBox.currentIndex === together.servers.length
         function serverNow() { return custom ? addrField.text.trim() : together.servers[serverBox.currentIndex] }
         function joinNow(room) {
@@ -1246,189 +1256,210 @@ ApplicationWindow {
             together.join(room, serverNow())
         }
         readonly property var colors: ["#7FB3FF", "#FF9EC7", "#9BE38B", "#C7A2FF", "#FFD27F", "#7FE0E0"]
-        function epCode() { var d = library.describe(video.path); return d.code !== "" ? d.code : d.title }
-        Column {
-            id: togCol
-            anchors { left: parent.left; right: parent.right; top: parent.top; margins: 6 }
-            SectionLabel { text: "Watch together" }
-
-            // ---------------- not in a room
+        Flickable {
+            id: togScroll
+            objectName: "watchTogetherScroll"
+            anchors.fill: parent; anchors.margins: 6
+            contentWidth: width; contentHeight: togCol.implicitHeight
+            flickableDirection: Flickable.VerticalFlick; boundsBehavior: Flickable.StopAtBounds
+            clip: true; interactive: contentHeight > height
+            function clampScroll() {
+                contentY = Math.max(0, Math.min(Math.max(0, contentHeight - height), contentY))
+            }
+            onContentHeightChanged: Qt.callLater(clampScroll)
+            onHeightChanged: Qt.callLater(clampScroll)
+            ScrollBar.vertical: ScrollBar { policy: togScroll.interactive ? ScrollBar.AsNeeded : ScrollBar.AlwaysOff }
             Column {
-                visible: !togetherMenu.inRoom
-                width: parent.width; spacing: 10; leftPadding: 10; rightPadding: 10; bottomPadding: 10; topPadding: 2
-                Column {
-                    width: parent.width - 20; spacing: 4
-                    FieldLabel { text: "Server" }
-                    ComboBox {
-                        id: serverBox
-                        width: parent.width; height: 34
-                        model: together.servers.concat(["Custom server…"])
-                        Component.onCompleted: {
-                            var cur = win.cfg.spServer || "syncplay.pl:8999"
-                            var i = together.servers.indexOf(cur)
-                            currentIndex = i >= 0 ? i : together.servers.length
-                            if (i < 0) addrField.text = cur
-                        }
-                        contentItem: Text { leftPadding: 10; text: serverBox.displayText; color: win.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
-                        background: Rectangle { radius: 8; color: "#0FFFFFFF"; border.color: serverBox.activeFocus ? win.accent : "#29FFFFFF" }
-                        indicator: Image { x: serverBox.width - width - 10; anchors.verticalCenter: parent.verticalCenter; source: "icons/chevron.svg"; sourceSize: Qt.size(12, 12); rotation: 90 }
-                        popup.background: Rectangle { color: win.panel; radius: 8; border.color: win.line }
-                        delegate: ItemDelegate {
-                            width: serverBox.width; height: 32
-                            contentItem: Text { text: modelData; color: win.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
-                            background: Rectangle { color: hovered ? "#14FFFFFF" : "transparent" }
-                        }
-                    }
-                }
-                Row {
-                    visible: togetherMenu.custom
-                    width: parent.width - 20; spacing: 8
-                    Column { width: parent.width - 128; spacing: 4
-                        FieldLabel { text: "Address" }
-                        Field { id: addrField; width: parent.width; placeholderText: "myserver.com:8999" } }
-                    Column { width: 120; spacing: 4
-                        FieldLabel { text: "Password" }
-                        Field { id: passField; width: parent.width; placeholderText: "If any"; echoMode: TextInput.Password; text: win.cfg.spPass || "" } }
-                }
-                Column {
-                    width: parent.width - 20; spacing: 4
-                    FieldLabel { text: "Room" }
-                    Field { id: roomField; width: parent.width; placeholderText: "Type a room name"; onAccepted: togetherMenu.joinNow(text) }
-                }
-                Row {
-                    width: parent.width - 20; spacing: 8
-                    Button {
-                        id: joinBtn; height: 36; width: parent.width
-                        enabled: roomField.text.trim() !== "" && together.state !== "connecting"
-                        text: together.state === "connecting" ? "Joining…" : "Join room"
-                        onClicked: togetherMenu.joinNow(roomField.text)
-                        contentItem: Text { text: joinBtn.text; color: "#1A1206"; font.pixelSize: 13; font.weight: Font.Bold; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
-                        background: Rectangle { radius: 8; color: win.accent; opacity: joinBtn.enabled ? 1 : 0.5 }
-                    }
-                }
-                Text { visible: together.status !== ""; width: parent.width - 20; wrapMode: Text.WordWrap; text: together.status; color: "#E8A0A0"; font.pixelSize: 12 }
-                Text { width: parent.width - 20; wrapMode: Text.WordWrap; color: "#8E8E8E"; font.pixelSize: 12
-                    text: "Joining as " + (win.cfg.name || "GoodMPV user") + " · rooms you join are saved here" }
-            }
-            Rectangle { visible: !togetherMenu.inRoom && together.saved.length > 0; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
-            Item { visible: !togetherMenu.inRoom && together.saved.length > 0; width: 1; height: 6 }
-            Repeater {
-                model: togetherMenu.inRoom ? [] : together.saved
-                Rectangle {
-                    width: togCol.width; height: 46; radius: 6
-                    color: svm.containsMouse ? "#14FFFFFF" : "transparent"
-                    Rectangle { x: 12; anchors.verticalCenter: parent.verticalCenter; width: 8; height: 8; radius: 4; color: "#5BD69A" }
-                    Column {
-                        x: 30; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 80; spacing: 1
-                        Text { text: modelData.room; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; width: parent.width }
-                        Text { text: modelData.server; color: "#9A9A9A"; font.pixelSize: 12 }
-                    }
-                    Text { anchors { right: forgetB.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
-                        text: "Join"; color: win.accent; font.pixelSize: 12; font.weight: Font.Bold }
-                    MouseArea { id: svm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: together.join(modelData.room, modelData.server) }
-                    // remove a saved room
-                    Rectangle {
-                        id: forgetB
-                        anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
-                        width: 30; height: 30; radius: 7; color: fgM.containsMouse ? "#1FFF5A5A" : "transparent"
-                        Image { anchors.centerIn: parent; source: fgM.containsMouse ? "icons/bin_red.svg" : "icons/bin_grey.svg"; sourceSize: Qt.size(15, 15) }
-                        MouseArea { id: fgM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            ToolTip.visible: containsMouse; ToolTip.delay: 500; ToolTip.text: "Remove " + modelData.room + " from this list"
-                            onClicked: together.forget(modelData.room, modelData.server) }
-                    }
-                }
-            }
+                id: togCol
+                width: parent.width
+                SectionLabel { text: "Watch together" }
 
-            // ---------------- in a room
-            Item {
-                visible: togetherMenu.inRoom
-                width: parent.width; height: 40
+                // ---------------- not in a room
                 Column {
-                    x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 1
-                    Text { text: together.room; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
-                    Text {
-                        objectName: "watchTogetherStartStatus"
-                        text: together.startPending ? together.startText : ("on " + together.server + (togetherMenu.spread !== "" ? " · " + togetherMenu.spread : ""))
-                        color: together.startPending ? "#FFC266" : "#9A9A9A"; font.pixelSize: 11
+                    visible: !togetherMenu.inRoom
+                    width: parent.width; spacing: 10; leftPadding: 10; rightPadding: 10; bottomPadding: 10; topPadding: 2
+                    Column {
+                        width: parent.width - 20; spacing: 4
+                        FieldLabel { text: "Server" }
+                        ComboBox {
+                            id: serverBox
+                            width: parent.width; height: 34
+                            model: together.servers.concat(["Custom server…"])
+                            Component.onCompleted: {
+                                var cur = win.cfg.spServer || "syncplay.pl:8999"
+                                var i = together.servers.indexOf(cur)
+                                currentIndex = i >= 0 ? i : together.servers.length
+                                if (i < 0) addrField.text = cur
+                            }
+                            contentItem: Text { leftPadding: 10; text: serverBox.displayText; color: win.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
+                            background: Rectangle { radius: 8; color: "#0FFFFFFF"; border.color: serverBox.activeFocus ? win.accent : "#29FFFFFF" }
+                            indicator: Image { x: serverBox.width - width - 10; anchors.verticalCenter: parent.verticalCenter; source: "icons/chevron.svg"; sourceSize: Qt.size(12, 12); rotation: 90 }
+                            popup.background: Rectangle { color: win.panel; radius: 8; border.color: win.line }
+                            delegate: ItemDelegate {
+                                width: serverBox.width; height: 32
+                                contentItem: Text { text: modelData; color: win.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
+                                background: Rectangle { color: hovered ? "#14FFFFFF" : "transparent" }
+                            }
+                        }
                     }
-                }
-                Button {
-                    id: leaveBtn
-                    anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
-                    height: 28; width: 56; text: "Leave"
-                    onClicked: together.leave()
-                    contentItem: Text { text: leaveBtn.text; color: "#FF9E9E"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
-                    background: Rectangle { radius: 8; color: leaveBtn.hovered ? "#2EFFFFFF" : "#1AFFFFFF" }
-                }
-            }
-            Repeater {
-                model: togetherMenu.inRoom ? together.users : []
-                Item {
-                    width: togCol.width; height: 40
-                    readonly property bool ok: modelData.me || modelData.same
-                    readonly property string note: modelData.me ? (video.idle ? "In the library" : "Watching " + togetherMenu.epCode())
-                        : modelData.file === "" ? "No file open" : modelData.same ? (clock.d || "Same file") : "Different file: " + modelData.file
-                    readonly property var clock: togetherMenu.clocks[modelData.name] || ({ t: "", d: "", s: 0 })
-                    readonly property color gapColor: Math.abs(clock.s) < 1 ? "#5BD69A" : Math.abs(clock.s) < 3 ? "#FFC266" : "#FF8A8A"
-                    Rectangle {
-                        x: 10; anchors.verticalCenter: parent.verticalCenter; width: 26; height: 26; radius: 13
-                        color: modelData.me ? win.accent : togetherMenu.colors[index % togetherMenu.colors.length]
-                        Text { anchors.centerIn: parent; text: modelData.name.charAt(0).toUpperCase(); color: "#0B0B0E"; font.pixelSize: 12; font.weight: Font.Bold }
+                    Row {
+                        visible: togetherMenu.custom
+                        width: parent.width - 20; spacing: 8
+                        Column { width: parent.width - 128; spacing: 4
+                            FieldLabel { text: "Address" }
+                            Field { id: addrField; width: parent.width; placeholderText: "myserver.com:8999" } }
+                        Column { width: 120; spacing: 4
+                            FieldLabel { text: "Password" }
+                            Field { id: passField; width: parent.width; placeholderText: "If any"; echoMode: TextInput.Password; text: win.cfg.spPass || "" } }
                     }
                     Column {
-                        x: 46; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 46 - pill.width - 20 - (timeT.visible ? timeT.width + 8 : 0); spacing: 1
-                        Text { width: parent.width; elide: Text.ElideRight; text: modelData.name + (modelData.me ? " (you)" : ""); color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
-                        Text { width: parent.width; elide: Text.ElideRight; text: parent.parent.note; color: !parent.parent.ok ? "#FFC266" : !modelData.me && parent.parent.clock.t !== "" && parent.parent.clock.t !== "–" ? parent.parent.gapColor : "#9A9A9A"; font.pixelSize: 12 }
+                        width: parent.width - 20; spacing: 4
+                        FieldLabel { text: "Room" }
+                        Field { id: roomField; width: parent.width; placeholderText: "Type a room name"; onAccepted: togetherMenu.joinNow(text) }
                     }
-                    Text {
-                        id: timeT
-                        visible: text !== ""
-                        anchors { right: pill.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
-                        text: parent.clock.t; color: win.text1; font.pixelSize: 14; font.weight: Font.DemiBold; font.features: { "tnum": 1 }
+                    Row {
+                        width: parent.width - 20; spacing: 8
+                        Button {
+                            id: joinBtn; height: 36; width: parent.width
+                            enabled: roomField.text.trim() !== "" && together.state !== "connecting"
+                            text: together.state === "connecting" ? "Joining…" : "Join room"
+                            onClicked: togetherMenu.joinNow(roomField.text)
+                            contentItem: Text { text: joinBtn.text; color: "#1A1206"; font.pixelSize: 13; font.weight: Font.Bold; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                            background: Rectangle { radius: 8; color: win.accent; opacity: joinBtn.enabled ? 1 : 0.5 }
+                        }
                     }
+                    Text { visible: together.status !== ""; width: parent.width - 20; wrapMode: Text.WordWrap; text: together.status; color: "#E8A0A0"; font.pixelSize: 12 }
+                    Text { width: parent.width - 20; wrapMode: Text.WordWrap; color: "#8E8E8E"; font.pixelSize: 12
+                        text: "Joining as " + (win.cfg.name || "GoodMPV user") + " · rooms you join are saved here" }
+                }
+                Rectangle { visible: !togetherMenu.inRoom && together.saved.length > 0; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
+                Item { visible: !togetherMenu.inRoom && together.saved.length > 0; width: 1; height: 6 }
+                Repeater {
+                    model: togetherMenu.inRoom ? [] : together.saved
                     Rectangle {
-                        id: pill
-                        anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
-                        width: pillT.implicitWidth + 16; height: 20; radius: 10
-                        color: modelData.ready ? "#295BD69A" : "#29FFC266"
-                        Text { id: pillT; anchors.centerIn: parent; text: modelData.ready ? "Ready" : "Not ready"; color: modelData.ready ? "#5BD69A" : "#FFC266"; font.pixelSize: 11; font.weight: Font.DemiBold }
+                        width: togCol.width; height: 46; radius: 6
+                        color: svm.containsMouse ? "#14FFFFFF" : "transparent"
+                        Rectangle { x: 12; anchors.verticalCenter: parent.verticalCenter; width: 8; height: 8; radius: 4; color: "#5BD69A" }
+                        Column {
+                            x: 30; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 80; spacing: 1
+                            Text { text: modelData.room; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight; width: parent.width }
+                            Text { text: modelData.server; color: "#9A9A9A"; font.pixelSize: 12 }
+                        }
+                        Text { anchors { right: forgetB.left; rightMargin: 8; verticalCenter: parent.verticalCenter }
+                            text: "Join"; color: win.accent; font.pixelSize: 12; font.weight: Font.Bold }
+                        MouseArea { id: svm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: together.join(modelData.room, modelData.server) }
+                        // remove a saved room
+                        Rectangle {
+                            id: forgetB
+                            anchors { right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
+                            width: 30; height: 30; radius: 7; color: fgM.containsMouse ? "#1FFF5A5A" : "transparent"
+                            Image { anchors.centerIn: parent; source: fgM.containsMouse ? "icons/bin_red.svg" : "icons/bin_grey.svg"; sourceSize: Qt.size(15, 15) }
+                            MouseArea { id: fgM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                ToolTip.visible: containsMouse; ToolTip.delay: 500; ToolTip.text: "Remove " + modelData.room + " from this list"
+                                onClicked: together.forget(modelData.room, modelData.server) }
+                        }
                     }
                 }
-            }
-            Rectangle { visible: togetherMenu.inRoom; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
-            ListView {
-                id: chatList
-                visible: togetherMenu.inRoom && count > 0
-                width: parent.width; height: Math.min(96, contentHeight); clip: true
-                model: together.log
-                verticalLayoutDirection: ListView.BottomToTop
-                onCountChanged: positionViewAtBeginning()
-                delegate: Text {
-                    required property var modelData
-                    width: chatList.width - 20; x: 10; topPadding: 2; bottomPadding: 2
-                    wrapMode: Text.WordWrap; textFormat: Text.StyledText; font.pixelSize: 13
-                    color: modelData.sys ? "#9A9A9A" : "#D8D8D8"; font.italic: modelData.sys
-                    text: modelData.sys ? modelData.text : "<b><font color='" + (modelData.me ? win.accent : "#7FB3FF") + "'>" + modelData.who + "</font></b> " + modelData.text
+
+                // ---------------- in a room
+                Item {
+                    visible: togetherMenu.inRoom
+                    width: parent.width; height: 40
+                    Column {
+                        x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 1; width: parent.width - 84
+                        Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: together.room; color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
+                        Text {
+                            objectName: "watchTogetherStartStatus"
+                            width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText
+                            text: together.startPending ? together.startText : ("on " + together.server + (togetherMenu.spread !== "" ? " · " + togetherMenu.spread : ""))
+                            color: together.startPending ? "#FFC266" : "#9A9A9A"; font.pixelSize: 11
+                        }
+                    }
+                    Button {
+                        id: leaveBtn
+                        anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                        height: 28; width: 56; text: "Leave"
+                        onClicked: together.leave()
+                        contentItem: Text { text: leaveBtn.text; color: "#FF9E9E"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
+                        background: Rectangle { radius: 8; color: leaveBtn.hovered ? "#2EFFFFFF" : "#1AFFFFFF" }
+                    }
                 }
-                // newest at the bottom
-                Component.onCompleted: positionViewAtBeginning()
-            }
-            Row {
-                visible: togetherMenu.inRoom
-                x: 4; spacing: 6; topPadding: 6; bottomPadding: 2
-                Field { id: chatField; width: togCol.width - 8 - 6 - sendBtn.width; height: 32; font.pixelSize: 13; placeholderText: "Message the room"
-                    onAccepted: { together.say(text); text = "" } }
-                StepBtn { id: sendBtn; width: 52; height: 32; text: "Send"; onClicked: { together.say(chatField.text); chatField.text = "" } }
-            }
-            Rectangle {
-                visible: togetherMenu.inRoom
-                width: parent.width; height: 40; radius: 6
-                color: rdm.containsMouse ? "#14FFFFFF" : "transparent"
-                Rectangle { x: 10; anchors.verticalCenter: parent.verticalCenter; width: 16; height: 16; radius: 4
-                    color: together.ready ? "#5BD69A" : "transparent"; border.width: 1.5; border.color: together.ready ? "#5BD69A" : "#66FFFFFF" }
-                Text { x: 36; anchors.verticalCenter: parent.verticalCenter; text: "I’m ready"; color: win.text1; font.pixelSize: 13 }
-                MouseArea { id: rdm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: together.toggleReady() }
+                Repeater {
+                    model: togetherMenu.inRoom ? together.users : []
+                    Item {
+                        id: userRow
+                        objectName: "watchTogetherUserRow"
+                        width: togCol.width; height: !modelData.me && modelData.file ? 54 : 40
+                        readonly property var clock: togetherMenu.clocks[modelData.name] || ({ t: "", d: "", s: 0, comparable: false })
+                        readonly property bool knownClock: !!clock.t && clock.t !== "-" && clock.t !== "\u2013"
+                        readonly property bool comparableClock: knownClock && clock.comparable === true && isFinite(Number(clock.s))
+                        readonly property string titleText: modelData.me && video.idle ? "In the library"
+                            : String(modelData.displayTitle || (modelData.file ? "Unknown title" : "No file open"))
+                        readonly property string detailText: modelData.me || !modelData.file ? ""
+                            : comparableClock ? String(clock.d || "") : knownClock ? "Not compared" : "Position unavailable"
+                        readonly property color gapColor: Math.abs(clock.s) < 1 ? "#5BD69A" : Math.abs(clock.s) < 3 ? "#FFC266" : "#FF8A8A"
+                        Rectangle {
+                            x: 10; anchors.verticalCenter: parent.verticalCenter; width: 26; height: 26; radius: 13
+                            color: modelData.me ? win.accent : togetherMenu.colors[index % togetherMenu.colors.length]
+                            Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: modelData.name.charAt(0).toUpperCase(); color: "#0B0B0E"; font.pixelSize: 12; font.weight: Font.Bold }
+                        }
+                        Column {
+                            x: 46; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 46 - pill.width - 20 - (timeT.visible ? timeT.width + 8 : 0); spacing: 1
+                            Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: modelData.name + (modelData.me ? " (you)" : ""); color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
+                            Text { objectName: "watchTogetherUserTitle"; width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: userRow.titleText; color: "#C6C6C6"; font.pixelSize: 12 }
+                            Text { objectName: "watchTogetherUserDetail"; visible: userRow.detailText !== ""; width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: userRow.detailText; color: userRow.comparableClock ? userRow.gapColor : "#9A9A9A"; font.pixelSize: 11 }
+                        }
+                        Text {
+                            id: timeT
+                            objectName: "watchTogetherUserClock"
+                            visible: text !== ""
+                            anchors { right: pill.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                            textFormat: Text.PlainText; text: userRow.clock.t; color: win.text1; font.pixelSize: 14; font.weight: Font.DemiBold; font.features: { "tnum": 1 }
+                        }
+                        Rectangle {
+                            id: pill
+                            anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
+                            width: pillT.implicitWidth + 16; height: 20; radius: 10
+                            color: modelData.ready ? "#295BD69A" : "#29FFC266"
+                            Text { id: pillT; anchors.centerIn: parent; text: modelData.ready ? "Ready" : "Not ready"; color: modelData.ready ? "#5BD69A" : "#FFC266"; font.pixelSize: 11; font.weight: Font.DemiBold }
+                        }
+                    }
+                }
+                Rectangle { visible: togetherMenu.inRoom; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
+                ListView {
+                    id: chatList
+                    visible: togetherMenu.inRoom && count > 0
+                    width: parent.width; height: Math.min(96, contentHeight); clip: true
+                    model: together.log
+                    verticalLayoutDirection: ListView.BottomToTop
+                    onCountChanged: positionViewAtBeginning()
+                    delegate: Text {
+                        required property var modelData
+                        width: chatList.width - 20; x: 10; topPadding: 2; bottomPadding: 2
+                        wrapMode: Text.WordWrap; textFormat: Text.StyledText; font.pixelSize: 13
+                        color: modelData.sys ? "#9A9A9A" : "#D8D8D8"; font.italic: modelData.sys
+                        text: modelData.sys ? modelData.text : "<b><font color='" + (modelData.me ? win.accent : "#7FB3FF") + "'>" + modelData.who + "</font></b> " + modelData.text
+                    }
+                    // newest at the bottom
+                    Component.onCompleted: positionViewAtBeginning()
+                }
+                Row {
+                    visible: togetherMenu.inRoom
+                    x: 4; spacing: 6; topPadding: 6; bottomPadding: 2
+                    Field { id: chatField; width: togCol.width - 8 - 6 - sendBtn.width; height: 32; font.pixelSize: 13; placeholderText: "Message the room"
+                        onAccepted: { together.say(text); text = "" } }
+                    StepBtn { id: sendBtn; width: 52; height: 32; text: "Send"; onClicked: { together.say(chatField.text); chatField.text = "" } }
+                }
+                Rectangle {
+                    visible: togetherMenu.inRoom
+                    width: parent.width; height: 40; radius: 6
+                    color: rdm.containsMouse ? "#14FFFFFF" : "transparent"
+                    Rectangle { x: 10; anchors.verticalCenter: parent.verticalCenter; width: 16; height: 16; radius: 4
+                        color: together.ready ? "#5BD69A" : "transparent"; border.width: 1.5; border.color: together.ready ? "#5BD69A" : "#66FFFFFF" }
+                    Text { x: 36; anchors.verticalCenter: parent.verticalCenter; text: "I’m ready"; color: win.text1; font.pixelSize: 13 }
+                    MouseArea { id: rdm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: together.toggleReady() }
+                }
             }
         }
     }

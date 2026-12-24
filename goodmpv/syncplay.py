@@ -23,6 +23,7 @@ from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 from .pace import Pace
 from .console import log as _log
 from .sync_timing import measure, lead_time, project_position
+from .sync_display import describe_media, same_media
 
 VERSION, REAL_VERSION = "1.2.255", "1.7.3"
 SERVERS = ["syncplay.pl:8999", "syncplay.pl:8998", "syncplay.pl:8997", "syncplay.pl:8996", "syncplay.pl:8995"]
@@ -38,6 +39,7 @@ START_ALIGN = 0.20
 START_TOLERANCE = 0.30
 READY_STABLE = 0.18
 START_MAX_LATE = 5.0
+DISPLAY_FRESH = 25.0  # independent participant clock, not a playback-control timeout
 
 
 def _exact(t):
@@ -88,6 +90,8 @@ class Syncplay(QObject):
         self._slowNote = False       # already written in the room's log
         self._behind = {}            # who is falling behind -> since when (True once it was said)
         self._where = {}             # name -> (position, speed, paused, when): what other GoodMPVs tell us
+        self._displayWhere = {}      # name -> (advertised file descriptor, pos, speed, paused, when)
+        self._displayGap = None      # descriptor-bound legacy server fallback (display only)
         self._sentAt, self._sentAs = 0.0, None
         self._remoteUntil = 0.0      # ignore local changes we caused ourselves until this time
         self._remoteSettle = None
@@ -121,10 +125,18 @@ class Syncplay(QObject):
 
     def _usersP(self):
         out = []
+        local = self._displayLocalFile()
+        p = self._player
+        own_name = (p.property("path") or "") if p is not None and not p.property("idle") else ""
         for name, u in sorted(self._users.items(), key=lambda kv: (kv[0] != self._me, kv[0].lower())):
             f = u.get("file") or {}
-            out.append({"name": name, "me": name == self._me, "file": f.get("name", ""),
-                        "same": bool(f.get("name")) and f.get("name") == os.path.basename(self._lastFile),
+            me = name == self._me
+            filename = own_name if me else f.get("name", "")
+            title = describe_media(filename).label if isinstance(filename, str) and filename else ""
+            comparable = bool(local) if me else self._displayComparable(local, self._displayDescriptor(f))[0]
+            out.append({"name": name, "me": me, "file": f.get("name", ""),
+                        "same": bool(f.get("name")) and f.get("name") == os.path.basename(self._lastFile or ""),
+                        "displayTitle": title, "comparable": comparable,
                         "ready": bool(u.get("isReady", True))})
         return out
     users = Property("QVariantList", _usersP, notify=changed)
@@ -366,6 +378,7 @@ class Syncplay(QObject):
         members = (body or {}).get(self._room) or {}
         self._users = {name: info or {} for name, info in members.items()}
         self._where = {name: v for name, v in self._where.items() if name in self._users}
+        self._pruneDisplay()
         active = self._startPlan or self._recentStart
         if active and self._startPeers() != active["peers"]:
             self._cancelStart(broadcast=True)
@@ -384,6 +397,7 @@ class Syncplay(QObject):
                     self._cancelStart(broadcast=True)
                     self._users.pop(name, None)
                     self._where.pop(name, None)
+                    self._forgetDisplay(name)
                     self._behind.pop(name, None)
                     ask = True
                 continue
@@ -401,6 +415,7 @@ class Syncplay(QObject):
             if name != self._me and (ev.get("joined") or (ev.get("left") and name in self._users)):
                 self._cancelStart(broadcast=True)
             if ev.get("joined") and name != self._me:
+                self._forgetDisplay(name)
                 self._event(f"{name} joined the room")
                 self.notice.emit(f"{name} joined")
                 self._note(f"{name} joined.")
@@ -408,6 +423,7 @@ class Syncplay(QObject):
                 self._event(f"{name} left the room")
                 self.notice.emit(f"{name} disconnected")
                 self._where.pop(name, None); self._behind.pop(name, None)
+                self._forgetDisplay(name)
                 self._note(f"{name} left.")
                 if self._st.get("spLeave") and self._player is not None and not self._player.property("idle") \
                         and not self._player.property("paused"):
@@ -417,6 +433,7 @@ class Syncplay(QObject):
                 ask = True
             elif "file" in (info or {}) and name in self._users:
                 f = info["file"] or {}
+                self._updateDisplay(name, f)
                 self._heardFrom(name, f.get("goodmpv"))
                 was = self._users[name].get("file") or {}
                 self._users[name]["file"] = f
@@ -424,6 +441,8 @@ class Syncplay(QObject):
                     self._cancelStart(broadcast=True)
                 self._receiveSync(name, f)
                 if was.get("name") == f.get("name"):
+                    if self._displayDescriptor(was) != self._displayDescriptor(f):
+                        self.changed.emit()              # a new display identity, not another List request
                     continue                             # only their position: nothing to ask the server
                 if not f.get("goodmpv"):
                     self._where.pop(name, None)          # another file: their old position means nothing
@@ -483,7 +502,10 @@ class Syncplay(QObject):
             self._clientIgnore = 0
         ps = body.get("playstate")
         if ps and self._clientIgnore == 0:
+            heard_before = self._heard
             self._applyRemote(ps, forced="server" in ign)
+            if self._heard != heard_before:
+                self._recordDisplayGap()
         self._sendState()
 
     def _applyRemote(self, ps, forced=False):
@@ -1074,6 +1096,7 @@ class Syncplay(QObject):
         self._forcedPaused = self._forcedPos = None
         self._gap, self._by = None, ""
         self._where, self._behind = {}, {}
+        self._displayWhere, self._displayGap = {}, None
         self._pace.clear()
         self._lastPaused, self._lastPos, self._lastFile = None, None, ""
         self._lastTick = time.monotonic()
@@ -1121,26 +1144,172 @@ class Syncplay(QObject):
             return self._player.property("position") - self._gap
         return None
 
+    # ------------------------------------------------------------ participant display (never drives playback)
+    @staticmethod
+    def _displayDescriptor(file):
+        """Fingerprint the advertised file, including the raw name (not its clean label)."""
+        if not isinstance(file, dict):
+            return None
+        name = file.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 1024:
+            return None
+        try:
+            d, size = file.get("duration", 0), file.get("size", 0)
+            if isinstance(d, bool) or isinstance(size, bool):
+                return None
+            duration, size_int = float(d or 0), int(size or 0)
+            if not 0 <= duration < 1e7 or not 0 <= size_int < 2**63:
+                return None
+            if isinstance(size, float) and size != size_int:
+                return None
+            return name, size_int, duration
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _displayLocalFile(self):
+        p = self._player
+        if p is None or p.property("idle") or not self._lastFile or p.property("path") != self._lastFile:
+            return None
+        key = self._displayDescriptor(self._fileMsg)
+        return key if key and key[0] == os.path.basename(self._lastFile) else None
+
+    def _displayComparable(self, local, remote):
+        """Return (comparable, estimate). Logical matches are NOT exact file matches."""
+        if not local or not remote:
+            return False, False
+        ln, ls, ld = local
+        rn, rs, rd = remote
+        if not ld or not rd or abs(ld - rd) > 0.5:
+            return False, False
+        if self._sameFile(dict(name=ln, size=ls, duration=ld), dict(name=rn, size=rs, duration=rd)):
+            return True, False
+        same = same_media(describe_media(ln), describe_media(rn))
+        return bool(same), bool(same)
+
+    def _forgetDisplay(self, name):
+        self._displayWhere.pop(name, None)
+        if self._displayGap and self._displayGap[0] == name:
+            self._displayGap = None
+
+    def _pruneDisplay(self):
+        for name, sample in list(self._displayWhere.items()):
+            f = (self._users.get(name) or {}).get("file")
+            if self._displayDescriptor(f) != sample[0]:
+                self._forgetDisplay(name)
+            elif time.monotonic() - sample[4] >= DISPLAY_FRESH:
+                self._displayWhere.pop(name, None)
+        if self._displayGap:
+            name, local, peer, stamp = self._displayGap
+            if (self._displayDescriptor((self._users.get(name) or {}).get("file")) != peer
+                    or self._displayLocalFile() != local or time.monotonic() - stamp >= 5):
+                self._displayGap = None
+
+    def _updateDisplay(self, name, file):
+        """A live independent beacon certifies its own file only; List is not a clock sample."""
+        if name == self._me:
+            return
+        key = self._displayDescriptor(file)
+        previous = self._displayDescriptor((self._users.get(name) or {}).get("file"))
+        if not key or previous != key:
+            self._forgetDisplay(name)
+        if not key:
+            return
+        if "goodmpv" not in file:
+            # Explicit Set.file may reopen an identical-looking file. It does
+            # not certify a position; unlike routine List, retire old samples.
+            self._forgetDisplay(name)
+            return
+        b = file.get("goodmpv")
+        if not isinstance(b, dict):
+            self._forgetDisplay(name)
+            return
+        # Control messages may change pause/play state before the next live
+        # independent beacon; do not project a pre-control playing sample.
+        if "sync" in b:
+            self._forgetDisplay(name)
+            return
+        try:
+            if isinstance(b.get("p"), bool) or isinstance(b.get("s"), bool) or type(b.get("x")) is not bool:
+                raise ValueError
+            pos, speed, paused = float(b["p"]), float(b["s"]), b["x"]
+            if not (0 <= pos < 1e6 and 0 < speed <= 16):
+                raise ValueError
+            if key[2] and pos > key[2] + 1.0:
+                raise ValueError
+        except (KeyError, TypeError, ValueError, OverflowError):
+            self._forgetDisplay(name)
+            return
+        if not paused:
+            pos += speed * self._rtt / 2
+        if not math.isfinite(pos):
+            self._forgetDisplay(name)
+            return
+        if name not in self._displayWhere:
+            _log("together", "Peer playback time received (display only)")
+        self._displayWhere[name] = (key, pos, speed, paused, time.monotonic())
+
+    def _recordDisplayGap(self):
+        # Standard Syncplay supplies only the room's reference player, not
+        # independent clocks. Scope this fallback to the two current exact files.
+        name, local = self._by, self._displayLocalFile()
+        peer = self._displayDescriptor((self._users.get(name) or {}).get("file"))
+        exact = local and peer and self._sameFile(
+            dict(zip(("name", "size", "duration"), local)),
+            dict(zip(("name", "size", "duration"), peer)))
+        self._displayGap = ((name, local, peer, self._heard) if name != self._me
+                            and exact and self._gap is not None and math.isfinite(self._gap) else None)
+
+    def _displayPosition(self, name, key, local, mine, now):
+        sample = self._displayWhere.get(name)
+        if sample:
+            if sample[0] == key and 0 <= now - sample[4] < DISPLAY_FRESH:
+                _, pos, speed, paused, stamp = sample
+                pos += 0 if paused else speed * (now - stamp)
+                duration = key[2]
+                return min(pos, duration) if duration else pos, False
+            self._forgetDisplay(name)
+        gap = self._displayGap
+        if (gap and gap[:3] == (name, local, key) and self._gap is not None and math.isfinite(self._gap)
+                and mine is not None and 0 <= now - gap[3] < 5):
+            pos = max(0., mine - self._gap)
+            return min(pos, key[2]), True
+        return None, False
+
     @Slot(result="QVariantMap")
     def clocks(self):
-        """For the Watch together window: {name: {t: '52:47.3', d: '1.2 s behind you', s: seconds ahead of you}}."""
-        p, out = self._player, {}
-        if self._state != "in" or p is None or p.property("idle"):
+        """Absolute participant timers, with relative gaps only for comparable media."""
+        out, p = {}, self._player
+        if self._state != "in":
             return out
-        mine = float(p.property("position"))
-        mineFile = os.path.basename(self._lastFile)
+        self._pruneDisplay()
+        now, local = time.monotonic(), self._displayLocalFile()
+        mine = None
+        if p is not None and not p.property("idle"):
+            try:
+                v = float(p.property("position"))
+                if 0 <= v < 1e6:
+                    mine = v
+            except (ValueError, TypeError, OverflowError):
+                pass
         for name, u in self._users.items():
             if name == self._me:
-                out[name] = {"t": _exact(mine), "d": "", "s": 0.0}
+                out[name] = {"t": _exact(mine) if mine is not None else "-", "d": "", "s": 0.,
+                             "comparable": mine is not None and bool(local), "estimated": False}
                 continue
-            pos = self._posOf(name) if (u.get("file") or {}).get("name") == mineFile else None
-            if pos is None:
-                ahead = self._by == self._me and bool(u.get("file")) and (u["file"].get("name") == mineFile)
-                out[name] = {"t": "–", "d": "level with you or ahead" if ahead else "", "s": 0.0}
+            key = self._displayDescriptor(u.get("file"))
+            pos, gap_estimate = self._displayPosition(name, key, local, mine, now)
+            comparable, estimated = self._displayComparable(local, key)
+            comparable = comparable and mine is not None and pos is not None
+            if not comparable:
+                out[name] = {"t": _exact(pos) if pos is not None else "-", "d": "", "s": 0.,
+                             "comparable": False, "estimated": False}
                 continue
             d = pos - mine
-            out[name] = {"t": _exact(pos), "s": round(d, 2),
-                         "d": "in step with you" if abs(d) < 0.15 else f"{abs(d):.1f} s {'ahead of' if d > 0 else 'behind'} you"}
+            estimated = estimated or gap_estimate
+            detail = "in step with you" if abs(d) < 0.15 else f"{abs(d):.1f} s {'ahead of' if d > 0 else 'behind'} you"
+            prefix = ("≈ " if abs(d) < 0.15 else "≈") if estimated else ""
+            out[name] = {"t": _exact(pos), "s": round(d, 2), "d": prefix + detail,
+                         "comparable": True, "estimated": estimated}
         return out
 
     def _fellBehind(self, by, gap, still):

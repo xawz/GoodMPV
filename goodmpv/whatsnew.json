@@ -1,6 +1,7 @@
 [
  {"version": "1.2.3", "date": "2026-12-24", "items": [
-  "Improved fullscreen priority across monitors: keep playback fullscreen while using another monitor, while respecting app switching on the playback monitor and your Keep window on top preference."
+  "Improved fullscreen priority across monitors: keep playback fullscreen while using another monitor, while respecting app switching on the playback monitor and your Keep window on top preference.",
+  "Watch together shows clearer movie and episode titles, and fresh peer playback times even when file names differ. Playback synchronization is unchanged."
  ]},
  {"version": "1.2.2", "date": "2026-12-24", "items": [
   "Fixed gradual window-position drift when Fit the video runs repeatedly, including when pausing and resuming playback.",
