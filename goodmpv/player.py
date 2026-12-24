@@ -36,6 +36,18 @@ _OBSERVED = ["eof-reached", "sub-scale", "volume-max", "time-pos", "duration", "
              "demuxer-cache-time", "idle-active", "video-zoom", "playlist-pos", "playlist-count",
              "sub-delay", "audio-delay", "sub-scale", "path", "video-params", "seeking", "paused-for-cache"]
 
+# The subtitle Look settings own these options, including the old mpv aliases.
+# Advanced options still control unrelated decoding, track choice and timing.
+_SUB_LOOK_OPTIONS = frozenset({
+    "sub-ass-override", "secondary-sub-ass-override", "sub-ass", "ass", "no-ass", "no-sub-ass",
+    "sub-ass-styles", "sub-ass-style-overrides", "sub-ass-force-style",
+    "embeddedfonts", "no-embeddedfonts", "sub-shaper", "sub-ass-shaper",
+    "sub-vsfilter-bidi-compat", "no-sub-vsfilter-bidi-compat", "sub-font-provider",
+    "sub-font", "sub-font-size", "sub-scale", "sub-color", "sub-outline-size",
+    "sub-border-size", "sub-shadow-offset", "sub-pos", "sub-margin-y",
+    "sub-margin-y-offset", "sub-align-y",
+})
+
 
 class MpvItem(QObject):
     _propChanged = Signal(str, object)
@@ -184,7 +196,14 @@ class MpvItem(QObject):
 
     def _applyExtra(self, text):
         from .settings import extra_options
-        new = extra_options(text)
+        parsed = extra_options(text)
+        # libmpv also accepts these property prefixes as aliases for options.
+        blocked = {k for k in parsed if (k.split("/", 1)[1] if k.startswith(("options/", "file-local-options/")) else k)
+                   in _SUB_LOOK_OPTIONS}
+        if blocked and not getattr(self, "_subLookExtraBlocked", False):
+            _log("player", "Text subtitle appearance follows Settings; conflicting advanced style options ignored.", "warn")
+        self._subLookExtraBlocked = bool(blocked)
+        new = {k: v for k, v in parsed.items() if k not in blocked}
         for k, v in new.items():
             if self._extra.get(k) != v:
                 self._setOpt(k, v)

@@ -197,14 +197,13 @@ def schema():
                 ["ssSave", "toggle", "Save subtitles next to the video", "Keeps the downloaded, synced file beside the video, so it loads instantly next time and works in other players.", True],
             ]),
             _G("Look", [
-                ["font", "font", "Font", "The typeface used for plain subtitles such as SRT.", "Segoe UI"],
+                ["font", "font", "Font", "The typeface used for all text subtitles, including ASS/SSA.", "Segoe UI"],
                 ["subSize", "slider", "Size", "How big subtitles are. The size buttons in the subtitle menu change this too.", 60, {"min": 50, "max": 200, "step": 5, "unit": "%"}],
-                ["subColor", "swatch", "Text colour", "The colour of plain subtitle text.", "#FFFFFF", ["#FFFFFF", "#FFE45C", "#9EE7FF", "#C7F59A"]],
+                ["subColor", "swatch", "Text colour", "The colour of all text subtitles, including ASS/SSA.", "#FFFFFF", ["#FFFFFF", "#FFE45C", "#9EE7FF", "#C7F59A"]],
                 ["outline", "slider", "Outline thickness", "A dark outline keeps text readable on bright scenes.", 2, {"min": 0, "max": 6, "step": 0.5, "unit": " px"}],
                 ["shadow", "toggle", "Drop shadow", "Adds a soft shadow under the text.", True],
                 ["subPos", "slider", "Distance from bottom", "How high subtitles sit above the bottom edge of the picture.", 4, {"min": 0, "max": 20, "step": 1, "unit": "%"}],
-                ["assStyle", "seg", "Styled subtitles (ASS)", "Anime subtitles often have their own fonts and colours. “Keep original” respects them; “Use mine” applies your look above.", "Keep original", ["Keep original", "Use mine"]],
-            ]),
+            ], "Your Look settings apply to all text subtitles, including ASS/SSA. Source styling is ignored. Image subtitles such as PGS/VobSub and subtitles burned into the picture cannot be restyled."),
             _G("Timing", [
                 ["delayStep", "seg", "Delay step", "How much each − / + press in the subtitle and audio menus moves the timing.", "0.1 s", ["0.05 s", "0.1 s", "0.25 s"]],
             ]),
@@ -310,7 +309,7 @@ def schema():
                 ["netBuf", "select", "Network buffer", "How many seconds are buffered when playing from a network or the internet.", "30 s", ["10 s", "30 s", "60 s", "120 s"]],
             ]),
             _G("For experts", [
-                ["extra", "text", "Extra mpv options", "Raw mpv.conf lines (name=value), one per line, added after your settings. Like everything here, they apply immediately with no restart.", ""],
+                ["extra", "text", "Extra mpv options", "Raw mpv.conf lines (name=value), one per line, added after your settings. Managed subtitle appearance options are ignored here so text subtitles always follow Subtitles > Look. Changes apply immediately with no restart.", ""],
                 ["log", "toggle", "Write a log file", "Records what the player does, in the settings folder. Useful when reporting a problem.", False],
                 ["cfg", "action", "Settings folder", "Opens the folder where your settings are stored.", "", "Open folder"],
                 ["reset", "action", "Reset all settings", "Puts every setting back to its default. You will be asked to confirm.", "", "Reset all…"],
@@ -694,7 +693,13 @@ def mpv_options(v):
         # 4% is mpv's normal spot; higher values lift subtitles, lower ones shrink the bottom margin
         "sub-pos": 100 - max(0, int(v["subPos"]) - 4),
         "sub-margin-y": 22 if int(v["subPos"]) >= 4 else round(22 * int(v["subPos"]) / 4),
-        "sub-ass-override": "force" if v["assStyle"] == "Use mine" else "scale",
+        # Treat every text track as plain text, including inline ASS styling.
+        # Image-based subtitles are not text and retain their own appearance.
+        "sub-ass-override": "strip",
+        "sub-shaper": "complex",
+        "sub-vsfilter-bidi-compat": "no",
+        "sub-font-provider": "auto",
+        "embeddedfonts": "no",
         "cache-secs": int(_num(v["netBuf"])),
         **scale,
     }

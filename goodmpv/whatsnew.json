@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.5", "date": "2026-12-24", "items": [
+  "All text subtitles, including styled ASS/SSA tracks, now use your chosen subtitle appearance rather than source styling. Image-based and burned-in subtitles cannot be restyled."
+ ]},
  {"version": "1.2.4", "date": "2026-12-24", "items": [
   "Fixed fullscreen focus tracking so playback window priority follows the current foreground app.",
   "Improved fullscreen recovery when the taskbar resurfaces after entering fullscreen, without changing your Keep window on top preference."

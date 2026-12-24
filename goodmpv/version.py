@@ -1,3 +1,3 @@
 """GoodMPV's version, and where new ones come from."""
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 REPO = "xawz/GoodMPV"      # the GitHub repository with the releases
