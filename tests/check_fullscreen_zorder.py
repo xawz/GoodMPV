@@ -129,6 +129,7 @@ def run(args):
     # active predicate: changing the user's foreground would be inappropriate.
     assert not host._foregroundOwned(), "test unexpectedly owns foreground"
     host._foregroundOwned = lambda: focused[0]
+    host._foreignForegroundBounds = lambda _: None  # this test intentionally models unsafe/same-monitor deactivation
     def set_focus(value):
         focused[0] = bool(value)
         host._appActive = bool(value)
@@ -293,7 +294,12 @@ def run(args):
         host.showMaximized()
         wait(lambda: host._max(), "native maximize before fullscreen")
         host.toggleFullscreen()
-        wait(lambda: host._fs() and topmost(h), "maximize-to-fullscreen must enter actual fullscreen")
+        try:wait(lambda: host._fs() and topmost(h), "maximize-to-fullscreen must enter actual fullscreen")
+        except AssertionError:
+            print("MAX-FS-DIAG",native_rect(h),native_rect(hwnd(overlay)),host._fullscreenMonitorBounds(),
+                  "mode",host._fullscreenPriorityMode(),"active",host._appActive,"own",host._foregroundOwned(),
+                  "min",host._min(),"max",host._max(),"visible",host.isVisible(),flush=True)
+            raise
         host.toggleFullscreen()
         wait(lambda: not host._fs() and host._max() and not topmost(h),
              "fullscreen exit must restore maximized state")

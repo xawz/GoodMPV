@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.3", "date": "2026-12-24", "items": [
+  "Improved fullscreen priority across monitors: keep playback fullscreen while using another monitor, while respecting app switching on the playback monitor and your Keep window on top preference."
+ ]},
  {"version": "1.2.2", "date": "2026-12-24", "items": [
   "Fixed gradual window-position drift when Fit the video runs repeatedly, including when pausing and resuming playback.",
   "Improved fullscreen taskbar compatibility by marking GoodMPV's fullscreen windows and briefly rechecking their stacking after the transition, without changing your Stay on top preference."

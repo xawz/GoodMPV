@@ -68,6 +68,7 @@ _u.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
 WM_MOUSEACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK = 0x0021, 0x0201, 0x0203
 WM_RBUTTONDOWN, WM_RBUTTONDBLCLK = 0x0204, 0x0206
 WM_MOVE, WM_SIZE, WM_ACTIVATE, WM_NCACTIVATE, WM_WINDOWPOSCHANGED = 0x0003, 0x0005, 0x0006, 0x0086, 0x0047
+WM_DISPLAYCHANGE = 0x007E
 WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SYSCOMMAND = 0x0083, 0x0084, 0x00A1, 0x0112
 HTCAPTION, HTTRANSPARENT = 2, -1
 GWL_STYLE, GWL_EXSTYLE = -16, -20
@@ -80,6 +81,8 @@ _u.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
 _u.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 _u.IsZoomed.argtypes = (wintypes.HWND,)
 _u.GetForegroundWindow.restype = wintypes.HWND
+_u.GetDesktopWindow.restype = wintypes.HWND
+_u.GetShellWindow.restype = wintypes.HWND
 _u.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
 _u.GetAncestor.restype = wintypes.HWND
 _u.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
@@ -88,6 +91,20 @@ _u.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _u.IsWindow.argtypes = (wintypes.HWND,)
 _u.IsWindowVisible.argtypes = (wintypes.HWND,)
 _u.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+_u.GetWindowThreadProcessId.restype = wintypes.DWORD
+_u.IsIconic.argtypes = (wintypes.HWND,)
+_u.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+_u.GetClassNameW.restype = ctypes.c_int
+_WinEventProc = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
+                                  wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+_u.SetWinEventHook.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, _WinEventProc,
+                              wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+_u.SetWinEventHook.restype = wintypes.HANDLE
+_u.UnhookWinEvent.argtypes = (wintypes.HANDLE,)
+_u.UnhookWinEvent.restype = wintypes.BOOL
+if _dwm is not None:
+    _dwm.DwmGetWindowAttribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+    _dwm.DwmGetWindowAttribute.restype = ctypes.c_long
 
 
 class _NCCALCSIZE_PARAMS(ctypes.Structure):
@@ -104,9 +121,11 @@ _u.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(_MONITORINFO))
 SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOOWNERZORDER = 0x0004, 0x0010, 0x0200
 HWND_TOPMOST, HWND_NOTOPMOST = wintypes.HWND(-1), wintypes.HWND(-2)
+HWND_BOTTOM = wintypes.HWND(1)
 GA_ROOTOWNER = 3
 GW_OWNER = 4
 WS_CHILD = 0x40000000
+EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_LOCATIONCHANGE = 0x0003, 0x800B
 
 
 class _EdgeFilter(QAbstractNativeEventFilter):
@@ -241,6 +260,16 @@ class Host(QRasterWindow):
         # fullscreen foreground priority.
         self._top = False
         self._fullscreenRaised = False
+        self._fsLeaseMode = ""
+        self._fsForegroundHook = None
+        self._fsLocationHook = None
+        self._fsWatchCb = None
+        self._fsWatchedForeground = 0
+        self._fsWatchedRoot = 0
+        self._fsContextForeground = 0
+        self._fsWatchEpoch = 0
+        self._fsWatchPending = False
+        self._fsWatchFailed = set()
         self._zOrderBusy = False
         self._zOrderFailed = False
         self._zClosing = False
@@ -253,6 +282,7 @@ class Host(QRasterWindow):
         self._taskbarIdentityHwnd = 0
         self._taskbarIdentityBusy = False
         self.windowStateChanged.connect(lambda *_: self._stateChanged())
+        self.screenChanged.connect(lambda *_: self._queueFullscreenContextCheck())
         self.activeChanged.connect(self._forwardFocus)
         QGuiApplication.instance().applicationStateChanged.connect(self._appState)
 
@@ -315,6 +345,7 @@ class Host(QRasterWindow):
         if surface == QPlatformSurfaceEvent.SurfaceAboutToBeDestroyed:
             if hasattr(self, "_fsMarks"):
                 self._cancelFullscreenSettle()
+                self._unwatchFullscreen()
                 self._markFs(False, final=True)
             self._clearTaskbarIdentity(final=True)
         result = super().event(ev)
@@ -416,11 +447,7 @@ class Host(QRasterWindow):
         QGuiApplication.instance().installNativeEventFilter(self._filter)
         # mpv makes its own video window inside ours when playback starts, on top of ours:
         # put the interface back on top the moment it appears (and check now and then).
-        self._winHookCb = ctypes.WINFUNCTYPE(None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, wintypes.LONG,
-                                             wintypes.LONG, wintypes.DWORD, wintypes.DWORD)(self._onWinEvent)
-        import os
-        _u.SetWinEventHook.restype = ctypes.c_void_p
-        _u.UnhookWinEvent.argtypes = [ctypes.c_void_p]
+        self._winHookCb = _WinEventProc(self._onWinEvent)
         self._winHook = _u.SetWinEventHook(0x8000, 0x8002, None, self._winHookCb, os.getpid(), 0, 0)  # CREATE..SHOW, out of context
         self._topT = QTimer(self); self._topT.setInterval(500); self._topT.timeout.connect(self._keepOnTop); self._topT.start()
         self._resizeT = QTimer(self); self._resizeT.setSingleShot(True); self._resizeT.setInterval(0)
@@ -520,6 +547,10 @@ class Host(QRasterWindow):
             return True, 0
         if m in (WM_MOVE, WM_SIZE, WM_WINDOWPOSCHANGED):
             self._sync()
+            if m in (WM_MOVE, WM_SIZE) and not self._zOrderBusy:
+                self._queueFullscreenContextCheck()
+        elif m == WM_DISPLAYCHANGE:
+            self._queueFullscreenContextCheck()
         elif m == WM_NCACTIVATE and not msg.wParam and self._appActive and not self.oneWindow:
             # The interface window took focus: keep our title bar looking active.
             return True, _u.DefWindowProcW(msg.hWnd, m, 1, msg.lParam)
@@ -641,10 +672,12 @@ class Host(QRasterWindow):
             # A genuine activation gets a new full settling window, not the
             # tail of a previous focus transition's generation.
             self._cancelFullscreenSettle()
-            # Relinquish temporary fullscreen priority before taking a
-            # potentially costly preview on Alt+Tab. No activation is requested.
+            # On another monitor we can remain fullscreen/topmost without
+            # taking focus; on this monitor we must expose the new foreground.
+            self._watchFullscreen()
             self._updateFullscreenZOrder(force=active)
-            if active:
+            self._queueFullscreenContextCheck()
+            if self._fullscreenPriority():
                 self._queueFullscreenZOrder()
         if not active and not self.oneWindow and self.isVisible() and not (self.windowStates() & Qt.WindowMinimized):
             try:
@@ -669,6 +702,7 @@ class Host(QRasterWindow):
         self.closing.emit()
         self._zClosing = True
         self._cancelFullscreenSettle()
+        self._unwatchFullscreen()
         self._updateFullscreenZOrder()
         self._markFs(False, final=True)
         if getattr(self, "_winHook", None):
@@ -895,11 +929,14 @@ class Host(QRasterWindow):
             _log("window", f"Window {st} · {self.width()}×{self.height()}")
         self.stateChanged.emit()
         self._sync()
+        if self._fsOn and not self._min():
+            self._watchFullscreen()
+        else:
+            self._cancelFullscreenSettle()
+            self._unwatchFullscreen()
         self._updateFullscreenZOrder()
         if self._fsOn and not self._min():
             self._queueFullscreenZOrder()
-        else:
-            self._cancelFullscreenSettle()
 
     # Fullscreen is done by hand: the window keeps its style and Windows state (normal or
     # maximised) and is simply placed over the whole monitor, then put back. Qt's own fullscreen
@@ -958,6 +995,7 @@ class Host(QRasterWindow):
             return
         self._fsOn = False
         self._cancelFullscreenSettle()
+        self._unwatchFullscreen()
         self._markFs(False)             # remove the explicit Shell marks before moving
         r = self._fsRect
         if r is not None:
@@ -974,7 +1012,7 @@ class Host(QRasterWindow):
     def _fullscreenMarkTargets(self):
         """Only the two real, visible top-level windows covering this monitor."""
         h = self._myHwnd
-        if not self._fullscreenPriority() or not self._ownNativeWindow(h):
+        if self._fullscreenPriorityMode() != "active" or not self._ownNativeWindow(h):
             return {}
         mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
         if not _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi)):
@@ -1056,14 +1094,219 @@ class Host(QRasterWindow):
                     (hwnd == h or hwnd == self._ovHwnd or
                      _u.GetAncestor(hwnd, GA_ROOTOWNER) == h))
 
+    def _foregroundHwnd(self):
+        return _u.GetForegroundWindow()
+
     def _foregroundOwned(self):
         # A foreground check at the native boundary also covers the owned QML
         # window (two-window mode) and child interface (one-window mode).
-        return self._ownsWindow(_u.GetForegroundWindow())
+        return self._ownsWindow(self._foregroundHwnd())
+
+    def _fullscreenHostVisible(self):
+        h = self._myHwnd
+        if not self._ownNativeWindow(h) or not _u.IsWindowVisible(h) or _u.IsIconic(h):
+            return False
+        if _dwm is not None:
+            cloaked = wintypes.DWORD()
+            if _dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                return False
+        return True
+
+    def _fullscreenMonitorBounds(self):
+        if not self._fullscreenHostVisible():
+            return None
+        h = self._myHwnd
+        mon = _u.MonitorFromWindow(h, 2)
+        mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        rc = wintypes.RECT()
+        pt = wintypes.POINT(0, 0)
+        # Our WM_NCCALCSIZE explicitly gives a maximized fullscreen window
+        # the full-monitor CLIENT area. Its outer resize frame can retain
+        # the maximized work-area geometry; use the actual video/UI area.
+        if (not mon or not _u.GetMonitorInfoW(mon, ctypes.byref(mi)) or
+                not _u.GetClientRect(h, ctypes.byref(rc)) or not _u.ClientToScreen(h, ctypes.byref(pt))):
+            return None
+        bounds = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
+        rect = (pt.x + rc.left, pt.y + rc.top, pt.x + rc.right, pt.y + rc.bottom)
+        if any(abs(a - b) > 1 for a, b in zip(bounds, rect)):
+            return None
+        return mon, bounds
+
+    @staticmethod
+    def _foreignForegroundBounds(hwnd):
+        """Physical visible rectangle of a foreign foreground and its root owner.
+
+        Never inspect a title or its content. Unknown/hidden windows and deliberate
+        Shell surfaces are not safe candidates for an inactive topmost lease.
+        """
+        if not hwnd or not _u.IsWindow(hwnd):
+            return None
+        root = _u.GetAncestor(hwnd, GA_ROOTOWNER) or hwnd
+        shell_classes = {"#32769", "shell_traywnd", "shell_secondarytraywnd", "progman", "workerw",
+                         "notifyiconoverflowwindow", "toplevelwindowforoverflowxamlisland"}
+        desktop_windows = (_u.GetDesktopWindow(), _u.GetShellWindow())
+        rects = []
+        for h in dict.fromkeys((hwnd, root)):
+            # GetDesktopWindow can report only the primary monitor's rect,
+            # even on a multi-monitor desktop. It is never an ordinary app.
+            if h in desktop_windows or not _u.IsWindow(h):
+                return None
+            klass = ctypes.create_unicode_buffer(256)
+            if not _u.GetClassNameW(h, klass, len(klass)) or klass.value.casefold() in shell_classes:
+                return None
+            # An invisible owner has no visible area. The actual foreground
+            # itself, however, must be a real visible, nonminimized window.
+            if not _u.IsWindowVisible(h):
+                if h == hwnd:
+                    return None
+                continue
+            if _u.IsIconic(h):
+                return None
+            rc = wintypes.RECT()
+            have_frame = False
+            if _dwm is not None:
+                cloaked = wintypes.DWORD()
+                if _dwm.DwmGetWindowAttribute(h, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) != 0 or cloaked.value:
+                    return None
+                # Unlike GetWindowRect, this excludes the invisible resize
+                # frame which can overhang the seam of adjacent monitors.
+                have_frame = (_dwm.DwmGetWindowAttribute(h, 9, ctypes.byref(rc), ctypes.sizeof(rc)) == 0
+                              and rc.right > rc.left and rc.bottom > rc.top)
+            if not have_frame and not _u.GetWindowRect(h, ctypes.byref(rc)):
+                return None
+            if rc.right <= rc.left or rc.bottom <= rc.top:
+                return None
+            rects.append((rc.left, rc.top, rc.right, rc.bottom))
+        if not rects:
+            return None
+        # Bounding the foreground family is conservative if its modal/owner
+        # windows are on different displays: any possible overlap releases us.
+        return (min(r[0] for r in rects), min(r[1] for r in rects),
+                max(r[2] for r in rects), max(r[3] for r in rects))
+
+    def _fullscreenPriorityMode(self):
+        if (not self._fsOn or self._zClosing or not self.isVisible() or
+                self._min() or not self._fullscreenHostVisible()):
+            return ""
+        # The actual foreground can always use the previous active fullscreen
+        # behavior. Strict monitor coverage is for the inactive lease only.
+        if self._appActive and self._foregroundOwned():
+            return "active"
+        screen = self._fullscreenMonitorBounds()
+        if screen is None:
+            return ""
+        hwnd = self._foregroundHwnd()
+        # The background lease is safe only while we can observe another
+        # foreground window moving onto our monitor or losing foreground.
+        if (not self._fsForegroundHook or not self._fsLocationHook or not hwnd or
+                hwnd != self._fsWatchedForeground or self._ownNativeWindow(hwnd)):
+            return ""
+        monitor, m = screen
+        if not self.oneWindow:
+            # Raising an owner can also raise its owned interface. Do not
+            # keep the inactive lease if the interface is no longer glued
+            # to this monitor, e.g. while a native surface is changing.
+            o = self._ovHwnd
+            rc = wintypes.RECT()
+            if (not self._ownNativeWindow(o) or not _u.IsWindowVisible(o) or
+                    _u.GetWindowLongPtrW(o, GWL_STYLE) & WS_CHILD or _u.GetWindow(o, GW_OWNER) != self._myHwnd or
+                    not _u.GetWindowRect(o, ctypes.byref(rc)) or
+                    any(abs(a - b) > 1 for a, b in zip(m, (rc.left, rc.top, rc.right, rc.bottom)))):
+                return ""
+        other_monitor = _u.MonitorFromWindow(hwnd, 0)
+        if not other_monitor or other_monitor == monitor:
+            return ""
+        r = self._foreignForegroundBounds(hwnd)
+        if r is None:
+            return ""
+        overlaps = min(r[2], m[2]) > max(r[0], m[0]) and min(r[3], m[3]) > max(r[1], m[1])
+        return "" if overlaps else "other-monitor"
 
     def _fullscreenPriority(self):
-        return bool(self._fsOn and not self._zClosing and self._appActive and
-                    self.isVisible() and not self._min() and self._foregroundOwned())
+        return bool(self._fullscreenPriorityMode())
+
+    def _watchFullscreen(self):
+        if not self._fsOn or self._zClosing or self._min() or not self.isVisible():
+            return
+        if self._fsWatchCb is None:
+            self._fsWatchCb = _WinEventProc(self._onFullscreenWinEvent)
+        if not self._fsForegroundHook and "foreground" not in self._fsWatchFailed:
+            self._fsForegroundHook = _u.SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, self._fsWatchCb, 0, 0, 0)
+            if not self._fsForegroundHook:
+                self._fsWatchFailed.add("foreground")
+                _log("window", "Fullscreen foreground monitoring unavailable; inactive priority disabled.", "warn")
+        if self._fsForegroundHook:
+            self._trackFullscreenLocation(self._foregroundHwnd())
+
+    def _trackFullscreenLocation(self, hwnd):
+        hwnd = hwnd or 0
+        root = (_u.GetAncestor(hwnd, GA_ROOTOWNER) or hwnd) if hwnd and _u.IsWindow(hwnd) else 0
+        if (hwnd, root) == (self._fsWatchedForeground, self._fsWatchedRoot):
+            return
+        if self._fsLocationHook:
+            _u.UnhookWinEvent(self._fsLocationHook)
+            self._fsLocationHook = None
+        self._fsWatchedForeground, self._fsWatchedRoot = hwnd, root
+        if not hwnd or not root or self._ownNativeWindow(hwnd):
+            return
+        pid, root_pid = wintypes.DWORD(), wintypes.DWORD()
+        if not (_u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) and
+                _u.GetWindowThreadProcessId(root, ctypes.byref(root_pid)) and
+                pid.value and pid.value == root_pid.value):
+            return
+        # Restrict location notification to the current foreground process;
+        # only its actual top-level foreground/owner rectangles matter.
+        self._fsLocationHook = _u.SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None,
+            self._fsWatchCb, pid.value, 0, 0)
+        if not self._fsLocationHook and "location" not in self._fsWatchFailed:
+            self._fsWatchFailed.add("location")
+            _log("window", "Fullscreen foreground geometry monitoring unavailable; inactive priority disabled.", "warn")
+
+    def _unwatchFullscreen(self):
+        self._fsWatchEpoch += 1
+        self._fsWatchPending = False
+        for name in ("_fsLocationHook", "_fsForegroundHook"):
+            hook = getattr(self, name)
+            if hook:
+                _u.UnhookWinEvent(hook)
+                setattr(self, name, None)
+        self._fsWatchedForeground = self._fsWatchedRoot = 0
+        self._fsContextForeground = 0
+        self._fsWatchFailed.clear()
+
+    def _onFullscreenWinEvent(self, hook, event, hwnd, idObject, idChild, thread, time):
+        # Out-of-context callbacks arrive on our GUI thread. Do not change
+        # z-order inside them; defer one actual current-foreground check.
+        if (event == EVENT_SYSTEM_FOREGROUND and hook == self._fsForegroundHook or
+                event == EVENT_OBJECT_LOCATIONCHANGE and hook == self._fsLocationHook and
+                idObject == 0 and idChild == 0 and hwnd in (self._fsWatchedForeground, self._fsWatchedRoot)):
+            self._queueFullscreenContextCheck()
+
+    def _queueFullscreenContextCheck(self):
+        if not self._fsOn or self._zClosing or self._min() or self._fsWatchPending:
+            return
+        self._fsWatchPending = True
+        epoch = self._fsWatchEpoch
+        QTimer.singleShot(0, self, lambda e=epoch: self._refreshFullscreenContext(e))
+
+    def _refreshFullscreenContext(self, epoch):
+        if epoch != self._fsWatchEpoch:
+            return
+        self._fsWatchPending = False
+        if not self._fsOn or self._zClosing or self._min():
+            return
+        self._watchFullscreen()
+        foreground = self._foregroundHwnd() or 0
+        mode = self._fullscreenPriorityMode()
+        changed = foreground != self._fsContextForeground or mode != self._fsLeaseMode
+        self._fsContextForeground = foreground
+        if changed:
+            self._cancelFullscreenSettle()
+        self._updateFullscreenZOrder(force=bool(changed and mode))
+        if changed and mode:
+            self._queueFullscreenZOrder()
 
     def _cancelFullscreenSettle(self):
         self._fsSettleGeneration += 1
@@ -1089,13 +1332,12 @@ class Host(QRasterWindow):
             self._fsSettlePending = False
         if not self._fsOn or self._zClosing or self._min():
             return
-        # The first deferred check may need to relinquish priority as focus
-        # leaves us. Subsequent repairs are strictly foreground-owned only.
+        # Check the actual foreground again: no delayed repair may cover a
+        # window which moved onto this monitor or gained foreground here.
+        self._watchFullscreen()
         if self._fullscreenPriority():
             self._updateFullscreenZOrder(force=True)
         elif delay == 0 or self._fullscreenRaised or self._fsMarks:
-            # A native foreground loss can precede Qt's application signal;
-            # relinquish any temporary lease immediately, never reassert it.
             self._updateFullscreenZOrder()
 
     @staticmethod
@@ -1103,17 +1345,38 @@ class Host(QRasterWindow):
         return bool(hwnd and _u.IsWindow(hwnd) and
                     _u.GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
 
+    def _fullscreenDemoteAfter(self):
+        # HWND_NOTOPMOST places a formerly topmost window ABOVE every normal
+        # window, even with NOACTIVATE. Give a real foreign foreground/owner
+        # precedence instead; only our own windows will be repositioned.
+        fg = self._foregroundHwnd()
+        desktop_windows = (_u.GetDesktopWindow(), _u.GetShellWindow())
+        if (not fg or fg in desktop_windows or not _u.IsWindow(fg) or self._ownsWindow(fg) or
+                not _u.IsWindowVisible(fg) or _u.IsIconic(fg)):
+            return HWND_BOTTOM
+        root = _u.GetAncestor(fg, GA_ROOTOWNER) or fg
+        for anchor in dict.fromkeys((root, fg)):
+            if (anchor not in desktop_windows and _u.IsWindow(anchor) and not self._ownsWindow(anchor) and
+                    _u.IsWindowVisible(anchor) and not _u.IsIconic(anchor) and
+                    not (_u.GetWindowLongPtrW(anchor, GWL_STYLE) & WS_CHILD) and
+                    not self._isTopmost(anchor)):
+                return anchor
+        # A foreground topmost window is already above the normal band.
+        return HWND_NOTOPMOST if self._isTopmost(fg) else HWND_BOTTOM
+
     def _updateFullscreenZOrder(self, force=False):
         # Keep the user's windowed Stay on top setting independent of the
         # temporary fullscreen lease. Do not recreate Qt's window or activate it.
         h = self._myHwnd
         if not self._ownNativeWindow(h) or self._zOrderBusy:
             return
-        priority = self._fullscreenPriority()
-        if not priority:
+        mode = self._fullscreenPriorityMode()
+        priority = bool(mode)
+        if mode != "active":
             self._markFs(False)
         want = self._top or priority
         old_priority = self._fullscreenRaised
+        old_mode = self._fsLeaseMode
         overlay = self._ovHwnd if not self.oneWindow else 0
         overlay_valid = bool(self._ownNativeWindow(overlay) and
                              not (_u.GetWindowLongPtrW(overlay, GWL_STYLE) & WS_CHILD) and
@@ -1122,24 +1385,37 @@ class Host(QRasterWindow):
                         (overlay_valid and self._isTopmost(overlay) != want))
         # Enter/reactivate above any existing topmost dock. Do not enumerate
         # other applications or run a global z-order polling loop.
-        raise_again = priority and (force or not old_priority)
+        raise_again = priority and (force or not old_priority or mode != old_mode)
+        release_behind = ((old_priority or (self._fsOn and needs_native)) and
+                          not want and not self._foregroundOwned())
         if (needs_native or raise_again) and want and self._curtain is not None and self._curtain.opacity() > 0:
             return      # the transition frame must stay above us until it lifts
         ok = True
-        if needs_native or raise_again:
+        if needs_native or raise_again or release_behind:
             self._zOrderBusy = True
             try:
                 flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
-                insert = HWND_TOPMOST if want else HWND_NOTOPMOST
+                insert = (self._fullscreenDemoteAfter() if release_behind else
+                          HWND_TOPMOST if want else HWND_NOTOPMOST)
                 ok = bool(_u.SetWindowPos(h, insert, 0, 0, 0, 0, flags))
+                if not ok and release_behind and insert is not HWND_BOTTOM:
+                    # The foreign anchor may have disappeared in the meantime.
+                    # Release to the bottom instead of covering another app.
+                    insert = HWND_BOTTOM
+                    ok = bool(_u.SetWindowPos(h, insert, 0, 0, 0, 0, flags))
                 # Ownership normally propagates the band change; explicitly
                 # synchronize a real *owned top-level* interface if needed.
                 # A one-window child is never a desktop topmost window.
-                if overlay_valid and (raise_again or self._isTopmost(overlay) != want):
-                    ok = bool(_u.SetWindowPos(overlay, insert, 0, 0, 0, 0, flags)) and ok
+                if overlay_valid and (raise_again or release_behind or self._isTopmost(overlay) != want):
+                    # When yielding, put the owned interface behind the SAME
+                    # foreground anchor (and hence above our host, not the app).
+                    overlay_ok = bool(_u.SetWindowPos(overlay, insert, 0, 0, 0, 0, flags))
+                    if not overlay_ok and release_behind and insert is not HWND_BOTTOM:
+                        overlay_ok = bool(_u.SetWindowPos(overlay, HWND_BOTTOM, 0, 0, 0, 0, flags))
+                    ok = overlay_ok and ok
             finally:
                 self._zOrderBusy = False
-        if priority and (self._curtain is None or self._curtain.opacity() <= 0):
+        if mode == "active" and (self._curtain is None or self._curtain.opacity() <= 0):
             self._markFs(True, force=force)
         if not ok:
             if not self._zOrderFailed:
@@ -1147,11 +1423,13 @@ class Host(QRasterWindow):
                 self._zOrderFailed = True
             return
         self._zOrderFailed = False
-        if priority != old_priority:
-            self._fullscreenRaised = priority
-            _log("window", ("Fullscreen foreground priority enabled" if priority else
-                            "Fullscreen foreground priority released" +
-                            (" (Stay on top retained)" if self._top else "")))
+        self._fullscreenRaised = priority
+        self._fsLeaseMode = mode
+        if mode != old_mode:
+            message = {"active": "Fullscreen foreground priority enabled",
+                       "other-monitor": "Fullscreen priority retained while focus is on another monitor",
+                       "": "Fullscreen priority released" + (" (Stay on top retained)" if self._top else "")}
+            _log("window", message[mode])
 
     @Slot(bool)
     def setOnTop(self, on):
