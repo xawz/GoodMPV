@@ -1,4 +1,8 @@
 [
+ {"version": "1.2.2", "date": "2026-12-24", "items": [
+  "Fixed gradual window-position drift when Fit the video runs repeatedly, including when pausing and resuming playback.",
+  "Improved fullscreen taskbar compatibility by marking GoodMPV's fullscreen windows and briefly rechecking their stacking after the transition, without changing your Stay on top preference."
+ ]},
  {"version": "1.2.1", "date": "2026-12-24", "items": [
   "Restored Anime4K upscaling, including its automatic and manual presets, quality settings, keyboard shortcuts and remembered settings for each show.",
   "Restored subtitle language folding: English, your preferred language and active/external tracks appear first, with other languages available in an expandable section.",

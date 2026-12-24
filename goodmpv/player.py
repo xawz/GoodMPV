@@ -39,6 +39,7 @@ _OBSERVED = ["eof-reached", "sub-scale", "volume-max", "time-pos", "duration", "
 
 class MpvItem(QObject):
     _propChanged = Signal(str, object)
+    _fileLoaded = Signal()
 
     # Separate notify signals, so the clock ticking (every frame) only refreshes the clock,
     # not the track lists, chapter marks and menus.
@@ -47,6 +48,8 @@ class MpvItem(QObject):
     tracksChanged = Signal()
     chaptersChanged = Signal()
     devicesChanged = Signal()
+    videoSizeChanged = Signal()  # effective display dimensions, not pause/volume/other state
+    videoFitRequested = Signal(int, int)  # new media, even if its dimensions match the last file
     finished = Signal()         # last file ended (for "Close the player")
     message = Signal(str)       # on-screen message from Python (subtitles found, room events...)
     settingsChanged = Signal()
@@ -82,6 +85,8 @@ class MpvItem(QObject):
         self._alive = True
         self._settings = None
         self._extra = {}
+        self._fileLoaded.connect(self._fitLoadedVideo, Qt.QueuedConnection)
+        self.mpv.event_callback("file-loaded")(self._onFileLoaded)
         self._volSave = QTimer(self)
         self._volSave.setSingleShot(True)
         self._volSave.setInterval(800)
@@ -257,6 +262,28 @@ class MpvItem(QObject):
             except RuntimeError:  # item already destroyed during shutdown
                 self._alive = False
 
+    def _onFileLoaded(self, _event):
+        if self._alive:
+            try:
+                self._fileLoaded.emit()
+            except RuntimeError:
+                self._alive = False
+
+    @Slot()
+    def _fitLoadedVideo(self):
+        # New files can have identical display dimensions. Inspect the current
+        # native file on the GUI thread rather than fitting stale mirrored data.
+        if not self._alive:
+            return
+        try:
+            if not self.mpv["path"] or self.mpv["idle-active"]:
+                return
+            w, h = self._displaySize(self.mpv["video-params"])
+        except Exception:
+            return
+        if w > 0 and h > 0:
+            self.videoFitRequested.emit(w, h)
+
     def _load(self, files, start=0):
         if not self._ready:
             self._pending = list(files)
@@ -320,6 +347,8 @@ class MpvItem(QObject):
         if prev == value and name != "eof-reached":
             return
         self._v[name] = value
+        if name == "video-params" and self._displaySize(prev) != self._displaySize(value):
+            self.videoSizeChanged.emit()
         if name in ("seeking", "paused-for-cache"):
             return                       # the room samples these; no need to redraw the interface
         if name in _LOGGED:
@@ -370,9 +399,18 @@ class MpvItem(QObject):
     def _volume(self): return float(self._g("volume", 100.0))
     def _volumeMax(self): return float(self._g("volume-max", 130.0))
     def _fileName(self): return os.path.basename(str(self._g("path", "") or ""))
+    @staticmethod
+    def _displaySize(vp):
+        if not isinstance(vp, dict):
+            return [0, 0]
+        try:
+            return [max(0, int(vp.get("dw") or vp.get("w") or 0)),
+                    max(0, int(vp.get("dh") or vp.get("h") or 0))]
+        except (TypeError, ValueError, OverflowError):
+            return [0, 0]
+
     def _videoSize(self):
-        vp = self._g("video-params", {}) or {}
-        return [int(vp.get("dw") or vp.get("w") or 0), int(vp.get("dh") or vp.get("h") or 0)]
+        return self._displaySize(self._g("video-params", {}))
     def _muted(self): return bool(self._g("mute", False))
     def _title(self): return pretty_title(str(self._g("filename", "") or self._g("media-title", "") or ""))
     def _idle(self): return bool(self._g("idle-active", True))
@@ -442,7 +480,7 @@ class MpvItem(QObject):
     volume = Property(float, _volume, notify=changed)
     volumeMax = Property(float, _volumeMax, notify=changed)
     fileName = Property(str, _fileName, notify=changed)
-    videoSize = Property("QVariantList", _videoSize, notify=changed)
+    videoSize = Property("QVariantList", _videoSize, notify=videoSizeChanged)
     muted = Property(bool, _muted, notify=changed)
     title = Property(str, _title, notify=changed)
     idle = Property(bool, _idle, notify=changed)

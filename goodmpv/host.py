@@ -86,6 +86,8 @@ _u.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
 _u.GetWindow.restype = wintypes.HWND
 _u.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _u.IsWindow.argtypes = (wintypes.HWND,)
+_u.IsWindowVisible.argtypes = (wintypes.HWND,)
+_u.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
 
 
 class _NCCALCSIZE_PARAMS(ctypes.Structure):
@@ -103,6 +105,8 @@ SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
 SWP_NOZORDER, SWP_NOACTIVATE, SWP_NOOWNERZORDER = 0x0004, 0x0010, 0x0200
 HWND_TOPMOST, HWND_NOTOPMOST = wintypes.HWND(-1), wintypes.HWND(-2)
 GA_ROOTOWNER = 3
+GW_OWNER = 4
+WS_CHILD = 0x40000000
 
 
 class _EdgeFilter(QAbstractNativeEventFilter):
@@ -137,6 +141,9 @@ class _DragToMove(QObject):
 
     def eventFilter(self, obj, ev):
         t = ev.type()
+        if (t == QEvent.PlatformSurface and
+                ev.surfaceEventType() == QPlatformSurfaceEvent.SurfaceAboutToBeDestroyed):
+            self.host._retireFullscreenMark(self.host._ovHwnd)
         # Track wheel consumption before Qt Quick routes (or discards) a scroll update.
         # An item may never see a pixel-only touchpad event or a wheel over another control.
         if t in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick):
@@ -237,6 +244,11 @@ class Host(QRasterWindow):
         self._zOrderBusy = False
         self._zOrderFailed = False
         self._zClosing = False
+        self._fsMarks = {}
+        self._fsMarkFailures = set()
+        self._fsMarkBusy = False
+        self._fsSettleGeneration = 0
+        self._fsSettlePending = False
         self._taskbarExecutable = None
         self._taskbarIdentityHwnd = 0
         self._taskbarIdentityBusy = False
@@ -301,6 +313,9 @@ class Host(QRasterWindow):
         # HWND or call winId() while it is being destroyed.
         surface = ev.surfaceEventType() if ev.type() == QEvent.PlatformSurface else None
         if surface == QPlatformSurfaceEvent.SurfaceAboutToBeDestroyed:
+            if hasattr(self, "_fsMarks"):
+                self._cancelFullscreenSettle()
+                self._markFs(False, final=True)
             self._clearTaskbarIdentity(final=True)
         result = super().event(ev)
         if (surface == QPlatformSurfaceEvent.SurfaceCreated
@@ -417,6 +432,7 @@ class Host(QRasterWindow):
         """(Re)make the interface's native window as a child of ours, covering our client area."""
         ov = self._overlay
         hadFocus = ov.isActive() if self._ovHwnd else True
+        self._retireFullscreenMark(self._ovHwnd)
         self._ovHwnd = 0
         ov.destroy()
         ov.setParent(self)
@@ -622,6 +638,9 @@ class Host(QRasterWindow):
         changed = active != self._appActive
         self._appActive = active
         if changed:
+            # A genuine activation gets a new full settling window, not the
+            # tail of a previous focus transition's generation.
+            self._cancelFullscreenSettle()
             # Relinquish temporary fullscreen priority before taking a
             # potentially costly preview on Alt+Tab. No activation is requested.
             self._updateFullscreenZOrder(force=active)
@@ -649,9 +668,9 @@ class Host(QRasterWindow):
     def closeEvent(self, ev):
         self.closing.emit()
         self._zClosing = True
+        self._cancelFullscreenSettle()
         self._updateFullscreenZOrder()
-        if self._fsOn:
-            self._markFs(False)
+        self._markFs(False, final=True)
         if getattr(self, "_winHook", None):
             _u.UnhookWinEvent(self._winHook); self._winHook = None
         self._ovHwnd = 0
@@ -821,6 +840,8 @@ class Host(QRasterWindow):
             # The independent transition curtain must stay above the player
             # until it lifts. Now it is safe to raise the real fullscreen.
             self._updateFullscreenZOrder(force=True)
+            self._cancelFullscreenSettle()
+            self._queueFullscreenZOrder()
 
     def _mpvWindows(self):
         out = []
@@ -875,6 +896,10 @@ class Host(QRasterWindow):
         self.stateChanged.emit()
         self._sync()
         self._updateFullscreenZOrder()
+        if self._fsOn and not self._min():
+            self._queueFullscreenZOrder()
+        else:
+            self._cancelFullscreenSettle()
 
     # Fullscreen is done by hand: the window keeps its style and Windows state (normal or
     # maximised) and is simply placed over the whole monitor, then put back. Qt's own fullscreen
@@ -926,27 +951,99 @@ class Host(QRasterWindow):
         # rect. For a zoomed window NCCALCSIZE also sets its client to rcMonitor.
         # The previous native window rect is still restored on exit.
         self._place(m.left, m.top, m.right, m.bottom)
-        self._markFs(True)
         self._stateChanged()
 
     def _leaveFs(self):
         if not self._fsOn:
             return
         self._fsOn = False
+        self._cancelFullscreenSettle()
+        self._markFs(False)             # remove the explicit Shell marks before moving
         r = self._fsRect
         if r is not None:
             self._place(*r)
-        self._markFs(False)
         self._stateChanged()
 
-    def _markFs(self, on):
-        """Tell the taskbar to stay behind us while we cover the monitor."""
-        tb = self._taskbar()
-        if tb is not None:
-            try:
-                tb[3](tb[0], self._hwnd(), 1 if on else 0)
-            except Exception:
-                pass
+    @staticmethod
+    def _ownNativeWindow(h):
+        if not h or not _u.IsWindow(h):
+            return False
+        pid = wintypes.DWORD()
+        return bool(_u.GetWindowThreadProcessId(h, ctypes.byref(pid)) and pid.value == os.getpid())
+
+    def _fullscreenMarkTargets(self):
+        """Only the two real, visible top-level windows covering this monitor."""
+        h = self._myHwnd
+        if not self._fullscreenPriority() or not self._ownNativeWindow(h):
+            return {}
+        mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if not _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi)):
+            return {}
+        m = mi.rcMonitor
+        def covers(hwnd):
+            rc = wintypes.RECT()
+            return (_u.IsWindowVisible(hwnd) and _u.GetWindowRect(hwnd, ctypes.byref(rc)) and
+                    abs(rc.left - m.left) <= 1 and abs(rc.top - m.top) <= 1 and
+                    abs(rc.right - m.right) <= 1 and abs(rc.bottom - m.bottom) <= 1)
+        if _u.GetWindowLongPtrW(h, GWL_STYLE) & WS_CHILD or not covers(h):
+            return {}
+        targets = {h: "host"}
+        o = self._ovHwnd
+        if (not self.oneWindow and self._ownNativeWindow(o) and
+                not (_u.GetWindowLongPtrW(o, GWL_STYLE) & WS_CHILD) and
+                _u.GetWindow(o, GW_OWNER) == h and covers(o)):
+            targets[o] = "interface"
+        return targets
+
+    def _setFullscreenMark(self, tb, hwnd, role, on, final=False):
+        # Never use a dead/recycled foreign HWND, including during teardown.
+        if hwnd not in (self._myHwnd, self._ovHwnd) or not self._ownNativeWindow(hwnd):
+            self._fsMarks.pop(hwnd, None)
+            return
+        failure = (role, on)
+        try:
+            hr = tb[3](tb[0], hwnd, int(on)) if tb is not None else None
+        except Exception:
+            hr = None
+        if hr == 0:
+            self._fsMarkFailures.discard(failure)
+            was_marked = hwnd in self._fsMarks
+            if on:
+                self._fsMarks[hwnd] = role
+            else:
+                self._fsMarks.pop(hwnd, None)
+            if was_marked != on:
+                _log("window", f"Shell fullscreen mark {'enabled' if on else 'released'} ({role})")
+        elif failure not in self._fsMarkFailures:
+            self._fsMarkFailures.add(failure)
+            code = "unavailable" if hr is None else f"0x{int(hr) & 0xffffffff:08X}"
+            _log("window", f"Shell fullscreen mark {'enable' if on else 'release'} failed ({role}, {code})", "warn")
+        if final:
+            self._fsMarks.pop(hwnd, None)
+
+    def _retireFullscreenMark(self, hwnd):
+        role = self._fsMarks.get(hwnd)
+        if role is not None:
+            self._setFullscreenMark(self._taskbar(), hwnd, role, False, final=True)
+
+    def _markFs(self, on, force=False, final=False):
+        """Mark the actual active-window family, not the curtain or a child HWND."""
+        if self._fsMarkBusy:
+            return
+        targets = self._fullscreenMarkTargets() if on else {}
+        if not targets and not self._fsMarks:
+            return
+        self._fsMarkBusy = True
+        try:
+            tb = self._taskbar()
+            for hwnd, role in list(self._fsMarks.items()):
+                if hwnd not in targets:
+                    self._setFullscreenMark(tb, hwnd, role, False, final=final)
+            for hwnd, role in targets.items():
+                if force or hwnd not in self._fsMarks:
+                    self._setFullscreenMark(tb, hwnd, role, True)
+        finally:
+            self._fsMarkBusy = False
 
     @Slot(str)
     def setWindowTitle(self, t):
@@ -955,8 +1052,9 @@ class Host(QRasterWindow):
     # ------------------------------------------------------------ fullscreen z-order
     def _ownsWindow(self, hwnd):
         h = self._myHwnd
-        return bool(h and hwnd and (hwnd == h or hwnd == self._ovHwnd or
-                                   _u.GetAncestor(hwnd, GA_ROOTOWNER) == h))
+        return bool(self._ownNativeWindow(h) and self._ownNativeWindow(hwnd) and
+                    (hwnd == h or hwnd == self._ovHwnd or
+                     _u.GetAncestor(hwnd, GA_ROOTOWNER) == h))
 
     def _foregroundOwned(self):
         # A foreground check at the native boundary also covers the owned QML
@@ -967,11 +1065,38 @@ class Host(QRasterWindow):
         return bool(self._fsOn and not self._zClosing and self._appActive and
                     self.isVisible() and not self._min() and self._foregroundOwned())
 
+    def _cancelFullscreenSettle(self):
+        self._fsSettleGeneration += 1
+        self._fsSettlePending = False
+
     def _queueFullscreenZOrder(self, *_):
-        if self._fsOn and not self._zClosing:
-            # Activation/ownership events can precede Win32's foreground
-            # update. Recheck after returning to the GUI event loop.
-            QTimer.singleShot(0, lambda: self._updateFullscreenZOrder(force=True))
+        if (not self._fsOn or self._zClosing or self._zOrderBusy or
+                self._min() or self._fsSettlePending):
+            return
+        self._fsSettleGeneration += 1
+        gen = self._fsSettleGeneration
+        self._fsSettlePending = True
+        # Some taskbars reassert their z-order shortly after fullscreen entry.
+        # A finite, coalesced settle window covers this race without a global
+        # poll, interfering with other apps, or fighting indefinitely.
+        for delay in (0, 150, 500, 1200):
+            QTimer.singleShot(delay, self, lambda d=delay, g=gen: self._settleFullscreen(g, d))
+
+    def _settleFullscreen(self, gen, delay):
+        if gen != self._fsSettleGeneration:
+            return
+        if delay == 1200:
+            self._fsSettlePending = False
+        if not self._fsOn or self._zClosing or self._min():
+            return
+        # The first deferred check may need to relinquish priority as focus
+        # leaves us. Subsequent repairs are strictly foreground-owned only.
+        if self._fullscreenPriority():
+            self._updateFullscreenZOrder(force=True)
+        elif delay == 0 or self._fullscreenRaised or self._fsMarks:
+            # A native foreground loss can precede Qt's application signal;
+            # relinquish any temporary lease immediately, never reassert it.
+            self._updateFullscreenZOrder()
 
     @staticmethod
     def _isTopmost(hwnd):
@@ -982,13 +1107,17 @@ class Host(QRasterWindow):
         # Keep the user's windowed Stay on top setting independent of the
         # temporary fullscreen lease. Do not recreate Qt's window or activate it.
         h = self._myHwnd
-        if not h or not _u.IsWindow(h) or self._zOrderBusy:
+        if not self._ownNativeWindow(h) or self._zOrderBusy:
             return
         priority = self._fullscreenPriority()
+        if not priority:
+            self._markFs(False)
         want = self._top or priority
         old_priority = self._fullscreenRaised
         overlay = self._ovHwnd if not self.oneWindow else 0
-        overlay_valid = bool(overlay and _u.IsWindow(overlay))
+        overlay_valid = bool(self._ownNativeWindow(overlay) and
+                             not (_u.GetWindowLongPtrW(overlay, GWL_STYLE) & WS_CHILD) and
+                             _u.GetWindow(overlay, GW_OWNER) == h)
         needs_native = (self._isTopmost(h) != want or
                         (overlay_valid and self._isTopmost(overlay) != want))
         # Enter/reactivate above any existing topmost dock. Do not enumerate
@@ -1010,6 +1139,8 @@ class Host(QRasterWindow):
                     ok = bool(_u.SetWindowPos(overlay, insert, 0, 0, 0, 0, flags)) and ok
             finally:
                 self._zOrderBusy = False
+        if priority and (self._curtain is None or self._curtain.opacity() <= 0):
+            self._markFs(True, force=force)
         if not ok:
             if not self._zOrderFailed:
                 _log("window", "Could not update fullscreen window priority.", "warn")
@@ -1030,9 +1161,15 @@ class Host(QRasterWindow):
     @Slot(int, int)
     def resizeCentered(self, w, h):
         g = self.geometry()
-        c = g.center()
         w, h = max(self.minimumWidth(), w), max(self.minimumHeight(), h)
-        self.setGeometry(QRect(QPoint(c.x() - w // 2, c.y() - h // 2), self.geometry().size().scaled(w, h, Qt.IgnoreAspectRatio)))
+        if w == g.width() and h == g.height():
+            return
+        # QRect.center() uses the inclusive right/bottom pixel, so subtracting
+        # half an even size would creep up/left on every call. Use a consistent
+        # half-open midpoint, reversible across odd/even dimensions.
+        x = g.x() + g.width() // 2 - w // 2
+        y = g.y() + g.height() // 2 - h // 2
+        self.setGeometry(QRect(x, y, w, h))
 
     @Slot(int, int)
     def place(self, w, h):

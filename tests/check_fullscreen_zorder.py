@@ -1,9 +1,11 @@
 """Isolated native fullscreen z-order smoke against a synthetic topmost dock.
 
 Run: python -B tests/check_fullscreen_zorder.py --screen NAME [--one-window]
-No GoodMPV profile, real taskbar manipulation, actual playback, or foreground
-activation. The foreground-family predicate alone is simulated; Windows z-order,
-topmost flags, owner/child overlay and fullscreen geometry are real.
+No GoodMPV profile, actual taskbar window manipulation, actual playback, or
+foreground activation. Simulated active-foreground predicate and intercepted
+COM for deterministic repair; one official COM mark/unmark smoke if available
+only on the actual test-owned HWNDs, immediately reversed. Actual Windows
+z-order, owner/child topology, geometry and delayed synthetic dock are real.
 """
 import argparse
 import ctypes
@@ -12,7 +14,7 @@ from pathlib import Path
 import sys
 import time
 
-from PySide6.QtCore import Qt, QRect
+from PySide6.QtCore import Qt, QRect, QTimer
 from PySide6.QtGui import QGuiApplication, QWindow
 from PySide6.QtQuick import QQuickWindow
 
@@ -95,9 +97,14 @@ def run(args):
     host.setTitle("Synthetic fullscreen z-order test")
     host.setFlag(Qt.WindowDoesNotAcceptFocus, True)
     host.setScreen(screen)
-    # Disable COM taskbar marking on the synthetic test host only; our test
-    # addresses other topmost windows, not changes to the real taskbar.
-    host._taskbar = lambda: None
+    # Record exact Shell MarkFullscreenWindow calls without touching the real
+    # taskbar or allowing a synthetic test to affect other applications.
+    marks=[]
+    real_taskbar=host._taskbar
+    def mock_mark(_ptr, hwnd_, flag):
+        marks.append((int(hwnd_), bool(flag), time.monotonic()))
+        return 0  # HRESULT S_OK
+    host._taskbar = lambda: (None,None,None,mock_mark)
     host._smooth = lambda change, target=None: change()
     host.setGeometry(QRect(geo.left() + 120, geo.top() + 100, 800, 480))
     host.show()
@@ -117,6 +124,10 @@ def run(args):
     original_window_rect = native_rect(h)
     foreign_foreground = U.GetForegroundWindow()
     focused = [False]
+    assert host._ownsWindow(h) and host._ownsWindow(hwnd(overlay)) and not host._ownsWindow(d)
+    # Read the true current foreground family before substituting only the
+    # active predicate: changing the user's foreground would be inappropriate.
+    assert not host._foregroundOwned(), "test unexpectedly owns foreground"
     host._foregroundOwned = lambda: focused[0]
     def set_focus(value):
         focused[0] = bool(value)
@@ -143,6 +154,47 @@ def run(args):
         assert U.SetWindowPos(d, TOPMOST, 0, 0, 0, 0,
                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
+    def run_for(seconds):
+        end=time.monotonic()+seconds
+        while time.monotonic()<end:
+            app.processEvents();time.sleep(.012)
+
+    def marked_now():
+        current=set()
+        for target,on,_ in marks:
+            (current.add if on else current.discard)(target)
+        return current
+
+    def mark_candidates():
+        return {h} if args.one_window else {h,hwnd(overlay)}
+
+    def shell_smoke():
+        # Official COM API-only smoke, not a taskbar HWND edit. Never activate
+        # these windows, never address another application's HWND, and clear
+        # each mark immediately before continuing the deterministic test.
+        tb = real_taskbar()
+        if tb is None:
+            print("LIMIT: real shell fullscreen COM unavailable",flush=True)
+            return False
+        results=[]
+        for target in sorted(mark_candidates()):
+            assert target in host._fullscreenMarkTargets() and host._ownNativeWindow(target)
+            role="host" if target==h else "owned interface"
+            on_hr=off_hr=None
+            try:
+                on_hr=tb[3](tb[0],target,1)
+            finally:
+                off_hr=tb[3](tb[0],target,0)
+                if off_hr != 0:off_hr=tb[3](tb[0],target,0)
+            results.append((role,on_hr,off_hr))
+            print(f"COM MarkFullscreenWindow own {role}: mark HRESULT={on_hr}, clear HRESULT={off_hr}",flush=True)
+        own_foreground_not_stolen()
+        assert all(off==0 for _,on,off in results if on==0), "could not clear actual synthetic shell mark"
+        if not all(on==off==0 for _,on,off in results):
+            print("LIMIT: one or more real shell marks unavailable",flush=True)
+            return False
+        return True
+
     def own_foreground_not_stolen():
         # A person may switch their own apps during the test. Never activate a
         # test window, and do not try to restore an unrelated foreground window.
@@ -155,6 +207,8 @@ def run(args):
         raise_dock()
         wait(lambda: topmost(d) and above(d, h), "synthetic dock initially above normal host")
         require(True, "synthetic topmost dock sits above ordinary non-topmost host")
+        require(not marks and host._ownsWindow(h) and host._ownsWindow(hwnd(overlay)) and not host._ownsWindow(d),
+                "actual HWND ownership family exact; no shell marks from normal window")
         own_foreground_not_stolen()
 
         set_focus(True)
@@ -175,19 +229,35 @@ def run(args):
             require(True, "two-window owned interface remains above synthetic dock")
         own_foreground_not_stolen()
 
-        # Reproduce third-party dock reassertion, rather than merely the first
-        # fullscreen HWND_TOPMOST transition.
-        raise_dock()
-        host._queueFullscreenZOrder()  # discrete own-window activation/ownership event
-        wait(lambda: above(h, d), "active fullscreen should reassert priority after discrete activation")
-        require(True, "discrete activation reasserts fullscreen priority over a re-raised topmost dock")
+        wait(lambda: marked_now()==mark_candidates(), "correct synthetic shell fullscreen marks")
+        require(marked_now()==mark_candidates(), "only actual fullscreen top-level host and owned overlay marked; never child or dock")
+        if shell_smoke():
+            require(True, "genuine COM accepted and cleared marks on each exact test-owned top-level HWND")
+        # Delayed topmost reassertion after real entry, with no artificial
+        # activation queue after the dock raises. This previously escaped the
+        # one-shot fullscreen priority repair.
+        seen_above=[]
+        def late_dock():
+            raise_dock();seen_above.append(above(d,h))
+        QTimer.singleShot(200,late_dock)
+        wait(lambda:bool(seen_above), "synthetic external dock re-raised asynchronously")
+        require(seen_above==[True], "late external dock actually occludes initially raised fullscreen")
+        wait(lambda: above(h,d) and (args.one_window or above(hwnd(overlay),d)),
+             "bounded fullscreen repair should restore both windows above delayed dock", timeout=1.6)
+        require(True, "bounded fullscreen acquisition repairs a delayed topmost dock without extra activation")
         own_foreground_not_stolen()
 
+        # Queue a fresh acquisition then deliberately deactivate before its
+        # delayed stages. Old callbacks must not reclaim priority or marks.
+        host._queueFullscreenZOrder()
         set_focus(False)
         host._updateFullscreenZOrder()
         wait(lambda: not topmost(h) and (args.one_window or not topmost(hwnd(overlay))),
              "deactivated fullscreen should release temporary topmost")
-        require(above(d, h), "deactivated fullscreen releases host/overlay above other apps")
+        rise_count=sum(on for _,on,_ in marks)
+        raise_dock();run_for(1.4)
+        require(above(d,h) and not topmost(h) and not marked_now() and sum(on for _,on,_ in marks)==rise_count,
+                "deactivation cancels delayed repair, unmarks shell and retains normal desktop ordering")
         own_foreground_not_stolen()
 
         set_focus(True)
@@ -196,7 +266,10 @@ def run(args):
         host.toggleFullscreen()
         wait(lambda: not host._fs() and not topmost(h) and
              (args.one_window or not topmost(hwnd(overlay))), "exit must release temporary topmost")
-        require(native_rect(h) == original_window_rect, "fullscreen exit restores prior window geometry and z-order")
+        rise_count=sum(on for _,on,_ in marks)
+        raise_dock();run_for(1.4)
+        require(native_rect(h) == original_window_rect and not marked_now() and sum(on for _,on,_ in marks)==rise_count
+                and above(d,h), "fullscreen exit restores prior geometry and cancels all delayed repairs/marks")
         own_foreground_not_stolen()
 
         # Explicit user-on-top remains distinct from temporary fullscreen
@@ -207,13 +280,13 @@ def run(args):
         wait(lambda: host._fs(), "second fullscreen entry")
         set_focus(False)
         host._updateFullscreenZOrder()
-        require(topmost(h), "explicit on-top retained when fullscreen deactivates")
+        require(topmost(h) and not marked_now(), "explicit on-top retained when fullscreen deactivates, shell fullscreen marks released")
         host.toggleFullscreen()
         wait(lambda: not host._fs(), "second fullscreen exit")
         require(topmost(h), "explicit on-top retained after fullscreen exit")
         host.setOnTop(False)
         wait(lambda: not topmost(h), "explicit on-top removed")
-        require(True, "ordinary on-top preference remains independently controllable")
+        require(not marked_now(), "ordinary on-top preference remains independently controllable without fullscreen marks")
         # A maximized window is not already fullscreen, even when an auto-hidden
         # or replacement taskbar leaves the work area equal to the monitor.
         set_focus(True)

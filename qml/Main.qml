@@ -305,16 +305,22 @@ ApplicationWindow {
             wasIdle = idle
         }
         onVideoSizeChanged: win.fitVideo()
+        // A newly loaded file may have the same dimensions as the last one.
+        // Fit once when mpv confirms that file, not on pause/volume changes.
+        onVideoFitRequested: (w, h) => win.fitVideo(w, h)
     }
 
     // window size: remember / fit the video / share of the screen
-    function fitVideo() {
+    function fitVideo(w, h) {
         if (cfg.winSize !== "Fit the video" || fullscreen || host.maximized) return
-        var vs = video.videoSize
-        if (!vs || vs[0] <= 0) return
+        var vs = (w !== undefined || h !== undefined) ? [w, h] : video.videoSize
+        if (!vs || vs.length < 2) return
+        var vw = Number(vs[0]), vh = Number(vs[1])
+        if (!isFinite(vw) || !isFinite(vh) || vw <= 0 || vh <= 0) return
         var sw = Screen.desktopAvailableWidth * 0.85, sh = Screen.desktopAvailableHeight * 0.85
-        var f = Math.min(1, sw / vs[0], sh / vs[1])
-        resizeCentered(Math.round(vs[0] * f), Math.round(vs[1] * f))
+        var f = Math.min(1, sw / vw, sh / vh)
+        if (!isFinite(f) || f <= 0) return
+        resizeCentered(Math.round(vw * f), Math.round(vh * f))
     }
     function resizeCentered(w, h) { host.resizeCentered(w, h) }
     Component.onCompleted: {
