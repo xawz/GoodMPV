@@ -61,6 +61,7 @@ class MpvItem(QObject):
         # Watch together installs these optional callbacks; ordinary playback stays unchanged.
         self.syncToggle = None
         self.syncDisrupt = None
+        self.syncSeek = None
         self.mpv = mpv.MPV(
             **({"wid": str(int(HOST.winId()))} if HOST is not None else {}),
             vo="gpu-next",
@@ -615,6 +616,23 @@ class MpvItem(QObject):
             pass
         return self._position()
 
+    def syncPath(self):
+        # No fallback to the previous file's queued Qt mirror during a native
+        # file switch. Pending synchronization must not seek another item.
+        try:
+            path = self.mpv._get_property("path")
+            return path if isinstance(path, str) and path else None
+        except Exception:
+            return None
+
+    def syncDuration(self):
+        try:
+            value = self.mpv._get_property("duration")
+            duration = float(value)
+            return duration if not isinstance(value, bool) and math.isfinite(duration) and duration > 0 else None
+        except Exception:
+            return None
+
     def syncReady(self):
         # Require a current native file identity: a stale mirror must never
         # authorize a countdown for a closed or replaced video.
@@ -623,19 +641,54 @@ class MpvItem(QObject):
         try:
             idle = self.mpv._get_property("idle-active")
             path = self.mpv._get_property("path")
+            duration = float(self.mpv._get_property("duration"))
+            seeking = self.mpv._get_property("seeking")
+            buffering = self.mpv._get_property("paused-for-cache")
+            # A path change in mpv can precede the queued Qt notification.
+            # All readiness properties must be native and valid; an older
+            # Qt mirror cannot certify that a decoder seek has completed.
+            return (idle is False and bool(path) and str(path) == self._path()
+                    and self.mpv._get_property("path") == path
+                    and math.isfinite(duration) and duration > 0
+                    and seeking is False and buffering is False)
         except Exception:
             return False
-        duration = self._duration()
-        # A path change in mpv can precede the queued Qt notification.
-        if (idle is not False or not path or str(path) != self._path()
-                or not math.isfinite(duration) or duration <= 0):
-            return False
-        return (self._syncValue("seeking") is False
-                and self._syncValue("paused-for-cache") is False)
 
     def _syncDisruption(self):
         if self.syncDisrupt is not None:
             self.syncDisrupt()
+
+    def _beforeUserSeek(self):
+        # Only user-facing navigation calls this. The raw seekTo() used by
+        # Watch Together to apply remote changes must never echo a user seek.
+        callback = getattr(self, "syncSeek", None)
+        if callback is None:
+            return None
+        try:
+            before = float(self.syncPosition())
+        except Exception:
+            before = float("nan")
+        return callback, before
+
+    @staticmethod
+    def _afterUserSeek(watch, committed=True):
+        if watch is not None:
+            callback, before = watch
+            callback(bool(committed), before)
+
+    @Slot()
+    def cancelSeekPreview(self):
+        # A canceled mouse grab is neither a committed seek nor another
+        # preview. Watch Together can restore its own pre-preview reference.
+        callback = getattr(self, "syncSeek", None)
+        if callback is not None:
+            try:
+                pos = float(self.syncPosition())
+                if not math.isfinite(pos):
+                    pos = 0.0
+            except Exception:
+                pos = 0.0
+            callback(None, pos)
 
     @Slot()
     def togglePause(self):
@@ -649,27 +702,35 @@ class MpvItem(QObject):
         if self._duration() > 0:
             self._syncDisruption()
             _log("player", f"Seek to {_clock(max(0.0, min(1.0, f)) * self._duration())}")
+            watch = self._beforeUserSeek()
             self.mpv.seek(max(0.0, min(1.0, f)) * 100, "absolute-percent", "exact" if exact else "keyframes")
+            self._afterUserSeek(watch, committed=exact)
 
     @Slot(float)
     def seekBy(self, s):
         if not self._idle():
             self._syncDisruption()
             _log("player", f"Seek {'+' if s >= 0 else '−'}{abs(s):g} s")
+            watch = self._beforeUserSeek()
             self.mpv.seek(s, "relative")   # precision follows hr-seek (Precise seeking)
+            self._afterUserSeek(watch)
 
     @Slot(int)
     def frameStep(self, d):
         if self._idle():
             return
         self._syncDisruption()
+        watch = self._beforeUserSeek()
         self.mpv.command("frame-step" if d > 0 else "frame-back-step")
+        self._afterUserSeek(watch)
 
     @Slot(int)
     def chapterStep(self, d):
         if self._chapters():
             self._syncDisruption()
+            watch = self._beforeUserSeek()
             self.mpv.command("add", "chapter", d)
+            self._afterUserSeek(watch)
         else:
             self.seekBy(60 * d)
 
@@ -710,6 +771,9 @@ class MpvItem(QObject):
 
     def speedNow(self):
         return float(self.mpv.speed or 1.0)
+
+    def syncUserSpeed(self):
+        return self._userSpeed()
 
     def setNudge(self, n):
         user = self._userSpeed()

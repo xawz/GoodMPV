@@ -71,6 +71,7 @@ class Player:
         self.media_started = None
         self.syncToggle = None
         self.syncDisrupt = None
+        self.syncSeek = None
 
     def _sync(self):
         now = self.room.now
@@ -99,6 +100,12 @@ class Player:
     def syncPosition(self):
         return self.property("position")
 
+    def syncPath(self):
+        return self.media_path if not self.idle else None
+
+    def syncDuration(self):
+        return self.property("duration") if not self.idle else None
+
     def syncReady(self, *args):
         return not self.idle and self.room.now >= max(self.ready_at, self.seek_until)
 
@@ -116,16 +123,22 @@ class Player:
         self.seeks.append((self.room.now, self.pos))
 
     def speedNow(self):
+        return self.speed * self.nudge
+
+    def syncUserSpeed(self):
         return self.speed
 
     def setNudge(self, n):
         self._sync()
         self.nudge = n
 
-    def user_seek(self, pos):
+    def user_seek(self, pos, committed=True):
         if self.syncDisrupt:
             self.syncDisrupt()
+        before = self.syncPosition()
         self.seekTo(pos)
+        if self.syncSeek:
+            self.syncSeek(committed, before)
 
     def press(self):
         if not self.syncToggle or not self.syncToggle():
@@ -463,7 +476,7 @@ class SyncStartTests(unittest.TestCase):
         self.assertTrue(all(p.paused for p in r.players.values()))
         self.assertFalse(r.ops("start"))
 
-    def test_grace_ignores_stale_paused_heartbeat_but_real_pause_is_immediate(self):
+    def test_grace_ignores_stale_paused_heartbeat_but_real_pause_waits_for_scene(self):
         r = self.room(versions=(3, 3))
         r.press("A")
         r.until(r.playback_started)
@@ -476,8 +489,11 @@ class SyncStartTests(unittest.TestCase):
         r.press("B")
         self.assertTrue(r.players["B"].paused)
         r.advance(.45)
-        self.assertTrue(r.players["A"].paused, "fresh cancel/pause relay should not wait for standard State")
+        self.assertFalse(r.players["A"].paused, "cancel retires coordination, but cannot pause at receiver-arrival scene")
         self.assertFalse(any(s.startPending for s in r.clients.values()))
+        r.until(lambda: all(p.paused for p in r.players.values()), timeout=4)
+        r.advance(.3)
+        self.assertLess(r.spread(), .15, "authoritative pause State aligns the frozen scene")
 
     def test_mixed_legacy_room_uses_standard_state_and_aligns_on_resume(self):
         r = self.room(versions=(3, 2))

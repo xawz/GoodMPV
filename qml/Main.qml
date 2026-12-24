@@ -699,6 +699,10 @@ ApplicationWindow {
                 }
                 onPositionChanged: (m) => { if (pressed && !rightBtn) { seek.dragFrac = f(m.x); video.seekFraction(seek.dragFrac, false) } }
                 onReleased: (m) => { if (rightBtn) return; video.seekFraction(f(m.x), true); seek.dragFrac = -1 }
+                onCanceled: {
+                    if (!rightBtn && seek.dragFrac >= 0) video.cancelSeekPreview()
+                    seek.dragFrac = -1
+                }
                 // scroll on the timeline: up jumps forward, down jumps back (one skip step per notch)
                 property real wheelAcc: 0
                 onWheel: (w) => {

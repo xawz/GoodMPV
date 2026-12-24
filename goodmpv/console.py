@@ -533,12 +533,29 @@ class Console(QObject):
         d = self._together.debug() if self._together is not None else None
         if d is None:
             return rows
-        rows.append(["Speed", "Syncplay", {-1: "slowing you 5%", 1: "speeding you 5%"}.get(d["nudge"], "normal")])
-        if d["gap"] is not None:
+        # The nudge is adaptive, relative to the user's chosen playback speed.
+        # Older controller builds exposed only a fixed +/-5% direction.
+        factor = d.get("nudgeFactor")
+        if not isinstance(factor, (int, float)) or isinstance(factor, bool) or not 0.5 <= factor <= 1.5:
+            factor = {-1: 0.95, 1: 1.05}.get(d.get("nudge"), 1.0)
+        pct = (factor - 1.0) * 100
+        correction = "normal (selected speed)" if abs(pct) < 0.05 else f"{'slowing' if pct < 0 else 'speeding'} you {abs(pct):.1f}%"
+        rows.append(["Speed", "Syncplay", correction])
+        reason = d.get("correctionReason") or d.get("reason")
+        if isinstance(reason, str) and reason:
+            rows.append(["Speed", "Correction", reason])
+        rtt = d.get("relayRtt")
+        if isinstance(rtt, (int, float)) and not isinstance(rtt, bool) and 0 <= rtt <= 30:
+            rows.append(["Speed", "Relay RTT", f"{rtt * 1000:.0f} ms" if rtt > 0 else "measuring"])
+        verified = d.get("timelineVerified")
+        if verified is False:
+            rows.append(["Speed", "Est. gap", "timeline not verified"])
+        elif d["gap"] is not None:
+            label = "Est. gap" if verified is True else "Gap"
             if d["mine"]:
-                rows.append(["Speed", "Gap", "you’re furthest back"])
+                rows.append(["Speed", label, "you’re furthest back"])
             else:
-                rows.append(["Speed", "Gap", f"{abs(d['gap']):.1f} s {'ahead' if d['gap'] >= 0 else 'behind'}"])
+                rows.append(["Speed", label, f"{abs(d['gap']):.2f} s {'ahead' if d['gap'] >= 0 else 'behind'}"])
                 rows.append(["Speed", "Friend's speed", x(d["pace"]) if d["pace"] is not None else "—"])
         return rows
 

@@ -24,19 +24,23 @@ from .pace import Pace
 from .console import log as _log
 from .sync_timing import measure, lead_time, project_position
 from .sync_display import describe_media, same_media
+from .sync_drift import same_timeline, timeline_match, DriftPolicy
 
 VERSION, REAL_VERSION = "1.2.255", "1.7.3"
 SERVERS = ["syncplay.pl:8999", "syncplay.pl:8998", "syncplay.pl:8997", "syncplay.pl:8996", "syncplay.pl:8995"]
 SEEK_JUMP = 2.0        # a jump bigger than this (seconds) counts as a seek
 DEBUG = bool(os.environ.get("GOODMPV_SPDEBUG"))
 STEADY, SLOW = 0.98, 0.965   # the others must really play this fast for a small slowdown to help / below this it can't
-QUIET = 10.0           # no word from the server for this long: back to normal speed
+QUIET = 5.0           # no word from the server for this long: back to normal speed
 BEHIND, TOGETHER = 3.0, 1.5  # "falling behind" is said at this many seconds, and again only after being this close
 BEACON = 3.0           # how often GoodMPV copies tell each other exactly where they are
 DRIFT = 5.0            # out of step by more than this -> jump back in line
 PREPARE_TIMEOUT = 12.0
-START_ALIGN = 0.20
-START_TOLERANCE = 0.30
+PAUSE_ALIGN = 0.04       # about a video frame; never chase position-report rounding
+START_ALIGN = 0.08
+START_TOLERANCE = 0.12
+EXPLICIT_ALIGN = 0.01
+SETTLE_TIMEOUT = 8.0
 READY_STABLE = 0.18
 START_MAX_LATE = 5.0
 DISPLAY_FRESH = 25.0  # independent participant clock, not a playback-control timeout
@@ -82,10 +86,15 @@ class Syncplay(QObject):
         self._clientIgnore = 0       # >0 while our own change is in flight
         self._lastLatency = None
         self._rtt = 0.0
+        self._rttJitter = 0.0
         self._heard = 0.0            # when the server last told us where the room is
         self._gap = None             # seconds ahead of the person furthest back (None = not known)
         self._by = ""                # who that is
         self._pace = Pace()          # how fast they really play
+        self._drift = DriftPolicy()
+        self._lastDriftSeek = -math.inf
+        self._nudgeFactor = 1.0
+        self._correctionReason = "Waiting for matching playback"
         self._slowAt = None          # since when they play slower than normal
         self._slowNote = False       # already written in the room's log
         self._behind = {}            # who is falling behind -> since when (True once it was said)
@@ -95,10 +104,19 @@ class Syncplay(QObject):
         self._sentAt, self._sentAs = 0.0, None
         self._remoteUntil = 0.0      # ignore local changes we caused ourselves until this time
         self._remoteSettle = None
+        self._pauseAnchor = None     # (local path, exact authoritative frozen position)
+        self._pauseAligned = None    # one exact native seek attempt per frozen scene
+        self._localStateHold = None  # bounded protection from pre-command ordinary snapshots
+        self._retiredResume = None  # old v3/v4 owner State must not undo a newer explicit pause
+        self._lastReady = False
+        self._reference = None
+        self._seekIntent = None      # explicit local seek/drag, pending native decoder settle
+        self._seekCarry = None       # one synchronous callback handoff of pre-preview room clock
         self._lastPaused = None
         self._lastPos = None
         self._lastTick = time.monotonic()
         self._lastFile = ""
+        self._fileAnnouncedAt = -math.inf
         self._watch = QTimer(self, interval=250)
         self._watch.timeout.connect(self._tick)
         self._listTimer = QTimer(self, interval=10000)
@@ -248,6 +266,7 @@ class Syncplay(QObject):
         self._player = player
         player.syncToggle = self._toggleRequested
         player.syncDisrupt = self._disruptRequested
+        player.syncSeek = self._seekRequested
 
     @Slot(str)
     @Slot(str, str)
@@ -311,7 +330,7 @@ class Syncplay(QObject):
 
     def _onConnected(self):
         hello = {"username": self._me, "room": {"name": self._room}, "version": VERSION, "realversion": REAL_VERSION,
-                 "features": {"sharedPlaylists": False, "chat": True, "featureList": True, "readiness": True, "managedRooms": False, "goodmpv": 3}}
+                 "features": {"sharedPlaylists": False, "chat": True, "featureList": True, "readiness": True, "managedRooms": False, "goodmpv": 4}}
         pw = str(self._st.get("spPass") or "")
         if pw:
             hello["password"] = hashlib.md5(pw.encode()).hexdigest()
@@ -437,7 +456,7 @@ class Syncplay(QObject):
                 self._heardFrom(name, f.get("goodmpv"))
                 was = self._users[name].get("file") or {}
                 self._users[name]["file"] = f
-                if (self._startPlan or self._recentStart) and not self._sameFile(self._fileMsg, f):
+                if (self._startPlan or self._recentStart) and not self._startCompatible(self._fileMsg, f):
                     self._cancelStart(broadcast=True)
                 self._receiveSync(name, f)
                 if was.get("name") == f.get("name"):
@@ -491,6 +510,8 @@ class Syncplay(QObject):
             if plausible:
                 stamp, sent, sample = max(plausible, key=lambda t: t[0])
                 self._rttPings = OrderedDict((k, v) for k, v in self._rttPings.items() if v > sent)
+                if self._rtt:
+                    self._rttJitter = 0.75 * self._rttJitter + 0.25 * abs(sample - self._rtt)
                 self._rtt = sample if not self._rtt else 0.75 * self._rtt + 0.25 * sample
         except (TypeError, ValueError, OverflowError):
             pass
@@ -510,141 +531,311 @@ class Syncplay(QObject):
 
     def _applyRemote(self, ps, forced=False):
         p = self._player
-        if p is None or p.property("idle"):
-            self._catch(0)
+        if p is None or p.property("idle") or not self._currentPath() or self._currentPath() != self._lastFile:
+            self._resetDrift()
             self._gap = None
             return
-        by = ps.get("setBy") or ""
-        pos = float(ps.get("position") or 0.0)
-        paused = bool(ps.get("paused"))
-        if not math.isfinite(pos) or pos < 0:
+        if not isinstance(ps, dict) or type(ps.get("paused")) is not bool:
             return
-        if not paused:
-            pos += self._rtt / 2 * p.speedNow()
-        mine = float(p.property("position"))
+        by = ps.get("setBy") or ""
+        if not isinstance(by, str):
+            return
+        pos = self._safeNumber(ps.get("position"), 0, 1e7)
+        if pos is None:
+            return
+        # Stock Syncplay always includes doSeek, but serializes it as null
+        # when the sender omitted a seek on a normal pause/play transition.
+        if ps.get("doSeek") is not None and type(ps["doSeek"]) is not bool:
+            return
+        paused, do_seek = ps["paused"], ps.get("doSeek") is True
+        raw_pos = pos
         now = time.monotonic()
-        do_seek = bool(ps.get("doSeek"))
-        if do_seek:
+        mine = self._positionNow()
+        if not math.isfinite(mine) or mine < 0:
+            return
+        nominal = self._nominalSpeed()
+        measured = self._pace.speed() if self._by == by else None
+        ref_rate = measured if measured is not None and abs(measured-nominal) <= max(.04, .10*nominal) else nominal
+        if not paused:
+            pos += max(0.0, self._rtt) / 2 * ref_rate
+        if not math.isfinite(pos):
+            return
+        hold = self._localStateHold
+        if hold and (hold[0] != self._currentPath() or now >= hold[2]):
+            self._localStateHold = hold = None
+        if hold and paused != hold[1] and not forced and not do_seek:
+            return
+        retired = self._retiredResume
+        if retired and now >= retired["until"]:
+            self._retiredResume = retired = None
+        if (retired and not paused and not do_seek and by == retired["owner"] and self._pausedNow()
+                and retired["path"] == self._lastFile):
+            old = project_position(retired["pos"], retired["deadline"], now, retired["speed"])
+            if abs(pos-old) <= max(.6, min(1.5, self._rtt + .4)):
+                # Prior owner's delayed State cannot restart us. Reassert the
+                # newer authorized local pause once if the server sent a force;
+                # never ping-pong indefinitely with an actual new command.
+                anchor = self._pauseAnchor
+                if (forced and not retired.get("reasserted") and not self._seekIntent and anchor
+                        and anchor[0] == self._currentPath() and self._isPlayerReady()):
+                    retired["reasserted"] = True
+                    self._remote(paused=True, pos=anchor[1])
+                    self._sendState(doSeek=self._sameRoomTimeline(), local=True)
+                    _log("together", "Sync pause: retained newer frozen scene after delayed start")
+                return
+        # An echo of our earlier local command cannot retire our newer prepare
+        # or a seek still awaiting the native decoder. Remote forced State is
+        # authoritative in the stock server's ordered TCP stream.
+        if by == self._me or not by:
+            if hold and paused == hold[1] and by == self._me:
+                self._localStateHold = None
+            self._heard, self._by, self._gap = now, by, mine - pos
+            self._fellBehind(by, mine-pos, paused or do_seek)
+            self._resetDrift()
+            return
+        if forced or do_seek:
+            self._localStateHold = None
+        if self._seekIntent:
+            if not (forced or do_seek):
+                return
+            self._seekIntent = None
+        explicit_pause = paused and (forced or do_seek)
+        if do_seek or explicit_pause:
             self._cancelStart()
         elif self._startPlan is not None:
-            # Ordinary snapshots (including delayed pre-pause snapshots) cannot
-            # start a prepared peer early. A forced resume received without a
-            # commit means an external/legacy action has superseded our intent.
-            if self._startPlan["phase"] == "prepare" and forced and not paused:
+            plan = self._startPlan
+            if forced and not paused and (plan["phase"] == "prepare" or by != plan["owner"]):
                 self._cancelStart()
             else:
-                return
+                return  # v3's scheduled owner releases the same timeline, not an early heartbeat
         elif self._startGrace is not None:
             if now >= self._startGrace["until"]:
                 self._startGrace = None
             elif paused:
-                return  # a server snapshot sent before the coordinated resume
+                return  # ordinary pre-resume heartbeat, not a new forced pause
             else:
-                projected = project_position(self._startGrace["pos"], self._startGrace["deadline"], now, self._startGrace["speed"])
-                # The server is now playing our scheduled timeline; later pauses
-                # are authoritative rather than stale pre-start heartbeats.
+                projected = project_position(self._startGrace["pos"], self._startGrace["deadline"], now,
+                                             self._startGrace["speed"])
                 if abs(pos - projected) < 1.2:
                     self._startGrace = None
+        compatible = self._sameTimeline(by)
+        duration = self._durationNow()
+        if duration and pos > duration + 1.0:
+            compatible = False
+        if duration:
+            pos = min(pos, duration)
         self._heard, self._by, self._gap = now, by, mine - pos
-        if paused or ps.get("doSeek"):
-            self._pace.clear()
-        else:
-            self._pace.add(now, pos, (by, self._lastFile))
-        self._fellBehind(by, mine - pos, paused or bool(ps.get("doSeek")))
-        if by and by != self._me:
-            transition = paused != self._pausedNow()
-            same_name = (self._users.get(by, {}).get("file") or {}).get("name") == os.path.basename(self._lastFile)
-            align = do_seek or (transition and same_name and abs(mine - pos) > START_ALIGN)
-            if align or transition:
-                self._startupCorrection = None
-                self._remote(paused=paused, pos=pos if align else None)
-                if transition and paused:
-                    p.setPaused(True)
-                if align:
-                    if transition and not paused:
-                        _log("together", f"Sync start: standard remote resume aligned by {(pos-mine)*1000:+.0f} ms")
-                    p.seekTo(pos)
-                    if do_seek:
-                        self._event(f"{by} jumped to {_fmt(pos)}")
-                if transition and not paused:
-                    p.setPaused(False)
-                    if same_name:
-                        self._startupCorrection = {"pos": pos, "deadline": now, "speed": p.speedNow(), "path": self._lastFile,
-                                                   "after": now + 0.8, "until": now + 6}
-                self._setBaseline(paused, pos if align else mine)
-                self._catch(0)
-                if transition:
-                    self._event(f"{by} {'paused' if paused else 'resumed'}")
-                return
-        if ps.get("doSeek") or not by or by == self._me:
-            self._catch(0)
+        self._reference = (pos, paused, ref_rate, now)
+        self._fellBehind(by, mine - pos, paused or do_seek)
+        transition = paused != self._pausedNow()
+        settling = self._activeSettle(now)
+        if paused:
+            # The room's forced pause position is authoritative even if we
+            # were paused already (e.g. a previous prepare or local pause).
+            self._startupCorrection = None
+            self._resetDrift()
+            if transition:
+                p.setPaused(True)
+                mine = self._positionNow()
+            if explicit_pause or transition:
+                # Any earlier play/seek settle belongs to a superseded intent.
+                # Repeated delivery of the same exact pause reuses its seek.
+                if not (settling and settling["paused"] and abs(settling["pos"] - pos) <= EXPLICIT_ALIGN):
+                    self._clearRemoteTarget()
+                    settling = None
+                if not (compatible and self._pauseAnchor and self._pauseAnchor[0] == self._lastFile
+                        and abs(self._pauseAnchor[1] - pos) <= EXPLICIT_ALIGN):
+                    self._pauseAligned = None
+                self._pauseAnchor = (self._lastFile, pos) if compatible else None
+            elif self._pauseAnchor and self._pauseAnchor[0] == self._lastFile:
+                # Ordinary stock snapshots select the slowest watcher; never
+                # let a decoder's stale paused sample undo the commanded scene.
+                pos = self._pauseAnchor[1]
+            elif compatible:
+                self._pauseAnchor = (self._lastFile, pos)
+                self._pauseAligned = None
+            align = compatible and math.isfinite(mine) and abs(mine - pos) > (EXPLICIT_ALIGN if do_seek else PAUSE_ALIGN)
+            pending = bool(settling and settling["paused"] and abs(settling["pos"] - pos) <= PAUSE_ALIGN)
+            attempted = bool(self._pauseAligned and self._pauseAligned[0] == self._lastFile
+                             and abs(self._pauseAligned[1]-pos) <= EXPLICIT_ALIGN)
+            if align and not pending and not attempted and (explicit_pause or transition or self._isPlayerReady()):
+                self._pauseAligned = (self._lastFile, pos)
+                self._remote(paused=True, pos=pos)
+                p.seekTo(pos)
+                _log("together", f"Sync pause: aligned frozen scene by {(pos-mine)*1000:+.0f} ms")
+            elif transition and not pending:
+                self._remote(paused=True)
+            if explicit_pause and not compatible:
+                _log("together", "Sync pause: media not verified; pause applied without a seek")
+            self._setBaseline(True, pos if align else mine)
+            if transition:
+                self._event(f"{by} paused")
             return
-        diff = mine - pos                     # > 0: I'm ahead of the room
-        if diff > DRIFT and self._st.get("spRewind"):
-            self._remote(pos=pos)
-            p.seekTo(pos)
-            self._note(f"{by} fell behind · jumped back to {_fmt(pos)}.")
-            self.notice.emit(f"{by} fell behind · back {diff:.0f} s to {_fmt(pos)}")
-            self._catch(0)
-        elif diff < -DRIFT:
-            self._remote(pos=pos)
-            p.seekTo(pos)
-            self._event(f"Back in step with {by}")
-            self._catch(0)
-        elif paused or not self._st.get("spCatch") or abs(diff) < 0.3:
-            self._catch(0)
-        else:
-            # Slowing down only closes the gap when they play at normal speed. Someone whose video runs
-            # slow would keep us slow for the whole episode: then play normally.
-            real = self._pace.speed()
-            if real is not None and real < SLOW:
-                self._catch(0)
-                self._slowAt = self._slowAt or now
-                if now - self._slowAt > 20 and not self._slowNote:
-                    self._slowNote = True
-                    self._note(f"{by}'s video is playing slower than normal ({real:.2f}×), so you can drift apart.")
-            else:
-                self._slowAt = None
-                if self._catching:
-                    if diff * self._catching > 0:        # went past each other
-                        self._catch(0)
-                elif abs(diff) > 0.5 and real is not None and real >= STEADY:
-                    self._catch(-1 if diff > 0 else 1)
+        # Resume or explicit seek is a new server intent. Unrelated/unconfirmed
+        # files still follow the authorized play state, but are not repositioned.
+        if transition or do_seek:
+            self._pauseAnchor = self._pauseAligned = None
+            self._retiredResume = None
+            self._startupCorrection = None
+            self._resetDrift()
+            align = compatible and abs(mine - pos) > (EXPLICIT_ALIGN if do_seek else START_ALIGN)
+            pending = bool(settling and not settling["paused"] and
+                           abs(self._settlePosition(settling, now) - pos) <= START_ALIGN)
+            if align and not pending:
+                self._remote(paused=False, pos=pos)
+                p.seekTo(pos)
+                _log("together", f"Sync {'seek' if do_seek else 'resume'}: aligned by {(pos-mine)*1000:+.0f} ms")
+            elif not pending:
+                self._clearRemoteTarget()
+                self._remote(paused=False)
+            if transition:
+                p.setPaused(False)
+                if compatible:
+                    self._startupCorrection = {"pos": pos, "deadline": now, "speed": p.speedNow(),
+                                               "path": self._lastFile, "authority": by,
+                                               "after": now + 0.8, "until": now + 6}
+                self._event(f"{by} resumed")
+            elif do_seek and align and not pending:
+                self._event(f"{by} jumped to {_fmt(pos)}")
+            if do_seek and not compatible:
+                _log("together", "Sync seek: different or unconfirmed scene; position not changed")
+            self._setBaseline(False, pos if align else mine)
+            return
+        self._pauseAnchor = self._pauseAligned = None
+        if (not compatible or settling or self._startGrace or self._startupCorrection or not self._isPlayerReady()):
+            self._resetDrift()
+            return
+        self._correctDrift(by, mine, pos, raw_pos, now)
 
     _catching = 0
 
-    def _catch(self, direction):
-        """Nudge the speed a little (±5 %) to drift back in step instead of jumping."""
+    def _setNudge(self, factor):
+        factor = max(0.92, min(1.08, float(factor)))
         p = self._player
-        if p is None or direction == self._catching:
+        old = self._nudgeFactor
+        if p is None or (factor != 1.0 and abs(factor - old) < 0.005) or factor == old:
             return
         try:
-            p.setNudge(1 + 0.05 * direction)
+            p.setNudge(factor)
         except Exception:
             return
-        self._catching = direction
+        self._nudgeFactor = factor
+        self._catching = -1 if factor < 1.0 else 1 if factor > 1.0 else 0
+        if factor != 1.0 and (old == 1.0 or (old - 1.0) * (factor - 1.0) < 0):
+            _log("together", f"Sync drift: gentle speed correction {(factor-1)*100:+.1f}%")
+
+    def _catch(self, direction):
+        """Existing callers use zero to restore the user's selected speed."""
+        self._setNudge(1 + 0.08 * max(-1.0, min(1.0, float(direction))))
+
+    def _resetDrift(self, reason="Waiting for matching playback"):
+        self._pace.clear()
+        self._drift.reset()
+        self._correctionReason = reason
+        self._catch(0)
+
+    def _nominalSpeed(self):
+        p = self._player
+        fn = getattr(p, "syncUserSpeed", None)
+        try:
+            value = float(fn() if fn else p.speedNow() / self._nudgeFactor)
+            return value if math.isfinite(value) and 0.25 <= value <= 4.0 else 1.0
+        except (TypeError, ValueError, OverflowError):
+            return 1.0
+
+    def _correctDrift(self, by, mine, pos, raw_pos, now):
+        p = self._player
+        nominal = self._nominalSpeed()
+        peer = self._displayDescriptor((self._users.get(by) or {}).get("file"))
+        key = (by, self._lastFile, peer, round(nominal, 3))
+        self._pace.add(now, raw_pos, key)
+        rate = self._pace.speed()
+        # The midpoint RTT estimate already compensates transport; residual
+        # uncertainty is driven by latency variability, not wall-clock offset.
+        uncertainty = max(0.05, (self._rtt * 0.15 + 2.0 * self._rttJitter) * nominal)
+        correction = self._drift.observe(now, key, mine - pos, nominal, rate, uncertainty,
+                                        rewind=bool(self._st.get("spRewind")),
+                                        catch=bool(self._st.get("spCatch")), ready=True)
+        self._correctionReason = correction.reason
+        if correction.kind == "seek":
+            self._setNudge(1.0)
+            if now - self._lastDriftSeek < 4.0:
+                self._correctionReason = "Waiting for previous correction"
+                return
+            self._lastDriftSeek = now
+            self._remote(paused=False, pos=pos)
+            p.seekTo(pos)
+            self._setBaseline(False, pos)
+            self._pace.clear()
+            self._drift.reset()
+            self._sentAt = 0.0
+            _log("together", f"Sync drift: realigned persistent gap by {(pos-mine)*1000:+.0f} ms")
+        else:
+            self._setNudge(correction.factor if correction.kind == "nudge" else 1.0)
 
     def debug(self):
-        """For the debug console: None outside a room, else how it stands with the others."""
+        """Server-reference estimate and bounded correction, not a direct peer clock."""
         if self._state != "in":
             return None
         return {"gap": self._gap, "mine": not self._by or self._by == self._me, "pace": self._pace.speed(),
-                "nudge": self._catching}
+                "nudge": self._catching, "nudgeFactor": self._nudgeFactor,
+                "correctionReason": self._correctionReason, "relayRtt": self._rtt,
+                "timelineVerified": self._sameTimeline(self._by) if self._by != self._me else self._sameRoomTimeline()}
+
+    def _clearRemoteTarget(self):
+        self._remoteUntil = 0.0
+        self._remoteSettle = None
+        self._forcedPaused = self._forcedPos = None
 
     def _remote(self, paused=None, pos=None):
-        """We're applying the room's change: report the target state until mpv has caught up."""
+        """Report the current authorized target during a bounded native seek."""
         now = time.monotonic()
         self._remoteUntil = now + 0.8
         self._forcedPaused = paused
         self._forcedPos = (pos, now) if pos is not None else None
-        # Exact decoder seeks can take longer than the ordinary echo window.
-        self._remoteSettle = (pos, now, bool(paused) if paused is not None else self._pausedNow(),
-                              self._player.speedNow(), now + 8.0) if pos is not None else None
+        self._remoteSettle = ({"pos": pos, "stamp": now, "paused": bool(paused) if paused is not None else self._pausedNow(),
+                               "speed": self._player.speedNow(), "expiry": now + SETTLE_TIMEOUT,
+                               "path": self._currentPath(), "duration": self._durationNow()} if pos is not None else None)
+
+    def _settlePosition(self, target, now):
+        pos = target["pos"] if target["paused"] else project_position(target["pos"], target["stamp"], now, target["speed"])
+        duration = self._durationNow()
+        return min(pos, duration) if duration else pos
+
+    def _activeSettle(self, now):
+        target = self._remoteSettle
+        if not target:
+            return None
+        p = self._player
+        duration = self._durationNow()
+        if (p is None or p.property("idle") or not target["path"] or self._currentPath() != target["path"]
+                or not duration or not target["duration"] or abs(duration-target["duration"]) > .5):
+            self._clearRemoteTarget()
+            return None
+        if now >= target["expiry"]:
+            self._clearRemoteTarget()
+            self._setBaseline(self._pausedNow(), self._positionNow())
+            self._lastReady = self._isPlayerReady()
+            self._remoteUntil = now + .3
+            return None
+        wanted = self._settlePosition(target, now)
+        tolerance = PAUSE_ALIGN if target["paused"] else START_TOLERANCE
+        if (now - target["stamp"] >= READY_STABLE and self._isPlayerReady()
+                and self._pausedNow() == target["paused"] and abs(self._positionNow() - wanted) <= tolerance):
+            self._remoteSettle = None
+            self._setBaseline(self._pausedNow(), self._positionNow())
+            self._lastReady = True
+            self._remoteUntil = max(self._remoteUntil, now + .3)
+            return None
+        return target
 
     def _reported(self):
         p = self._player
         now = time.monotonic()
-        paused, pos = bool(p.property("paused")), float(p.property("position"))
+        paused, pos = self._pausedNow(), self._positionNow()
+        target = self._activeSettle(now)
+        if target:
+            return target["paused"], self._settlePosition(target, now)
         if now < self._remoteUntil:
             if getattr(self, "_forcedPaused", None) is not None:
                 paused = self._forcedPaused
@@ -668,12 +859,28 @@ class Syncplay(QObject):
             self._rttPings.popitem(last=False)
         state = {"ping": {"latencyCalculation": self._lastLatency, "clientLatencyCalculation": stamp,
                           "clientRtt": self._rtt}}
-        if not idle:
-            paused, pos = self._reported()
-            state["playstate"] = {"position": pos, "paused": paused}
-            if doSeek:
-                state["playstate"]["doSeek"] = True
-        if local:
+        if not idle and self._currentPath() == self._lastFile and self._lastFile:
+            # Scrub previews are private local movements. Keep the pre-preview
+            # reference progressing, if known, so the stock slowest-watcher
+            # clock does not snap to each transient preview or a frozen position.
+            if not local and self._seekIntent:
+                report = self._seekIntent.get("report")
+                if report and report["path"] == self._lastFile:
+                    paused = report["paused"]
+                    pos = report["pos"] if paused else project_position(report["pos"], report["stamp"],
+                                                                          time.monotonic(), report["speed"])
+                    duration = self._durationNow()
+                    if duration:
+                        pos = min(pos, duration)
+                else:
+                    paused, pos = False, math.nan
+            else:
+                paused, pos = self._reported()
+            if math.isfinite(pos) and pos >= 0 and self._currentPath() == self._lastFile:
+                state["playstate"] = {"position": pos, "paused": paused}
+                if doSeek:
+                    state["playstate"]["doSeek"] = True
+        if local and "playstate" in state:
             self._clientIgnore += 1
             state["ignoringOnTheFly"] = {"client": self._clientIgnore}
         elif self._serverIgnore is not None:
@@ -694,6 +901,22 @@ class Syncplay(QObject):
         if text != self._startText:
             self._startText = text
             self.startChanged.emit()
+
+    def _currentPath(self):
+        p = self._player
+        if p is None:
+            return None
+        fn = getattr(p, "syncPath", None)
+        value = fn() if fn else p.property("path")
+        return value if isinstance(value, str) and value else None
+
+    def _durationNow(self):
+        p = self._player
+        if p is None:
+            return None
+        fn = getattr(p, "syncDuration", None)
+        value = fn() if fn else p.property("duration")
+        return self._safeNumber(value, 0.001, 1e7)
 
     def _pausedNow(self):
         p = self._player
@@ -731,17 +954,43 @@ class Syncplay(QObject):
         except (TypeError, ValueError, OverflowError):
             return False
 
+    def _localMediaCurrent(self):
+        p = self._player
+        if p is None or p.property("idle") or not self._lastFile or self._currentPath() != self._lastFile:
+            return False
+        duration = self._durationNow()
+        advertised = self._safeNumber((self._fileMsg or {}).get("duration"), .001, 1e7)
+        return bool(duration and advertised and abs(duration - advertised) <= .5)
+
+    def _sameTimeline(self, name):
+        return bool(self._localMediaCurrent()
+                    and same_timeline(self._fileMsg, (self._users.get(name) or {}).get("file")))
+
+    def _sameRoomTimeline(self):
+        peers = self._roomPeers()
+        return bool(peers and all(self._sameTimeline(n) for n in peers))
+
     def _roomPeers(self):
         return tuple(sorted(n for n in self._users if n != self._me))
+
+    def _allV4(self):
+        try:
+            return all(int((self._users[n].get("features") or {}).get("goodmpv", 0)) >= 4 for n in self._roomPeers())
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    def _startCompatible(self, a, b):
+        match = timeline_match(a, b)
+        return match == "exact" or (match == "descriptor" and self._allV4())
 
     def _startPeers(self):
         peers = self._roomPeers()
         # A stock managed room has server-side controller authorization. Never
         # circumvent it by coordinating through the advisory file extension.
-        if self._room.startswith("+") or not peers or len(peers) > 15 or not self._fileMsg:
+        if self._room.startswith("+") or not peers or len(peers) > 15 or not self._localMediaCurrent():
             return ()
         if any(not self._supportsStart(self._users[n]) or
-               not self._sameFile(self._fileMsg, self._users[n].get("file")) for n in peers):
+               not self._startCompatible(self._fileMsg, self._users[n].get("file")) for n in peers):
             return ()
         return tuple(sorted((*peers, self._me)))
 
@@ -779,7 +1028,9 @@ class Syncplay(QObject):
         recent, self._recentStart = self._recentStart, None
         active = plan or grace or recent
         if broadcast and active:
-            self._sendControl("cancel", active, pause=bool(pause))
+            if pause and "deadline" in active:
+                self._retiredResume = dict(active, until=time.monotonic() + max(4.0, min(8.0, self._rtt + 3.0)))
+            self._sendControl("cancel", active, pause=False)
         if plan:
             _log("together", "Sync start: " + (text or "canceled before playback (room, file or playback intent changed)"))
         elif recent and pause:
@@ -787,35 +1038,154 @@ class Syncplay(QObject):
         if text and active:
             self.notice.emit(text)
         self._startupCorrection = None
+        self._resetDrift()
 
     def _disruptRequested(self):
         """A user seek, speed/file change or stop invalidates a prepared start."""
+        previous = self._seekIntent
+        self._seekCarry = (dict(previous["report"], carryUntil=time.monotonic()+.5)
+                           if previous and not previous["committed"] and previous.get("report")
+                           and previous["path"] == self._currentPath() else None)
         self._cancelStart(broadcast=True, text="Synchronized start canceled")
-        self._remoteUntil = 0.0
-        self._remoteSettle = None
-        self._forcedPaused = self._forcedPos = None
+        self._clearRemoteTarget()
+        self._pauseAnchor = self._pauseAligned = self._seekIntent = None
+        self._localStateHold = self._retiredResume = None
+
+    def _seekRequested(self, committed, before_position):
+        p = self._player
+        if self._state != "in" or p is None or p.property("idle"):
+            return
+        now = time.monotonic()
+        path = self._currentPath()
+        if committed is None:
+            # Mouse grab canceled (not committed). Restore only this player's
+            # original running/paused scene, never broadcast an external seek.
+            intent = self._seekIntent
+            self._seekCarry = None
+            if not intent or intent["committed"] or intent["path"] != path:
+                return
+            self._seekIntent = None
+            report = intent.get("report")
+            if report and path == self._lastFile and report["path"] == path and self._localMediaCurrent():
+                paused = self._pausedNow()
+                pos = report["pos"] if report["paused"] else project_position(
+                    report["pos"], report["stamp"], now, report["speed"])
+                duration = self._durationNow()
+                if math.isfinite(pos) and duration:
+                    pos = max(0., min(pos, max(0., duration - .05)))
+                    self._remote(paused=paused, pos=pos)
+                    if abs(self._positionNow() - pos) > EXPLICIT_ALIGN:
+                        p.seekTo(pos)
+                    self._setBaseline(paused, pos)
+                    self._sentAt = 0.0
+                    _log("together", "Sync seek: canceled preview restored locally")
+                    return
+            self._setBaseline(self._pausedNow(), self._positionNow())
+            return
+        carry, self._seekCarry = self._seekCarry, None
+        report = carry if carry and carry["path"] == path and now <= carry["carryUntil"] else None
+        before = self._safeNumber(before_position, 0, 1e7)
+        if not report and path and before is not None:
+            report = {"path": path, "pos": before, "paused": self._pausedNow(),
+                      "speed": self._nominalSpeed(), "stamp": now}
+        self._seekIntent = {"path": path, "committed": bool(committed),
+                            "expiry": now + SETTLE_TIMEOUT if committed else math.inf,
+                            "readySince": None, "report": report}
+
+    def _advanceSeek(self, now):
+        intent = self._seekIntent
+        if not intent:
+            return False
+        p = self._player
+        if p is None or p.property("idle") or not intent["path"] or self._currentPath() != intent["path"]:
+            self._seekIntent = None
+            return True
+        if now >= intent["expiry"]:
+            self._seekIntent = None
+            paused, pos = self._pausedNow(), self._positionNow()
+            self._setBaseline(paused, pos)
+            if intent.get("pause") and paused and math.isfinite(pos) and pos >= 0:
+                self._pauseAnchor = (self._lastFile, pos)
+                self._remote(paused=True, pos=pos)
+                self._sendState(local=True)
+                _log("together", "Sync pause: decoder not settled; room paused at reported target")
+            elif intent["committed"]:
+                _log("together", "Sync seek: native decoder did not settle; no uncertain seek sent")
+            return True
+        if not intent["committed"] or not self._isPlayerReady():
+            intent["readySince"] = None
+            return True
+        if intent["readySince"] is None:
+            intent["readySince"] = now
+            return True
+        if now - intent["readySince"] < READY_STABLE:
+            return True
+        self._seekIntent = None
+        paused, pos = self._pausedNow(), self._positionNow()
+        self._setBaseline(paused, pos)
+        verified = self._sameRoomTimeline()
+        if math.isfinite(pos) and pos >= 0 and (verified or intent.get("pause")):
+            if paused:
+                self._pauseAnchor = (self._lastFile, pos)
+            self._remote(paused=paused, pos=pos)
+            self._sendState(doSeek=verified, local=True)
+            self._sentAt = 0.0
+            _log("together", f"Sync {'pause' if intent.get('pause') else 'seek'}: committed actual scene at {pos:.3f}s")
+        else:
+            _log("together", "Sync seek: room media unverified; local seek only")
+        return True
 
     def _setBaseline(self, paused, pos):
         self._lastPaused, self._lastPos, self._lastTick = paused, pos, time.monotonic()
 
     def _normalToggle(self, paused):
-        pos = self._positionNow()
         p = self._player
-        self._catch(0)
+        interrupted_seek = bool(self._seekIntent or self._remoteSettle)
+        prior_report = self._seekIntent.get("report") if self._seekIntent else None
+        self._seekIntent = self._seekCarry = None
+        self._clearRemoteTarget()
+        self._resetDrift()
+        self._pauseAligned = None
+        now = time.monotonic()
+        self._localStateHold = (self._currentPath(), paused, now + max(3., min(8., 2*self._rtt+.75)))
+        if paused:
+            # Freeze first, then read mpv's actual native frozen position.
+            p.setPaused(True)
+            pos = self._positionNow()
+            self._pauseAnchor = (self._lastFile, pos)
+            if interrupted_seek and not self._isPlayerReady():
+                self._seekIntent = {"path": self._currentPath(), "committed": True, "pause": True,
+                                    "expiry": now + SETTLE_TIMEOUT, "readySince": None, "report": prior_report}
+                self._setBaseline(True, pos)
+                _log("together", "Sync pause: waiting for already requested native seek to settle")
+                return
+        else:
+            pos = self._positionNow()
+            self._pauseAnchor = self._retiredResume = None
+            p.setPaused(False)
         self._remote(paused=paused, pos=pos)
-        p.setPaused(paused)
         self._setBaseline(paused, pos)
-        # Legacy clients otherwise merely unpause wherever they happen to be.
-        self._sendState(doSeek=not paused, local=True)
+        # Standard Syncplay accepts and relays this exact position on pause;
+        # doSeek additionally aligns older clients even if already paused.
+        # Do not broadcast an unsolicited position jump to a different file.
+        verified = self._sameRoomTimeline()
+        self._sendState(doSeek=verified, local=True)
+        if paused:
+            _log("together", f"Sync pause: frozen scene at {pos:.3f}s" + ("" if verified else " (room media unverified)"))
         self._sentAt = 0.0
 
     def _toggleRequested(self):
         p = self._player
-        if self._state != "in" or p is None or p.property("idle"):
+        if self._state != "in" or p is None or p.property("idle") or not self._currentPath():
             return False
+        if self._currentPath() != self._lastFile:
+            self._sendFile()
         if self._startPlan:
-            self._cancelStart(broadcast=True, text="Synchronized start canceled")
+            self._cancelStart(broadcast=True, text="Synchronized start canceled", pause=True)
+            self._normalToggle(True)
             return True
+        if self._seekIntent and not self._seekIntent["committed"]:
+            self._seekRequested(None, self._positionNow())
         if not self._pausedNow():
             self._cancelStart(broadcast=True, pause=True)
             self._normalToggle(True)
@@ -826,13 +1196,18 @@ class Syncplay(QObject):
             _log("together", f"Sync start: waiting for {len(waiting)} participant(s) to be ready")
             self.notice.emit("Waiting for everyone to be ready")
             return True
-        if p.property("path") != self._lastFile:
-            self._sendFile()
+        if self._seekIntent:
+            self.notice.emit("Finishing seek; press Play again when ready")
+            return True
         peers = self._startPeers()
         if not peers or time.monotonic() < self._startFallbackUntil:
             why = ("managed room" if self._room.startswith("+") else
                    "previous coordinated prepare timed out" if time.monotonic() < self._startFallbackUntil else
-                   "no other participants" if not self._roomPeers() else "mixed client versions or different/unconfirmed media")
+                   "no other participants" if not self._roomPeers() else
+                   "room too large" if len(self._roomPeers()) > 15 else
+                   "mixed client versions" if not all(self._supportsStart(self._users[n]) for n in self._roomPeers()) else
+                   "renamed matching media (standard protocol)" if self._sameRoomTimeline() else
+                   "different/unconfirmed media")
             _log("together", "Sync start: standard resume fallback (" + why + ")")
             self._normalToggle(False)
             return True
@@ -850,7 +1225,13 @@ class Syncplay(QObject):
         self._catch(0)
         self._startupCorrection = self._startGrace = self._recentStart = None
         p = self._player
-        pos, speed = self._positionNow(), float(p.speedNow())
+        anchor = self._pauseAnchor
+        pos = anchor[1] if anchor and anchor[0] == self._lastFile else self._positionNow()
+        speed = float(p.speedNow())
+        self._pauseAnchor = self._pauseAligned = None
+        self._localStateHold = self._retiredResume = None
+        self._clearRemoteTarget()
+        self._resetDrift()
         if not math.isfinite(pos) or not math.isfinite(speed) or speed <= 0:
             return
         plan = self._planBase(self._me, secrets.token_hex(8), peers, pos, speed, now)
@@ -888,6 +1269,8 @@ class Syncplay(QObject):
     @staticmethod
     def _safeNumber(value, lo, hi):
         try:
+            if isinstance(value, bool):
+                return None
             f = float(value)
             return f if math.isfinite(f) and lo <= f <= hi else None
         except (ValueError, TypeError, OverflowError):
@@ -898,7 +1281,8 @@ class Syncplay(QObject):
             return
         b = (f or {}).get("goodmpv")
         msg = b.get("sync") if isinstance(b, dict) else None
-        if not isinstance(msg, dict) or msg.get("v") != 1 or not self._sameFile(self._fileMsg, f):
+        if (not isinstance(msg, dict) or msg.get("v") != 1 or not self._localMediaCurrent()
+                or not self._startCompatible(self._fileMsg, f)):
             return
         op, owner, ident = msg.get("op"), msg.get("owner"), msg.get("id")
         if not isinstance(owner, str) or not isinstance(ident, str) or not (0 < len(ident) <= 64):
@@ -910,10 +1294,9 @@ class Syncplay(QObject):
         if op == "cancel":
             if active and (owner, ident) == (active["owner"], active["id"]) and name in active["peers"]:
                 self._cancelStart(text="Synchronized start canceled")
-                if msg.get("pause") is True and not self._pausedNow():
-                    self._remote(paused=True)
-                    self._player.setPaused(True)
-                    self._setBaseline(True, self._positionNow())
+                # Cancellation retires only the advisory prepare/deadline.
+                # The subsequent authorized server State owns the exact pause,
+                # not the time this control packet happened to reach us.
             return
         if op == "prepare":
             if owner != name or (owner, ident) in self._startSeen or not self._pausedNow():
@@ -927,7 +1310,7 @@ class Syncplay(QObject):
             p = self._player
             if p is None or p.property("idle"):
                 return
-            pos = self._safeNumber(msg.get("pos"), 0, float(p.property("duration") or 0))
+            pos = self._safeNumber(msg.get("pos"), 0, self._durationNow() or 0)
             speed = self._safeNumber(msg.get("speed"), 0.25, 4.0)
             t0 = self._safeNumber(msg.get("t0"), -1e12, 1e12)
             # Different user-selected playback speeds cannot remain in sync.
@@ -941,6 +1324,10 @@ class Syncplay(QObject):
                     return
                 self._cancelStart()
             self._startGrace = self._startupCorrection = self._recentStart = None
+            self._pauseAnchor = self._pauseAligned = self._seekIntent = None
+            self._localStateHold = self._retiredResume = None
+            self._clearRemoteTarget()
+            self._resetDrift()
             plan = self._planBase(owner, ident, peers, pos, speed, now)
             plan.update(t0=t0, t1=now)
             self._startPlan = plan
@@ -981,7 +1368,7 @@ class Syncplay(QObject):
             return
         now = time.monotonic()
         if (self._state != "in" or p is None or p.property("idle") or
-                p.property("path") != plan["path"] or self._startPeers() != plan["peers"]):
+                self._currentPath() != plan["path"] or self._startPeers() != plan["peers"]):
             self._cancelStart(broadcast=True)
             return
         if self._st.get("spReady") and (self._waiting() or (plan["owner"] != self._me and not self._ready)):
@@ -1032,12 +1419,14 @@ class Syncplay(QObject):
             self._cancelStart(broadcast=True, pause=True, text="Player not ready for synchronized start")
             # Other players may already be running. Pause and realign through
             # ordinary Syncplay too, rather than leaving a stalled peer behind.
-            self._remote(paused=True, pos=self._positionNow())
             p.setPaused(True)
-            self._sendState(doSeek=True, local=True)
+            pos = self._positionNow()
+            self._pauseAnchor = (self._lastFile, pos)
+            self._remote(paused=True, pos=pos)
+            self._sendState(doSeek=self._sameRoomTimeline(), local=True)
             return
         target = project_position(plan["pos"], plan["deadline"], now, plan["speed"])
-        duration = float(p.property("duration") or 0)
+        duration = self._durationNow()
         if duration and target >= duration - 0.05:
             self._cancelStart(broadcast=True, text="Video ended; synchronized start canceled")
             return
@@ -1068,17 +1457,18 @@ class Syncplay(QObject):
             return
         p = self._player
         if (now > c["until"] or p is None or p.property("idle") or
-                p.property("path") != c["path"]):
+                self._currentPath() != c["path"] or (c.get("authority") and not self._sameTimeline(c["authority"]))
+                or (c.get("peers") and self._startPeers() != c["peers"])):
             self._startupCorrection = None
             return
         if now < c["after"] or not self._isPlayerReady() or self._pausedNow():
             return
         self._startupCorrection = None
         target = project_position(c["pos"], c["deadline"], now, c["speed"])
-        duration = float(p.property("duration") or 0)
+        duration = self._durationNow()
         if duration and target >= duration - 0.05:
             return
-        if target - self._positionNow() > 0.4:
+        if target - self._positionNow() > 0.20:
             _log("together", f"Sync start: late decoder catch-up by {(target-self._positionNow())*1000:.0f} ms (one correction)")
             self._remote(paused=False, pos=target)
             p.seekTo(target)
@@ -1090,10 +1480,14 @@ class Syncplay(QObject):
         self._startFallbackUntil = 0.0
         self._rttPings.clear()
         self._rtt, self._lastLatency, self._heard = 0.0, None, 0.0
+        self._rttJitter = 0.0
+        self._lastDriftSeek = -math.inf
         self._serverIgnore, self._clientIgnore = None, 0
-        self._remoteUntil = 0.0
-        self._remoteSettle = None
-        self._forcedPaused = self._forcedPos = None
+        self._clearRemoteTarget()
+        self._pauseAnchor = self._pauseAligned = self._seekIntent = self._seekCarry = None
+        self._localStateHold = self._retiredResume = self._reference = None
+        self._lastReady = False
+        self._resetDrift()
         self._gap, self._by = None, ""
         self._where, self._behind = {}, {}
         self._displayWhere, self._displayGap = {}, None
@@ -1101,6 +1495,7 @@ class Syncplay(QObject):
         self._lastPaused, self._lastPos, self._lastFile = None, None, ""
         self._lastTick = time.monotonic()
         self._fileMsg = None
+        self._fileAnnouncedAt = -math.inf
         self._sentAt, self._sentAs = 0.0, None
 
     # ------------------------------------------------------------ exactly where everyone is
@@ -1109,19 +1504,23 @@ class Syncplay(QObject):
     # everyone in the room is on GoodMPV (regular Syncplay would announce the file again each time).
     def _beacon(self, force=False):
         p, now = self._player, time.monotonic()
-        if self._state != "in" or p is None or p.property("idle") or not self._fileMsg or self._startPlan:
+        if (self._state != "in" or p is None or p.property("idle") or not self._fileMsg
+                or self._startPlan or self._seekIntent or self._currentPath() != self._lastFile
+                or not self._isPlayerReady()):
             return
         others = [u for n, u in self._users.items() if n != self._me]
         if not others or not all((u.get("features") or {}).get("goodmpv") for u in others):
             return
-        paused = bool(p.property("paused"))
+        paused = self._pausedNow()
         speed = p.speedNow()
         state = (paused, round(speed, 3))
         if not force and state == self._sentAs and now - self._sentAt < (BEACON if not paused else 10):
             return
         self._sentAt, self._sentAs = now, state
         # as it will be when it reaches the server
-        at = float(p.property("position")) + (0 if paused else speed * self._rtt / 2)
+        at = self._positionNow() + (0 if paused else speed * self._rtt / 2)
+        if not math.isfinite(at) or at < 0:
+            return
         self._send({"Set": {"file": dict(self._fileMsg, goodmpv={"p": round(at, 3), "s": round(speed, 4), "x": paused})}})
 
     def _heardFrom(self, name, b):
@@ -1167,8 +1566,7 @@ class Syncplay(QObject):
             return None
 
     def _displayLocalFile(self):
-        p = self._player
-        if p is None or p.property("idle") or not self._lastFile or p.property("path") != self._lastFile:
+        if not self._localMediaCurrent():
             return None
         key = self._displayDescriptor(self._fileMsg)
         return key if key and key[0] == os.path.basename(self._lastFile) else None
@@ -1199,7 +1597,7 @@ class Syncplay(QObject):
             elif time.monotonic() - sample[4] >= DISPLAY_FRESH:
                 self._displayWhere.pop(name, None)
         if self._displayGap:
-            name, local, peer, stamp = self._displayGap
+            name, local, peer, stamp = self._displayGap[:4]
             if (self._displayDescriptor((self._users.get(name) or {}).get("file")) != peer
                     or self._displayLocalFile() != local or time.monotonic() - stamp >= 5):
                 self._displayGap = None
@@ -1256,8 +1654,9 @@ class Syncplay(QObject):
         exact = local and peer and self._sameFile(
             dict(zip(("name", "size", "duration"), local)),
             dict(zip(("name", "size", "duration"), peer)))
-        self._displayGap = ((name, local, peer, self._heard) if name != self._me
-                            and exact and self._gap is not None and math.isfinite(self._gap) else None)
+        ref = self._reference
+        self._displayGap = ((name, local, peer, ref[3], ref[0], ref[1], ref[2]) if name != self._me
+                            and exact and ref and ref[3] == self._heard else None)
 
     def _displayPosition(self, name, key, local, mine, now):
         sample = self._displayWhere.get(name)
@@ -1269,10 +1668,10 @@ class Syncplay(QObject):
                 return min(pos, duration) if duration else pos, False
             self._forgetDisplay(name)
         gap = self._displayGap
-        if (gap and gap[:3] == (name, local, key) and self._gap is not None and math.isfinite(self._gap)
-                and mine is not None and 0 <= now - gap[3] < 5):
-            pos = max(0., mine - self._gap)
-            return min(pos, key[2]), True
+        if (gap and gap[:3] == (name, local, key) and 0 <= now - gap[3] < 5):
+            pos = gap[4] + (0 if gap[5] else gap[6] * (now-gap[3]))
+            if math.isfinite(pos):
+                return min(max(0., pos), key[2]), True
         return None, False
 
     @Slot(result="QVariantMap")
@@ -1320,13 +1719,21 @@ class Syncplay(QObject):
         now = time.monotonic()
         if by and by != self._me:
             who = by
-            if ((self._users.get(by) or {}).get("file") or {}).get("name") != os.path.basename(self._lastFile):
+            if not self._sameTimeline(by):
                 return
         else:                                            # it's you: how far ahead is the person furthest ahead?
-            mine = float(self._player.property("position"))
-            others = [self._posOf(n) for n in self._users if n != self._me and n in self._where
-                      and (self._users[n].get("file") or {}).get("name") == os.path.basename(self._lastFile)]
-            who, gap = self._me, max([o - mine for o in others if o is not None], default=0.0)
+            mine = self._positionNow()
+            others = []
+            for n, u in self._users.items():
+                if n == self._me or not self._sameTimeline(n):
+                    continue
+                # The independent display sample is descriptor-bound; unlike
+                # legacy username-only beacons, a previous file can't warn.
+                key = self._displayDescriptor(u.get("file"))
+                value, _ = self._displayPosition(n, key, None, None, now)
+                if value is not None:
+                    others.append(value)
+            who, gap = self._me, max([o - mine for o in others], default=0.0)
         for n in [n for n in self._behind if n != who]:
             del self._behind[n]
         if gap < TOGETHER:
@@ -1343,19 +1750,28 @@ class Syncplay(QObject):
         p = self._player
         if p is None or p.property("idle"):
             return
-        path = p.property("path")
-        if path != self._lastFile:
+        path = self._currentPath()
+        if not path:
+            return
+        duration = self._durationNow()
+        old_duration = self._safeNumber((self._fileMsg or {}).get("duration"), .001, 1e7)
+        if path != self._lastFile or (duration and (not old_duration or abs(duration-old_duration) > .5)):
             self._cancelStart(broadcast=True)
-            self._pace.clear()
+            self._clearRemoteTarget()
+            self._pauseAnchor = self._pauseAligned = self._seekIntent = self._seekCarry = None
+            self._localStateHold = self._retiredResume = self._reference = None
+            self._lastReady = False
+            self._lastDriftSeek = -math.inf
             self._where.clear()
             self._gap = None
-            self._setBaseline(bool(p.property("paused")), float(p.property("position")))
+            self._setBaseline(self._pausedNow(), self._positionNow())
         try:
             size = os.path.getsize(path)
         except OSError:
             size = 0
         self._lastFile = path
-        self._fileMsg = {"name": os.path.basename(path), "duration": float(p.property("duration") or 0), "size": size}
+        self._fileMsg = {"name": os.path.basename(path), "duration": float(duration or 0), "size": size}
+        self._fileAnnouncedAt = time.monotonic()
         self._send({"Set": {"file": self._fileMsg}})
         self.changed.emit()
 
@@ -1363,15 +1779,38 @@ class Syncplay(QObject):
     def _tick(self):
         p = self._player
         now = time.monotonic()
-        if self._catching and now - self._heard > QUIET:
-            self._catch(0)
+        if now - self._heard > QUIET or (self._catching and not self._sameTimeline(self._by)):
+            self._resetDrift()
         if p is None or p.property("idle"):
             self._cancelStart(broadcast=True)
+            self._clearRemoteTarget()
+            self._pauseAnchor = self._pauseAligned = self._seekIntent = self._seekCarry = None
+            self._localStateHold = self._retiredResume = self._reference = None
+            self._lastReady = False
             self._lastPaused = self._lastPos = None
             self._lastTick = now
             return
-        if p.property("duration") and (p.property("path") != self._lastFile or not (self._fileMsg or {}).get("duration")):
+        current = self._currentPath()
+        if not current:
+            self._cancelStart(broadcast=True)
+            self._clearRemoteTarget()
+            self._pauseAnchor = self._pauseAligned = self._seekIntent = self._seekCarry = None
+            self._localStateHold = self._retiredResume = self._reference = None
+            self._lastReady = False
+            return
+        duration = self._durationNow()
+        advertised = self._safeNumber((self._fileMsg or {}).get("duration"), .001, 1e7)
+        if duration and (current != self._lastFile or not advertised):
             self._sendFile()
+        elif (duration and advertised and abs(duration-advertised) > .5
+              and (self._fileMsg or {}).get("size", 0) > 0 and self._isPlayerReady()
+              and now-self._fileAnnouncedAt >= 3.0):
+            self._sendFile()
+        if current != self._lastFile:
+            return
+        if self._advanceSeek(now):
+            return
+        self._seekCarry = None   # no corresponding synchronous user-seek callback
         had_plan = self._startPlan is not None
         self._advanceStart()
         if had_plan:
@@ -1381,32 +1820,40 @@ class Syncplay(QObject):
         if self._recentStart and now >= self._recentStart["until"]:
             self._recentStart = None
         self._correctStartup(now)
-        paused, pos = bool(p.property("paused")), float(p.property("position"))
+        paused, pos = self._pausedNow(), self._positionNow()
+        if not math.isfinite(pos) or pos < 0:
+            return
         elapsed = max(0.0, now - self._lastTick)
         delta = pos - (self._lastPos if self._lastPos is not None else pos)
         expected = 0 if paused or self._lastPaused else elapsed * p.speedNow()
-        settling = self._remoteSettle
-        if settling:
-            target, stamp, was_paused, speed, expiry = settling
-            wanted = target if was_paused else project_position(target, stamp, now, speed)
-            if now >= expiry or (self._isPlayerReady() and abs(pos - wanted) < 0.6):
-                self._remoteSettle = None
-        ours = (now > self._remoteUntil and settling is None and self._startGrace is None
-                and self._startupCorrection is None and self._isPlayerReady())
+        settling = self._activeSettle(now)
+        ready = self._isPlayerReady()
+        was_ready = self._lastReady
+        self._lastReady = ready
+        ours = (ready and was_ready and now > self._remoteUntil and settling is None
+                and self._startGrace is None and self._startupCorrection is None)
+        if not ready or paused:
+            self._resetDrift()
         if ours and self._lastPaused is not None and paused != self._lastPaused:
             waiting = [n for n, u in self._users.items() if not u.get("isReady", True) and n != self._me]
             if not paused and self._st.get("spReady") and waiting:
-                p.setPaused(True)                      # only start when everyone is ready
+                p.setPaused(True)
                 self._remoteUntil = now + 0.5
                 self._note("Waiting for " + ", ".join(waiting) + " to be ready.")
-                self._lastPaused, self._lastPos, self._lastTick = True, pos, now
+                self._setBaseline(True, self._positionNow())
                 return
             self._cancelStart(broadcast=True, pause=paused)
-            self._sendState(doSeek=not paused, local=True)
-        elif (ours and self._lastPos is not None and elapsed < 2.0 and
-              (delta < -SEEK_JUMP or delta > expected + SEEK_JUMP)):
+            self._pauseAnchor = (self._lastFile, pos) if paused else None
+            self._remote(paused=paused, pos=pos)
+            self._sendState(doSeek=self._sameRoomTimeline(), local=True)
+        elif (ours and self._lastPos is not None and elapsed < 2.0
+              and (delta < -SEEK_JUMP or delta > expected + SEEK_JUMP)):
+            # A player-originated jump that did not go through the user-seek hook.
             self._cancelStart(broadcast=True)
-            self._sendState(doSeek=True, local=True)
-            self._sentAt = 0.0                             # tell the others at once
+            self._pauseAnchor = (self._lastFile, pos) if paused else None
+            if self._sameRoomTimeline():
+                self._remote(paused=paused, pos=pos)
+                self._sendState(doSeek=True, local=True)
+            self._sentAt = 0.0
         self._lastPaused, self._lastPos, self._lastTick = paused, pos, now
         self._beacon()
