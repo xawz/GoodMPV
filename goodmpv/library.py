@@ -470,6 +470,14 @@ class Library(QObject):
         self._renameRecovery = None
         self._renamedOldPaths = set()
         self._renameNames = self._readRenameJson("rename-names.json")
+        # Manual Simkl identity is scoped to a local show folder/title/year,
+        # never to a global title string or a particular release filename.
+        self._providerPicks = self._readRenameJson("provider-identities.json")
+        self._providerResolved = {}
+        self._legacyHydrated = {}
+        self._providerScopes = {}
+        self._legacyScopes = {}
+        self._groupByPath = {}
         self._noAuto = set()
         self._sure = {}
         self._ctimes = {}
@@ -852,21 +860,49 @@ class Library(QObject):
             _log("library", f"Removed {removed} stale generated posters for unrecognized episode filenames.")
 
     def posterFor(self, x):
-        key = f"{x.get('category', '')}|{x['title'].lower()}|{x.get('year') or ''}"
+        from .posters import exact_identity
+        identity = exact_identity(x.get("providerIdentity"))
+        if identity:
+            kind, sid, year = identity
+            # Distinct exact provider identity, not a shared title alias.
+            key = f"simkl|{kind}|{sid}|{year or ''}"
+        else:
+            # Library now retains show years. Reuse all old unpicked show
+            # posters except explicit same-title year-disambiguated groups.
+            year = x.get("year") if x.get("category") == "movie" or "versions" in x or ":year:" in str(x.get("id") or "") else 0
+            key = f"{x.get('category', '')}|{x['title'].lower()}|{year or ''}"
         return os.path.join(self._settings.folder, "posters", hashlib.md5(key.encode("utf-8")).hexdigest() + ".jpg")
+
+    def refreshPosterIdentities(self):
+        """Invalidate the changed card's art key without deleting other posters.
+
+        An old request might still finish, but it can only write its old
+        identity path. The new card will never display that result.
+        """
+        self._posterAllowed = frozenset(self.posterFor(x) for lst in self._items.values() for x in lst)
+        self._dirFiles = {}
+        self._memo = {}
+        self.startPosters()
 
     @Slot()
     def startPosters(self):
         """Download missing official posters in the background, one at a time."""
-        if self._postersBusy or not self.posterSource or not self._settings.get("posters") or self._settings.get("firstRun"):
+        if not self.posterSource or not self._settings.get("posters") or self._settings.get("firstRun"):
             return
+        if self._postersBusy:
+            # A manual re-match during existing work needs another pass.
+            self._postersAgain = True
+            return
+        from .posters import exact_identity
+        self._postersAgain = False
         self._metaGet("")
         now = time.time()
         jobs, seen = [], set()
         for lst in self._items.values():
             for x in lst:
                 out = self.posterFor(x)
-                if out in seen or self._folderArt(x["folder"]) or self._has(out):
+                exact = exact_identity(x.get("providerIdentity"))
+                if out in seen or (not exact and self._folderArt(x["folder"])) or self._has(out):
                     continue
                 miss = self._meta.get("posterMiss:" + out, {}).get("miss", 0)
                 if now - miss < 7 * 86400:                 # no provider had a poster last week: don't ask every start
@@ -876,7 +912,8 @@ class Library(QObject):
                     continue
                 seen.add(out)
                 kind = "movie" if "versions" in x else ("anime" if x.get("category") == "anime" else "tv")
-                jobs.append((kind, x["title"], x.get("year") or 0, out))
+                identity = {"kind": exact[0], "id": exact[1], "year": exact[2]} if exact else None
+                jobs.append((kind, x["title"], x.get("year") or 0, out, identity))
         if not jobs:
             return
         self._postersBusy = True
@@ -891,19 +928,27 @@ class Library(QObject):
         lock = threading.Lock()
         left = [3]
 
-        def fetch(kind, title, year, out):
+        def fetch(kind, title, year, out, identity):
             import urllib.request
             if out not in self._posterAllowed:
                 return
             try:
-                url = src(kind, title, year)
+                url = src(kind, title, year, identity) if identity is not None else src(kind, title, year)
                 if url and out in self._posterAllowed:
                     req = urllib.request.Request(url, headers={"User-Agent": "GoodMPV/1.0 (desktop media player; posters)"})
                     data = urllib.request.urlopen(req, timeout=20).read()
                     if len(data) > 2000 and out in self._posterAllowed:
                         with open(out + ".part", "wb") as f:
                             f.write(data)
-                        os.replace(out + ".part", out)
+                        if out in self._posterAllowed:
+                            os.replace(out + ".part", out)
+                        else:
+                            # A rematch removed this exact identity while it
+                            # was being written; don't revive its old jpg.
+                            try:
+                                os.remove(out + ".part")
+                            except OSError:
+                                pass
                 if out not in self._posterAllowed:
                     return
                 if not os.path.isfile(out):
@@ -943,7 +988,11 @@ class Library(QObject):
         self._metaSave()
         self._soon()
         if not self._postersBusy:
-            self._startThumbs()      # frames only for what got no poster
+            if getattr(self, "_postersAgain", False):
+                self._postersAgain = False
+                self.startPosters()
+            if not self._postersBusy:
+                self._startThumbs()      # frames only for what got no poster
 
     def thumbFor(self, video):
         d = os.path.join(self._settings.folder, "thumbs")
@@ -960,11 +1009,13 @@ class Library(QObject):
             return
         jobs = []
         posters = bool(self.posterSource and self._settings.get("posters"))
+        from .posters import exact_identity
         self._metaGet("")
         for lst in self._items.values():
             for x in lst:
                 src = (x["eps"] if "eps" in x else x["versions"])
-                if not src or self._folderArt(x["folder"]):
+                exact = exact_identity(x.get("providerIdentity"))
+                if not src or (self._folderArt(x["folder"]) and not (posters and exact)):
                     continue
                 if posters and (self._has(self.posterFor(x)) or "posterMiss:" + self.posterFor(x) not in self._meta):
                     continue            # has an official poster, or one may still come: no need for a frame yet
@@ -996,10 +1047,15 @@ class Library(QObject):
             self._startThumbs()
 
     def _art(self, x):
-        a = self._folderArt(x["folder"])
-        if a:
-            return a
-        if self._settings.get("posters"):
+        from .posters import exact_identity
+        posters = self._settings.get("posters")
+        # An explicit selected provider identity outranks generic local art
+        # when official posters are enabled. Never rewrite the folder's files.
+        if not (posters and exact_identity(x.get("providerIdentity"))):
+            a = self._folderArt(x["folder"])
+            if a:
+                return a
+        if posters:
             pp = self.posterFor(x)
             if self._has(pp):
                 return "file:///" + pp.replace("\\", "/")
@@ -1195,6 +1251,8 @@ class Library(QObject):
         self._artDirs = dict(self._scanArt)
         self._ctimes = dict(self._scanTimes)
         self._build(parsed)
+        if scope is None:
+            self._persistHydratedIdentities()
         # A newly discovered replacement using an old name is a different
         # file, and must be able to receive legitimate fresh watch updates.
         self._renamedOldPaths.difference_update(self._renameKey(p) for p in self._allParsed)
@@ -1215,6 +1273,287 @@ class Library(QObject):
         self.scanningChanged.emit()
         self.changed.emit()
 
+
+    @staticmethod
+    def _providerKind(value):
+        return {"tv": "tv", "show": "tv", "shows": "tv", "anime": "anime",
+                "movie": "movies", "movies": "movies"}.get(value) if isinstance(value, str) else None
+
+    @staticmethod
+    def _providerId(value):
+        s = str(value or "")
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", s):
+            return 0
+        n = int(s)
+        return n if n <= 2147483647 else 0
+
+    @classmethod
+    def _providerIdFromIds(cls, ids):
+        if not isinstance(ids, dict):
+            return 0
+        a, b = cls._providerId(ids.get("simkl")), cls._providerId(ids.get("simkl_id"))
+        if (ids.get("simkl") and not a) or (ids.get("simkl_id") and not b) or (a and b and a != b):
+            return 0
+        return a or b
+
+    @staticmethod
+    def _sourceTitle(it):
+        return str((it.get("title") if it.get("kind") == "movie" else it.get("show")) or "")
+
+    def _providerScope(self, it):
+        """A physical local group, independent of any provider classification."""
+        path = str(it.get("path") or "")
+        title = self._sourceTitle(it)
+        if not path or not title or title == "Unknown":
+            return ""
+        kind = "movie" if it.get("kind") == "movie" else "show"
+        folder = os.path.abspath(os.path.dirname(path))
+        # New episodes in conventional season subfolders share the same
+        # explicit show pick. Do not merge distinct same-title show folders.
+        if kind == "show":
+            while re.fullmatch(r"(?:season|s)[ ._-]?\d{1,2}", os.path.basename(folder), re.I):
+                parent = os.path.dirname(folder)
+                if parent == folder:
+                    break
+                folder = parent
+        year = int(it.get("year") or 0)
+        if not year and kind == "show":
+            named = re.fullmatch(r"(.+?)[ ._-]+\(?((?:19|20)[0-9]{2})\)?", os.path.basename(folder))
+            if named and _key(_clean(named.group(1))) == _key(title):
+                year = int(named.group(2))
+        return json.dumps([self._renameKey(folder), kind, title.casefold(), year],
+                          ensure_ascii=False, separators=(",", ":"))
+
+    def _validProviderIdentity(self, source, record):
+        if not isinstance(record, dict):
+            return None
+        kind = self._providerKind(record.get("kind"))
+        sid = self._providerId(record.get("id"))
+        title = record.get("title")
+        if (not kind or not sid or not isinstance(title, str) or not title.strip()
+                or len(title) > 1024 or (kind == "movies") != (source.get("kind") == "movie")):
+            return None
+        try:
+            year = int(record.get("year") or 0)
+        except (ValueError, TypeError, OverflowError):
+            year = 0
+        return {"kind": kind, "id": sid, "title": title,
+                "year": year if 0 <= year <= 9999 else 0}
+
+    def legacyProviderPick(self, path, picks=None):
+        """Read the former title-only setting only when it is unambiguous locally."""
+        if not path:
+            return None
+        it = self._parsedByKey.get(self._renameKey(path))
+        if not it:
+            return None
+        title = self._sourceTitle(it)
+        typ = "movie" if it.get("kind") == "movie" else "show"
+        scopes = self._legacyScopes.get((typ, title.casefold()), ())
+        if len(scopes) != 1 or self._providerScope(it) not in scopes:
+            return None
+        candidates = self._settings.get("simklPicks") if picks is None else picks
+        if not isinstance(candidates, dict):
+            return None
+        pick = candidates.get(title)
+        if not pick:
+            same = [v for k, v in candidates.items() if isinstance(k, str) and k.casefold() == title.casefold()]
+            pick = same[0] if len(same) == 1 else None
+        if (not isinstance(pick, dict) or (pick.get("kind") in ("movie", "movies")) != (typ == "movie")
+                or not self._providerIdFromIds(pick.get("ids"))):
+            return None
+        return pick
+
+    def _resolveProviderIdentity(self, it, scope):
+        exact = self._validProviderIdentity(it, self._providerPicks.get(scope)) if scope else None
+        if exact:
+            return exact
+        legacy = self.legacyProviderPick(it["path"])
+        if not legacy:
+            return None
+        # An earlier picker saved some exact Simkl IDs without their catalog
+        # type. Recover it only from the exact selected ID's cached provider
+        # document. The outer kind was the requested endpoint, which can be
+        # wrong (e.g. /tv returned an anime); the inner explicit type wins.
+        sid = self._providerIdFromIds(legacy.get("ids"))
+        record = {"kind": legacy.get("catalog_kind"), "id": sid,
+                  "title": legacy.get("title"), "year": legacy.get("year") or 0}
+        if sid and not self._providerKind(record["kind"]):
+            cache = os.path.join(self._settings.folder, "simkl_info", f"{sid}.json")
+            try:
+                # Bounded exact-ID cache read; no searching guessed titles,
+                # other profile records, or contacting any provider.
+                if os.path.getsize(cache) <= 16 * 1024 * 1024:
+                    with open(cache, encoding="utf-8") as f:
+                        doc = json.load(f)
+                    show = doc.get("show") if isinstance(doc, dict) else None
+                    if isinstance(show, dict) and self._providerIdFromIds(show.get("ids")) == sid:
+                        wanted_title, cached_title = record["title"], show.get("title")
+                        if (isinstance(wanted_title, str) and isinstance(cached_title, str)
+                                and (_key(wanted_title) == _key(cached_title) if _key(wanted_title)
+                                     else wanted_title.casefold() == cached_title.casefold())):
+                            record.update(kind=show.get("type"), title=cached_title, year=show.get("year") or 0)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        resolved = self._validProviderIdentity(it, record)
+        if resolved and scope:
+            # Persist only once a complete local scan confirms the scope is
+            # unique. Cached data can be used immediately for presentation.
+            self._legacyHydrated[scope] = resolved
+        return resolved
+
+
+    def _persistHydratedIdentities(self):
+        """Retain exact legacy choices verified by the complete local scan."""
+        added = {scope: value for scope, value in self._legacyHydrated.items()
+                 if scope not in self._providerPicks}
+        if not added:
+            return
+        records = dict(self._providerPicks, **added)
+        try:
+            self._writeRenameJson("provider-identities.json", records)
+        except OSError:
+            return
+        self._providerPicks = records
+        # For old history's category/title marker, only an entirely migrated
+        # raw group may move. Keep path progress and ambiguous group history.
+        raw_groups = {}
+        for k, raw in self._parsedByKey.items():
+            if raw["kind"] == "episode":
+                old_id = raw["category"] + ":" + _key(raw["show"])
+                raw_groups.setdefault(old_id, []).append(k)
+        for old_id, keys in raw_groups.items():
+            if not all(self._providerScopes.get(k) in added for k in keys):
+                continue
+            new_ids = {self._groupByPath.get(k) for k in keys}
+            if len(new_ids) != 1 or not next(iter(new_ids)) or self._find(old_id):
+                continue
+            marker = self._hist.get("show:" + old_id)
+            if marker:
+                new_key = "show:" + next(iter(new_ids))
+                if marker.get("last", 0) >= self._hist.get(new_key, {}).get("last", 0):
+                    self._hist[new_key] = dict(marker)
+                self._hist.pop("show:" + old_id, None)
+                self._histDirty = True
+        if self._histDirty:
+            try:
+                self.saveHistory()
+            except OSError:
+                pass
+        _log("library", f"Recovered {len(added)} verified catalog selections from existing saved matches.")
+
+    @Slot(str, result="QVariant")
+    def providerIdentity(self, path):
+        if not path:
+            return None
+        key = self._renameKey(path)
+        if key in self._providerResolved:
+            return dict(self._providerResolved[key])
+        # Preserve explicit choices for a directly opened file not yet in the
+        # indexed Library. Never use a title-only match outside the index.
+        if key not in self._parsedByKey:
+            try:
+                it = parse(path, "")
+                identity = self._validProviderIdentity(it, self._providerPicks.get(self._providerScope(it)))
+                if identity:
+                    return identity
+            except (ValueError, TypeError):
+                pass
+        return None
+
+    def identityPaths(self, path):
+        if not path or self.isRenamePending(path):
+            return ()
+        key = self._renameKey(path)
+        scope = self._providerScopes.get(key)
+        if not scope:
+            return (str(path),)
+        return tuple(it["path"] for k, it in self._parsedByKey.items()
+                     if self._providerScopes.get(k) == scope and k not in self._pendingRenamePaths)
+
+    @Slot(str, result=str)
+    def groupIdFor(self, path):
+        return self._groupByPath.get(self._renameKey(path), "") if path else ""
+
+    @Slot(str, result="QVariantMap")
+    def detailForPath(self, path):
+        return self.detail(self.groupIdFor(path))
+
+    @staticmethod
+    def _showHistoryKey(it):
+        return "show:" + (it.get("groupId") or it["category"] + ":" + _key(it["show"]))
+
+    def setProviderIdentity(self, path, kind, remote_id, title, year=0):
+        """Persist an explicit user choice and rebuild the exact local group.
+
+        This does not rename files, alter episode numbers, change accounts,
+        or issue remote watched updates.
+        """
+        if not path or self.isRenamePending(path):
+            return ()
+        key = self._renameKey(path)
+        try:
+            source = self._parsedByKey.get(key) or parse(path, "")
+            scope = self._providerScope(source)
+            identity = self._validProviderIdentity(source, {
+                "kind": kind, "id": remote_id, "title": title, "year": year})
+        except (TypeError, ValueError, OverflowError):
+            return ()
+        if not scope or not identity:
+            return ()
+        affected = self.identityPaths(path)
+        if not affected:
+            return ()
+        old_groups = {self.groupIdFor(p) for p in affected}
+        old_groups.discard("")
+        picks = dict(self._providerPicks)
+        picks[scope] = identity
+        try:
+            self._writeRenameJson("provider-identities.json", picks)
+        except OSError:
+            _log("library", "Couldn't save the selected catalog identity.", "warn")
+            return ()
+        self._providerPicks = picks
+        for p in affected:
+            self._sure.pop(self._renameKey(p), None)
+        self._build(list(self._allParsed.values()))
+        # Per-file history stays untouched. Carry forward only markers that
+        # belonged to an entirely moved group, or verified watched files.
+        new_groups = {self.groupIdFor(p) for p in affected}
+        new_groups.discard("")
+        if len(new_groups) == 1:
+            new_key = "show:" + next(iter(new_groups))
+            for gid in old_groups:
+                if gid == new_key[5:] or self._find(gid):
+                    continue
+                old_key = "show:" + gid
+                marker = self._hist.get(old_key)
+                if marker:
+                    if marker.get("last", 0) >= self._hist.get(new_key, {}).get("last", 0):
+                        self._hist[new_key] = dict(marker)
+                    # The entire old indexed group moved. Do not let a
+                    # subsequently found same-title remake inherit its marker.
+                    self._hist.pop(old_key, None)
+                    self._histDirty = True
+        for p in affected:
+            it = self._byPath.get(p)
+            h = self._h(p)
+            if it and it.get("kind") == "episode" and h.get("watched"):
+                k = self._showHistoryKey(it)
+                if h.get("last", 0) >= self._hist.get(k, {}).get("last", 0):
+                    self._placeIn(p, h)
+                    self._histDirty = True
+        try:
+            self.saveHistory()
+        except OSError:
+            _log("library", "Catalog identity saved; local history will be saved again later.", "warn")
+        refresh = getattr(self, "refreshPosterIdentities", None)
+        if callable(refresh):
+            refresh()
+        self.changed.emit()
+        _log("library", f"Selected catalog identity applied to {len(affected)} local files ({identity['kind']}).")
+        return affected
+
     def _build(self, parsed):
         self._dirFiles = {}
         self._memo = {}
@@ -1223,13 +1562,37 @@ class Library(QObject):
         # constructing any cards or initiating metadata/poster work.
         self._allParsed = {it["path"]: it for it in parsed}
         self._parsedByKey = {self._renameKey(p): it for p, it in self._allParsed.items()}
+        self._providerScopes = {k: self._providerScope(it) for k, it in self._parsedByKey.items()}
+        legacy_scopes = {}
+        for k, it in self._parsedByKey.items():
+            scope = self._providerScopes[k]
+            if scope:
+                typ = "movie" if it.get("kind") == "movie" else "show"
+                legacy_scopes.setdefault((typ, self._sourceTitle(it).casefold()), set()).add(scope)
+        self._legacyScopes = legacy_scopes
+        self._legacyHydrated = {}
+        resolved_by_scope = {}
+        resolved_by_path = {}
+        for k, it in self._parsedByKey.items():
+            scope = self._providerScopes[k]
+            if scope and scope not in resolved_by_scope:
+                resolved_by_scope[scope] = self._resolveProviderIdentity(it, scope)
+            if scope and resolved_by_scope.get(scope):
+                resolved_by_path[k] = resolved_by_scope[scope]
+        self._providerResolved = resolved_by_path
+        self._groupByPath = {}
         movies_only = [it for it in self._allParsed.values() if it.get("kind") == "movie"]
         self._movieTitles = Counter(str(it.get("title") or "").casefold() for it in movies_only)
         self._movieIdentities = Counter((str(it.get("title") or "").casefold(), it.get("year") or 0) for it in movies_only)
         self._updateRenameCandidates()
         self._byPath = {}
         pending_posters = set()
-        for it in self._allParsed.values():
+        show_years = {}
+        for raw in self._allParsed.values():
+            if raw["kind"] in ("episode", "special") and raw.get("year"):
+                show_years.setdefault((raw["category"], _key(raw["show"])), set()).add(raw["year"])
+        for raw in self._allParsed.values():
+            it = raw
             if self._renameKey(it["path"]) in self._pendingRenamePaths:
                 if it.get("kind") == "movie":
                     pending_posters.add(self.posterFor(it))
@@ -1239,17 +1602,38 @@ class Library(QObject):
                     pending_posters.add(self.posterFor({"category": it.get("category", ""),
                                                         "title": it["show"], "year": 0}))
                 continue
-            self._byPath[it["path"]] = it
+            key = self._renameKey(it["path"])
+            identity = self._providerResolved.get(key)
+            # Provider classification and IDs belong only to the presentation
+            # and matching snapshot; the raw scanner record remains unchanged.
+            it = dict(it)
+            if identity:
+                it["providerIdentity"] = dict(identity)
+                it["category"] = "movie" if identity["kind"] == "movies" else identity["kind"]
             if it["kind"] in ("episode", "special"):
                 cat = it["category"]
-                k = cat + ":" + _key(it["show"])
-                s = shows.setdefault(k, {"id": k, "title": it["show"], "category": cat, "eps": [], "folder": os.path.dirname(it["path"])})
-                s["eps"].append(it)
+                raw_key = _key(it["show"])
+                k = cat + ":" + raw_key
+                if identity:
+                    k += ":simkl:" + str(identity["id"])
+                elif len(show_years.get((cat, raw_key), ())) > 1 and it.get("year"):
+                    k += ":year:" + str(it["year"])
+                group = shows.setdefault(k, {"id": k, "title": it["show"], "category": cat, "eps": [],
+                                             "year": (identity or {}).get("year") or it.get("year", 0),
+                                             "folder": os.path.dirname(it["path"])})
+                group["eps"].append(it)
             else:
-                k = _key(it["title"]) + str(it.get("year") or "")
-                m = movies.setdefault(k, {"id": "movie:" + k, "title": it["title"], "year": it.get("year", 0), "category": "movie",
-                                          "versions": [], "folder": os.path.dirname(it["path"])})
-                m["versions"].append(it)
+                k = "movie:" + _key(it["title"]) + str(it.get("year") or "")
+                if identity:
+                    k += ":simkl:" + str(identity["id"])
+                group = movies.setdefault(k, {"id": k, "title": it["title"], "year": (identity or {}).get("year") or it.get("year", 0),
+                                              "category": "movie", "versions": [], "folder": os.path.dirname(it["path"])})
+                group["versions"].append(it)
+            if identity:
+                group["providerIdentity"] = dict(identity)
+            it["groupId"] = k
+            self._byPath[it["path"]] = it
+            self._groupByPath[key] = k
         out = {"movies": [], "tv": [], "anime": []}
         for s in shows.values():
             s["eps"].sort(key=lambda e: (e.get("season", 0) if e["kind"] == "episode" else 999, e.get("episode", 0), e["file"]))
@@ -1279,7 +1663,7 @@ class Library(QObject):
         history goes with them; this still knows which one comes next."""
         it = self._byPath.get(path)
         if it and it["kind"] == "episode" and h.get("watched"):
-            self._hist["show:" + it["category"] + ":" + _key(it["show"])] = {"season": it["season"], "episode": it["episode"], "last": h.get("last", 0)}
+            self._hist[self._showHistoryKey(it)] = {"season": it["season"], "episode": it["episode"], "last": h.get("last", 0)}
 
     @Slot(str, float, float)
     def progress(self, path, pos, dur):
@@ -1317,7 +1701,15 @@ class Library(QObject):
         self._noAuto.add(os.path.normcase(path))
 
     def item(self, path):
-        return self._byPath.get(path) or parse(path, "")
+        cached = self._byPath.get(path)
+        if cached:
+            return cached
+        it = parse(path, "")
+        identity = self.providerIdentity(path)
+        if identity:
+            it["category"] = "movie" if identity["kind"] == "movies" else identity["kind"]
+            it["providerIdentity"] = identity
+        return it
 
     _sure = {}
 
@@ -1330,9 +1722,13 @@ class Library(QObject):
         anime=False: the anime is MyAnimeList's (a TV show on Simkl can have the same name)."""
         by_title, by_id = {}, {}
         for r in remote:
-            by_title.setdefault((r["kind"] == "movies", _key(r["title"])), r)
-            if r["ids"].get("simkl"):
-                by_id[r["ids"]["simkl"]] = r
+            kind = self._providerKind(r.get("kind"))
+            if not kind:
+                continue
+            by_title.setdefault((kind, _key(r["title"])), []).append(r)
+            sid = self._providerIdFromIds(r.get("ids"))
+            if sid:
+                by_id[sid] = r
         changed = False
         sure = self._sure            # file -> what Simkl says about exactly this one
         for pth, m in (matches or {}).items():
@@ -1340,7 +1736,13 @@ class Library(QObject):
                 continue
             try:
                 ids = (m or {}).get("show", {}).get("ids") or {}
-                r = by_id.get(ids.get("simkl") or ids.get("simkl_id"))
+                sid = self._providerIdFromIds(ids)
+                chosen = self.providerIdentity(pth)
+                if chosen and (chosen["id"] != sid or (chosen["kind"] == "anime" and not anime)):
+                    continue
+                r = by_id.get(sid)
+                if chosen and r and self._providerKind(r.get("kind")) != chosen["kind"]:
+                    continue
                 ep = (m or {}).get("episode") or {}
                 if not r or not ep.get("episode"):
                     continue
@@ -1359,9 +1761,28 @@ class Library(QObject):
                 continue
             for x in lst:
                 movie = "versions" in x
-                pick = picks.get(x["title"])
-                r = by_id.get((pick or {}).get("ids", {}).get("simkl")) if pick else None
-                r = r or by_title.get((movie, _key(x["title"])))
+                files = x.get("versions") if movie else x.get("eps")
+                explicit = x.get("providerIdentity")
+                wanted_kind = "movies" if movie else cat
+                if explicit:
+                    r = by_id.get(explicit["id"])
+                    if r and self._providerKind(r.get("kind")) != explicit["kind"]:
+                        r = None
+                else:
+                    pick = self.legacyProviderPick(files[0]["path"], picks) if files else None
+                    ids = (pick or {}).get("ids") or {}
+                    sid = self._providerIdFromIds(ids)
+                    r = by_id.get(sid) if sid else None
+                    if r and self._providerKind(r.get("kind")) != wanted_kind:
+                        r = None
+                    # An explicit ID absent from this account list must not
+                    # fall back to another show with the same display name.
+                    if not sid:
+                        hits = by_title.get((wanted_kind, _key(x["title"])), ())
+                        year = x.get("year") or 0
+                        if year:
+                            hits = [h for h in hits if not h.get("year") or h["year"] == year]
+                        r = hits[0] if len(hits) == 1 else None
                 if not r:
                     continue
                 if movie:
@@ -1422,7 +1843,7 @@ class Library(QObject):
         if on:
             self._placeIn(path, h)
         elif it and it["kind"] == "episode":
-            k = "show:" + it["category"] + ":" + _key(it["show"])
+            k = self._showHistoryKey(it)
             if (self._hist.get(k, {}).get("season"), self._hist.get(k, {}).get("episode")) == (it["season"], it["episode"]):
                 del self._hist[k]
         self._histDirty = True
@@ -1488,7 +1909,8 @@ class Library(QObject):
                 sub += (" · " if sub else "") + vs[0]["quality"]
             last = max((hh.get("last", 0) for hh in h), default=0)
             ed = next((v["edition"] for v in vs if v["edition"]), "")
-            return {**self._arFields(vs[0], "Default version"), "id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "movie",
+            return {**self._arFields(vs[0], "Default version"), "id": x["id"], "title": x["title"], "category": x["category"], "year": x.get("year", 0),
+                    "providerIdentity": x.get("providerIdentity") or {}, "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "movie",
                     "watched": watched, "badge": ed.upper(), "isNew": False, "last": last}
         eps = [self._epRow(e) for e in x["eps"]]
         seasons = sorted({e["season"] for e in eps if e["season"] > 0})
@@ -1499,7 +1921,8 @@ class Library(QObject):
         # NEW EPISODE: something you haven't watched arrived after you last watched this show
         is_new = bool(newest) and any(self._added(e["path"]) > newest for e in unwatched)
         nxt = self._nextEpisode(eps) or (eps[0] if eps else None)
-        return {**self._arFields(nxt, "Next to play"), "id": x["id"], "title": x["title"], "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "show",
+        return {**self._arFields(nxt, "Next to play"), "id": x["id"], "title": x["title"], "category": x["category"], "year": x.get("year", 0),
+                "providerIdentity": x.get("providerIdentity") or {}, "sub": sub, "bg": bg, "fg": fg, "art": art, "kind": "show",
                 "watched": not unwatched, "badge": "", "isNew": is_new, "last": newest}
 
     def _sections(self):
@@ -1595,6 +2018,9 @@ class Library(QObject):
             return {}
         card = self._card(x)
         card["kindLabel"] = {"movie": "Movie", "anime": "Anime"}.get(x["category"], "TV show")
+        card["category"] = x["category"]
+        card["year"] = x.get("year", 0)
+        card["providerIdentity"] = x.get("providerIdentity") or {}
         if x["category"] == "movie":
             vers = []
             for v in x["versions"]:
@@ -1637,7 +2063,7 @@ class Library(QObject):
         """The files that should follow `path`: the rest of its show, in order."""
         it = self._byPath.get(path)
         if it and it["kind"] in ("episode", "special"):
-            k = it["category"] + ":" + _key(it["show"])
+            k = self.groupIdFor(path)
             x = self._find(k)
             if x:
                 return [e["path"] for e in x["eps"]]
@@ -1651,7 +2077,7 @@ class Library(QObject):
     @Slot(str, result="QVariantMap")
     def describe(self, path):
         """Title pieces for the player: show / code / episode title, or movie title."""
-        it = self._byPath.get(path) or parse(path, "")
+        it = self.item(path)
         if it["kind"] == "episode":
             return {"title": it["show"], "code": f"S{it['season']:02d}E{it['episode']:02d}", "ep": it.get("epTitle", ""),
                     "category": it["category"]}
@@ -1772,6 +2198,8 @@ class Library(QObject):
             return True
         if not it:
             return True
+        if self._providerResolved.get(self._renameKey(placeholder.path)):
+            return False
         if it["kind"] == "episode" and it.get("show") not in ("", "Unknown", None):
             # Already recognized by actual episode metadata or season folder.
             return False
@@ -2032,22 +2460,23 @@ class Library(QObject):
             # Update the in-memory snapshot immediately: if the subsequent
             # metadata refresh fails, it must not resurrect nonexistent paths.
             prev = self._allParsed.pop(old_paths.get(old, a), None)
-            self._byPath.pop(old_paths.get(old, a), None)
+            prev_grouped = self._byPath.pop(old_paths.get(old, a), None)
             it = parse(b, self.root())
             self._allParsed[b] = it
             self._byPath[b] = it
             if prev:
                 self._ctimes.pop(prev["path"], None)
                 if prev["kind"] == "episode":
-                    obsolete_shows.append(("show:" + prev["category"] + ":" + _key(prev["show"]),
+                    obsolete_shows.append((self._showHistoryKey(prev_grouped or prev),
                                             prev["season"], prev["episode"], self._hist.get(new, {}).get("last", 0)))
-            h = self._hist.get(new, {})
-            if h.get("watched") and it["kind"] == "episode":
-                show_key = "show:" + it["category"] + ":" + _key(it["show"])
+        self._build(list(self._allParsed.values()))
+        for _, b in videos:
+            it, h = self._byPath.get(b), self._h(b)
+            if it and it["kind"] == "episode" and h.get("watched"):
+                show_key = self._showHistoryKey(it)
                 if h.get("last", 0) >= self._hist.get(show_key, {}).get("last", 0):
                     self._placeIn(b, h)
                     self._histDirty = True
-        self._build(list(self._allParsed.values()))
         # Remove a stale show-level pointer only when it is exactly the
         # renamed watched episode and no file of that old show remains.
         for key, season, episode, last in obsolete_shows:

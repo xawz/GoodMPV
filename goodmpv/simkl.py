@@ -517,25 +517,44 @@ class Simkl(QObject):
         elif k == "posters" and v:
             self._lib.startPosters()
 
-    def posterUrl(self, kind, title, year):
-        """Official poster for a show/movie: a title picked by hand wins, else an exact title match."""
+    def posterUrl(self, kind, title, year, identity=None):
+        """Poster from exact selected ID when available; never guess on a rematch."""
+        if identity is not None:
+            from .posters import exact_identity
+            selected = exact_identity(identity)
+            if selected is None:
+                raise SimklError("Invalid selected poster identity", "schema")
+            k, sid, selected_year = selected
+            cid = self._cid()
+            if not cid:
+                raise SimklError("Simkl poster access is unavailable")
+            # The exact endpoint cannot fall through to a similarly named
+            # show in another category. Verify the response before using art.
+            r = _request("GET", f"/{k}/{sid}", cid, self._token(),
+                         params={"extended": "full"}, timeout=20)
+            supported = {"tv": ("show", "tv"), "anime": ("anime",), "movies": ("movie", "movies")}
+            ids = r.get("ids") if isinstance(r, dict) else None
+            found = [_catalog_int(ids[n]) for n in ("simkl", "simkl_id") if n in ids] if isinstance(ids, dict) else []
+            got_type = r.get("type") if isinstance(r, dict) else None
+            got_year = _catalog_int(r.get("year"), 9999) if isinstance(r, dict) else 0
+            if (not found or any(n != sid for n in found) or
+                    (got_type and got_type not in supported[k]) or
+                    (selected_year and got_year and got_year != selected_year)):
+                raise SimklError("Wrong or invalid selected Simkl poster response", "schema")
+            return _catalog_poster(r.get("poster")) or None
+
         if not self._connected():
             return None
         norm = lambda t: re.sub(r"[^a-z0-9]+", "", (t or "").lower())
-        pick = (self._st.get("simklPicks") or {}).get(title)
-        want_id = (pick or {}).get("ids", {}).get("simkl_id") or (pick or {}).get("ids", {}).get("simkl")
-        kinds = (kind,) if kind == "movie" else ((kind, "anime" if kind == "tv" else "tv"))
+        # Old title-only manual picks cannot identify one of two works with
+        # the same title; only the scoped identity above may choose artwork.
+        kinds = (kind,) if kind == "movie" else (kind, "anime" if kind == "tv" else "tv")
         for k in kinds:
-            q = pick["title"] if pick else title
-            rs = _request("GET", "/search/" + k, self._cid(), self._token(), params={"q": q, "limit": 10})
+            rs = _request("GET", "/search/" + k, self._cid(), self._token(), params={"q": title, "limit": 10})
             for r in rs if isinstance(rs, list) else []:
-                ids = r.get("ids") or {}
-                if want_id:
-                    if (ids.get("simkl_id") or ids.get("simkl")) != want_id:
-                        continue
-                elif norm(r.get("title")) != norm(title):
+                if norm(r.get("title")) != norm(title):
                     continue
-                elif year and r.get("year") and abs(int(r["year"]) - int(year)) > 1:
+                if year and r.get("year") and abs(int(r["year"]) - int(year)) > 1:
                     continue
                 if r.get("poster"):
                     return f"https://simkl.in/posters/{r['poster']}_m.jpg"
@@ -546,16 +565,39 @@ class Simkl(QObject):
         if rename_pending(self._lib, path):
             return None
         it = self._lib.item(path)
-        key = it.get("show") if it["kind"] in ("episode", "special") else it.get("title")
-        pick = (self._st.get("simklPicks") or {}).get(key or "")
-        if not pick:
+        exact = getattr(self._lib, "providerIdentity", lambda p: None)(path)
+        if exact:
+            kind, sid, title, year = exact.get("kind"), _catalog_int(exact.get("id")), exact.get("title"), exact.get("year")
+        else:
+            # Older title-only picks may be reused only for a unique local
+            # cohort and an independently typed, stable provider ID.
+            legacy = getattr(self._lib, "legacyProviderPick", lambda p, picks: None)(
+                path, self._st.get("simklPicks") or {})
+            if not isinstance(legacy, dict):
+                return None
+            ids = legacy.get("ids") or {}
+            sid = _catalog_int(ids.get("simkl") or ids.get("simkl_id"))
+            if any(_catalog_int(ids[k]) != sid for k in ("simkl", "simkl_id") if k in ids and ids[k]):
+                return None
+            kind, title, year = legacy.get("catalog_kind"), legacy.get("title"), legacy.get("release_year") or legacy.get("year")
+            if kind not in ("tv", "anime", "movies"):
+                matches = [r for r in getattr(self, "remote", None) or [] if
+                           _catalog_int((r.get("ids") or {}).get("simkl") or (r.get("ids") or {}).get("simkl_id")) == sid]
+                typed = {r.get("kind") for r in matches}
+                if len(typed) == 1:
+                    kind = typed.pop()
+                    year = _catalog_int(matches[0].get("year"), 9999) or year
+        if kind not in ("tv", "anime", "movies") or not sid or not title:
             return None
-        if pick["kind"] == "movie":
-            return {"type": "movie", "movie": {"title": pick["title"], "ids": pick["ids"]}, "_goodmpv_match": "manual"}
+        chosen = {"title": title, "ids": {"simkl": sid, "simkl_id": sid},
+                  "year": _catalog_int(year, 9999), "catalog_kind": kind}
+        common = {"_goodmpv_match": "manual", "catalog_kind": kind}
+        if kind == "movies":
+            return dict(common, type="movie", movie=chosen) if it["kind"] == "movie" else None
         if it["kind"] != "episode":
             return None
-        return {"type": "episode", "show": {"title": pick["title"], "ids": pick["ids"]},
-                "episode": {"season": it["season"], "episode": it["episode"]}, "_goodmpv_match": "manual"}
+        return dict(common, type="episode", show=chosen,
+                    episode={"season": it["season"], "episode": it["episode"]})
 
     def _identify(self, path, call=None):
         """What is this file on Simkl? A picked title wins, else Simkl's /search/file."""
@@ -635,7 +677,15 @@ class Simkl(QObject):
     @Slot(str, result=str)
     def matchFor(self, path):
         """'Title (year)' Simkl matched for this file, '' while unknown or with no match. Looks it up once."""
-        if not path or rename_pending(self._lib, path) or not self._connected():
+        if not path or rename_pending(self._lib, path):
+            return ""
+        explicit = getattr(self._lib, "providerIdentity", lambda p: None)(path)
+        if explicit:
+            picked = self._picked(path)
+            if picked:
+                self._matches[path] = picked
+            return explicit.get("title", "") + (f" ({explicit['year']})" if explicit.get("year") else "")
+        if not self._connected():
             return ""
         if path not in self._matches:
             picked = self._picked(path)
@@ -648,6 +698,11 @@ class Simkl(QObject):
                     if rename_pending(self._lib, p):
                         self._asked.discard(p)
                         self._matches.pop(p, None)
+                        return
+                    chosen = self._picked(p)
+                    if chosen:
+                        self._matches[p] = chosen
+                        self._refreshCur()
                         return
                     if isinstance(res, SimklError):
                         if "recognise" in str(res) or "not the episode" in str(res):
@@ -672,6 +727,8 @@ class Simkl(QObject):
     @Slot(str)
     def setContext(self, path):
         self._ctx = path or ""
+        self._searchGeneration = getattr(self, "_searchGeneration", 0) + 1
+        self._searching = False
         self._results = []
         self._bump()
 
@@ -688,11 +745,18 @@ class Simkl(QObject):
             self._curTitle, self._curCode = d.get("title", ""), d.get("code", "")
         else:
             self._curTitle = self._curCode = ""
-        self._results = []
+        if not self._ctx:
+            self._searchGeneration = getattr(self, "_searchGeneration", 0) + 1
+            self._searching = False
+            self._results = []
         self._identifyCur()
 
     def _identifyCur(self):
         path = self._cur
+        if path and getattr(self._lib, "providerIdentity", lambda p: None)(path):
+            picked = self._picked(path)
+            if picked:
+                self._matches[path] = picked
         if path and not rename_pending(self._lib, path) and self._connected() and path not in self._matches:
             picked = self._picked(path)
             if picked:
@@ -704,6 +768,11 @@ class Simkl(QObject):
                 def done(res, p=path):
                     if rename_pending(self._lib, p):
                         self._matches.pop(p, None)
+                        self._refreshCur()
+                        return
+                    chosen = self._picked(p)
+                    if chosen:
+                        self._matches[p] = chosen
                         self._refreshCur()
                         return
                     if isinstance(res, SimklError):
@@ -801,28 +870,58 @@ class Simkl(QObject):
             self._refreshCur()
 
     def find(self, text, cat):
-        """Search Simkl (worker thread). Raises SimklError when nothing could be asked."""
-        kind = {"anime": "anime", "movie": "movie"}.get(cat, "tv")
-        out, err = [], None
-        for k in (kind,) if kind == "movie" else (kind, "anime" if kind == "tv" else "tv"):
-            try:
-                rs = _request("GET", "/search/" + k, self._cid(), self._token(), params={"q": text, "limit": 8})
-            except SimklError as e:
-                err = e
-                continue
-            out += [{"title": r.get("title", "?"), "year": str(r.get("year") or "") + (" · anime" if k == "anime" and kind != "anime" else ""),
-                     "kind": "movie" if kind == "movie" else "show", "ids": r["ids"]} for r in (rs if isinstance(rs, list) else []) if isinstance(r, dict) and r.get("ids")]
-        if not out and err is not None:
-            raise err
-        return out[:12]
+        """Typed public catalog search: local TV classification must not hide anime."""
+        cid, token = self._cid(), self._token()
+        try:
+            rows = search_catalog(cid, "", text)
+        except SimklError as exc:
+            if exc.code != "user_token_required" or not token:
+                raise
+            rows = search_catalog(cid, token, text)
+        kinds = {"movies"} if cat == "movie" else {"tv", "anime"}
+        labels = {"tv": "TV", "anime": "Anime", "movies": "Movie"}
+        return [{"title": r["title"], "release_year": r["year"], "year": " · ".join(
+                    x for x in (str(r["year"] or ""), labels[r["kind"]]) if x),
+                 "source": "Simkl", "kind": "movie" if r["kind"] == "movies" else "show",
+                 "catalog_kind": r["kind"], "sid": r["sid"], "ids": r["ids"]}
+                for r in rows if r["kind"] in kinds][:16]
 
     def choose(self, path, result):
-        """A title picked by hand for this file's show or movie."""
-        if rename_pending(self._lib, path):
-            return
-        self._ctx, self._results = path, [result]
-        self.pick(0)
-        self._ctx = ""
+        """Persist an explicit, typed selection for this exact local cohort."""
+        if not path or rename_pending(self._lib, path) or not isinstance(result, dict):
+            return False
+        kind, title = result.get("catalog_kind"), _catalog_text(result.get("title"))
+        ids = result.get("ids")
+        if kind not in ("tv", "anime", "movies") or not title or not isinstance(ids, dict):
+            return False
+        present = [ids[k] for k in ("simkl_id", "simkl") if k in ids and ids[k] not in (None, "")]
+        stable = [_catalog_int(v) for v in present]
+        if not stable or not stable[0] or any(v != stable[0] for v in stable):
+            return False
+        sid = stable[0]
+        if result.get("sid") is not None and _catalog_int(result["sid"]) != sid:
+            return False
+        year = _catalog_int(result.get("release_year"), 9999)
+        setter = getattr(self._lib, "setProviderIdentity", None)
+        if not callable(setter):
+            return False
+        affected = setter(path, kind, sid, title, year)
+        if not affected:
+            return False
+        selected = {os.path.normcase(os.path.abspath(p)) for p in (*affected, path)}
+        for p in set(self._matches) | self._asked:
+            if os.path.normcase(os.path.abspath(p)) in selected:
+                self._matches.pop(p, None)
+                self._asked.discard(p)
+        for p in affected:
+            chosen = self._picked(p)
+            if chosen:
+                self._matches[p] = chosen
+        # A local metadata correction must not mark anything watched, change
+        # either provider's remote list, or re-send old watch history.
+        _log("simkl", f"Local manual match saved: {kind}; {len(affected)} files updated.")
+        self._refreshCur()
+        return True
 
     @Slot(str)
     def search(self, text):
@@ -833,69 +932,38 @@ class Simkl(QObject):
         if rename_pending(self._lib, ctx):
             return
         cat = self._lib.describe(ctx).get("category", "tv") if ctx else "tv"
-        kind = {"anime": "anime", "movie": "movie"}.get(cat, "tv")
+        self._searchGeneration = getattr(self, "_searchGeneration", 0) + 1
+        mine = self._searchGeneration
         self._searching, self._results, self._searchErr = True, [], ""
         self._bump()
-        cid, tok = self._cid(), self._token()
-        kinds = (kind,) if kind == "movie" else ((kind, "anime" if kind == "tv" else "tv"))
-
-        def work():
-            found, err = [], None
-            for k in kinds:
-                try:
-                    rs = _request("GET", "/search/" + k, cid, tok, params={"q": text, "limit": 8})
-                except SimklError as e:
-                    err = e
-                    continue
-                for r in rs if isinstance(rs, list) else []:
-                    if isinstance(r, dict) and r.get("ids"):
-                        found.append((k, r))
-            if not found and err is not None:
-                raise err
-            return found
-
         def done(res):
+            if mine != self._searchGeneration or ctx != (self._ctx or self._cur):
+                return
             self._searching = False
             if rename_pending(self._lib, ctx):
                 self._results = []
                 self._bump()
                 return
-            out = []
             if isinstance(res, Exception):
                 self._searchErr = str(res)
+                self._results = []
             else:
-                for k, r in res[:12]:
-                    out.append({"title": r.get("title", "?"),
-                                "year": str(r.get("year") or "") + (" · anime" if k == "anime" and kind != "anime" else ""),
-                                "kind": "movie" if kind == "movie" else "show", "ids": r["ids"],
-                                "catalog_kind": "movies" if k == "movie" else k})
-            self._results = out
+                self._results = res
             self._bump()
-        self._bg(work, done)
+        self._bg(lambda: self.find(text, cat), done)
 
-    @Slot(int)
+    @Slot(int, result=bool)
     def pick(self, index):
         """Use search result `index` for this show/movie from now on."""
         ctx = self._ctx or self._cur
         if not (0 <= index < len(self._results)) or not ctx or rename_pending(self._lib, ctx):
-            return
-        r = self._results[index]
-        it = self._lib.item(ctx)
-        key = it.get("show") if it["kind"] in ("episode", "special") else it.get("title")
-        picks = dict(self._st.get("simklPicks") or {})
-        picks[key] = {"kind": r["kind"], "title": r["title"], "ids": r["ids"]}
-        if r.get("catalog_kind") in ("tv", "anime", "movies"):
-            picks[key]["catalog_kind"] = r["catalog_kind"]
-        self._st.set("simklPicks", picks)
-        self._st.save()
-        for p in [p for p in self._matches if self._lib.item(p).get("show" if r["kind"] == "show" else "title") == key]:
-            del self._matches[p]
-        self._asked.clear()
+            return False
+        if not self.choose(ctx, self._results[index]):
+            return False
+        self._searchGeneration = getattr(self, "_searchGeneration", 0) + 1
         self._results = []
-        self._identifyCur()
         self._bump()
-        if self._lib.isWatched(ctx):
-            self.markWatched(ctx)
+        return True
 
     def _historyBody(self, found):
         if found["type"] == "movie":
@@ -1059,8 +1127,45 @@ class Simkl(QObject):
         self._syncAt = at
         self._syncLine = f"Last synced {time.strftime('%H:%M', time.localtime(at))}{self._syncCounts}" if at else "Cached list"
         self.remote = everything       # for the show pages and "Coming up"
+        self._restoreLegacyIdentities()
         self.reconcileLocal()
         self.changed.emit()
+
+    def _restoreLegacyIdentities(self):
+        """Upgrade only unique old title-keyed picks whose exact ID is typed
+        by the already received account snapshot. Never guess using titles.
+        """
+        old = self._st.get("simklPicks") or {}
+        if not isinstance(old, dict) or not old or getattr(self, "_promotingLegacy", False):
+            return
+        legacy = getattr(self._lib, "legacyProviderPick", None)
+        identity = getattr(self._lib, "providerIdentity", None)
+        setter = getattr(self._lib, "setProviderIdentity", None)
+        if not all(callable(x) for x in (legacy, identity, setter)):
+            return
+        candidates = {str(k) for k, p in old.items() if isinstance(p, dict) and
+                      p.get("catalog_kind") not in ("tv", "anime", "movies")}
+        if not candidates:
+            return
+        self._promotingLegacy = True
+        try:
+            for path, item in list(getattr(self._lib, "_byPath", {}).items()):
+                if (item.get("show") or item.get("title")) not in candidates or identity(path):
+                    continue
+                if not legacy(path, old):
+                    continue
+                chosen = self._picked(path)
+                if not chosen:
+                    continue
+                detail = chosen.get("show") or chosen.get("movie") or {}
+                sid = (detail.get("ids") or {}).get("simkl")
+                kind = chosen.get("catalog_kind")
+                # _picked only accepts the exact ID in the remote typed
+                # snapshot for an untyped legacy record.
+                if setter(path, kind, sid, detail.get("title"), detail.get("year") or 0):
+                    _log("simkl", "Recovered an earlier exact manual match from a verified provider ID.")
+        finally:
+            self._promotingLegacy = False
 
     def reconcileLocal(self):
         """Use cached account history for newly found files, with no GET."""

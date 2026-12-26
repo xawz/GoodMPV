@@ -348,7 +348,12 @@ def main():
     from goodmpv import posters
     posters.configure_wiki_cache(settings.folder)
 
-    def poster_source(kind, title, year):
+    def poster_source(kind, title, year, identity=None):
+        if identity is not None:
+            # Respect the exact manually selected catalog item even if MAL
+            # or another title provider would return a similarly named work.
+            # Network/schema errors remain temporary failures, not misses.
+            return simkl.posterUrl(kind, title, year, identity=identity)
         if not posters.can_lookup(kind, title, year):
             return None
         # anime: MyAnimeList when it's connected, never Simkl then

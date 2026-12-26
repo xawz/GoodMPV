@@ -176,7 +176,8 @@ class DedupTests(unittest.TestCase):
     def test_provider_match_provenance_preserves_watch_payload(self):
         raw = {"type": "episode", "show": {"title": "Synthetic Show", "ids": {"simkl": 10}},
                "episode": {"season": 1, "episode": 2}}
-        obj = SimpleNamespace(_picked=lambda _: None, _byTitle=Mock(return_value=raw))
+        obj = SimpleNamespace(_lib=SimpleNamespace(isRenamePending=lambda _: False),
+                              _picked=lambda _: None, _byTitle=Mock(return_value=raw))
         matched = Simkl._identify(obj, "fixture.mkv", call=lambda *a: raw)
         self.assertEqual(matched["_goodmpv_match"], "file")
         self.assertNotIn("_goodmpv_match", raw)

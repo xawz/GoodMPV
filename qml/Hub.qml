@@ -50,11 +50,13 @@ Rectangle {
         // Result selection can change pages before a passive tap completes.
         // Leave the search query/open state intact, but release its typing focus.
         if (page !== "home" && searchHasFocus) releaseSearchFocus()
+        if (page !== "show" && typeof matchPop !== "undefined") matchPop.close()
         if (page !== "show" && typeof showInfo !== "undefined" && typeof showInfo.clearRatingLinks === "function") showInfo.clearRatingLinks()
     }
     property var cur: ({})
     property string curId: ""
     property bool myListDetail: false    // episode badges only on details opened from My list
+    property string rematchAnchor: ""
     property int seasonIdx: 0
     property string seasonLabel: ""
     // Simkl show info (signed-in users): details, next episode, progress, episodes not in your folder
@@ -69,7 +71,7 @@ Rectangle {
             if (typeof showInfo.clearRatingLinks === "function") showInfo.clearRatingLinks()
             return ({})
         }
-        return showInfo.forShow(cur.title || "", curId.split(":")[0], (cur.paths || [""])[0] || "")
+        return showInfo.forShow(cur.title || "", cur.category || curId.split(":")[0], (cur.paths || [""])[0] || "")
     }
     readonly property bool siOk: si.ok === true
     readonly property var seasonsAll: siOk ? showInfo.seasons(cur.seasons || [], si) : (cur.seasons || [])
@@ -274,7 +276,30 @@ Rectangle {
                                           title: card.title, poster: card.poster, catalog: cur.catalog === true })
         }
         if (!cur.id || !curId || String(cur.id) !== curId) return null
-        return Object.assign(route, { type: "local", id: curId })
+        return Object.assign(route, { type: "local", id: curId,
+            path: String((cur.resume || {}).path || (cur.paths || [""])[0] || "") })
+    }
+
+    function detailContainsPath(detail, path) {
+        if (!detail || !detail.id || !path) return false
+        var want = String(path).replace(/\\/g, "/").toLowerCase()
+        return (detail.paths || []).some(p => String(p).replace(/\\/g, "/").toLowerCase() === want)
+    }
+
+    function detailAtPath(path) {
+        if (!path || typeof library.detailForPath !== "function") return ({})
+        var detail = library.detailForPath(String(path))
+        return detailContainsPath(detail, path) ? detail : ({})
+    }
+
+    function localDetailRoute(id, path) {
+        var detail = id ? library.detail(String(id)) : ({})
+        if (path && !detailContainsPath(detail, path)) {
+            // The old ID can still refer to a different same-title show.
+            // Never follow that group when the stored file disagrees.
+            return detailAtPath(path)
+        }
+        return detail && detail.id ? detail : ({})
     }
 
     function restoreDetail(route) {
@@ -282,9 +307,10 @@ Rectangle {
         // Replay the original remote identity directly; a newly downloaded
         // title can be resolved on a fresh card click, not via a loose title
         // match that silently changes this history entry.
+        var local = route.type === "local" ? localDetailRoute(route.id, route.path || "") : ({})
         var opened = route.type === "remote"
             ? openRemoteDetail({ sid: route.sid, kind: route.kind, title: route.title, poster: route.poster, catalog: route.catalog === true }, route.fromMyList)
-            : route.type === "local" ? openShow(route.id, route.fromMyList) : false
+            : route.type === "local" && local.id ? openShow(local.id, route.fromMyList) : false
         if (!opened) { clearInvalidDetail(); return false }
         var idx = Number(route.seasonIdx)
         if (isFinite(idx) && idx >= 0) seasonIdx = Math.floor(idx)
@@ -300,14 +326,40 @@ Rectangle {
     function scrollHome(y) { if (page === "home") homeFlick.contentY = y; else showFlick.contentY = y }
     function refresh() {
         if (page === "show" && !cur.remote) {
-            var detail = library.detail(curId)
-            if (!detail || !detail.id || String(detail.id) !== curId) clearInvalidDetail()
-            else cur = detail
+            var anchorPath = rematchAnchor || (cur.resume || {}).path || (cur.paths || [""])[0] || ""
+            var detail = localDetailRoute(curId, anchorPath)
+            // An ordinary episode deletion may remove the resume target.
+            // Preserve the detail only if another original file still agrees.
+            if (!detail.id && !rematchAnchor) {
+                var oldPaths = cur.paths || []
+                for (var k = 0; k < oldPaths.length && !detail.id; k++)
+                    detail = localDetailRoute(curId, oldPaths[k])
+            }
+            if (!detail || !detail.id) { clearInvalidDetail(); return }
+            // A confirmed provider match may change the category and group ID.
+            // Stay on the same media and preserve the selected season.
+            var chosen = seasonLabel
+            curId = String(detail.id)
+            cur = detail
+            var seasons = seasonsAll || []
+            if (seasons.length) {
+                var idx = seasons.findIndex(s => s.label === chosen)
+                seasonIdx = idx >= 0 ? idx : Math.max(0, Math.min(seasons.length - 1, seasonIdx))
+                seasonLabel = seasons[seasonIdx].label
+            }
         }
     }
     Connections { target: library; function onChanged() { hub.refresh() } }
 
     function matches(t) { return query === "" || t.toLowerCase().indexOf(query.toLowerCase()) >= 0 }
+    function localCatalogBadge(card) {
+        var identity = card.providerIdentity || ({})
+        if (identity.id) {
+            // A same-name show can have a different release status.
+            return typeof showInfo.badgeForId === "function" ? showInfo.badgeForId(Number(identity.id)) : ""
+        }
+        return showInfo.badgeFor(card.title || "")
+    }
 
     // ------------------------------------------------------------------ header
     Rectangle {
@@ -795,7 +847,7 @@ Rectangle {
                 Text { id: newT; anchors.centerIn: parent; text: "NEW EPISODE"; color: "#1A1206"; font.pixelSize: 10; font.weight: Font.Bold; font.letterSpacing: 0.4 }
             }
             Rectangle {
-                readonly property string txt: { showInfo.rev; return po.card.badge || (po.card.kind === "show" ? showInfo.badgeFor(po.card.title || "") : "") }
+                readonly property string txt: { showInfo.rev; return po.card.badge || (po.card.kind === "show" ? hub.localCatalogBadge(po.card) : "") }
                 visible: po.card.isNew !== true && txt !== ""
                 x: 10; y: 10; height: 20; radius: 5; color: txt === "OUT NOW" ? hub.accent : "#B3000000"; width: edT.implicitWidth + 14
                 Text { id: edT; anchors.centerIn: parent; text: parent.txt; color: parent.txt === "OUT NOW" ? "#1A1206" : "#F2F2F4"; font.pixelSize: 10; font.weight: Font.Bold; font.letterSpacing: 0.4 }
@@ -871,7 +923,7 @@ Rectangle {
                 asynchronous: true; sourceSize.width: Math.ceil(140 * Screen.devicePixelRatio * hub.zk) }
             Art { anchors.fill: parent; visible: kc.local; card: kc.local ? kc.card : ({}); radius: 8; live: kc.live; reserveArBadge: kc.arEligible }
             Rectangle {
-                readonly property string txt: { showInfo.rev; return !kc.local ? "" : (kc.card.isNew ? "NEW EPISODE" : (kc.card.badge || (kc.card.kind === "show" ? showInfo.badgeFor(kc.card.title || "") : ""))) }
+                readonly property string txt: { showInfo.rev; return !kc.local ? "" : (kc.card.isNew ? "NEW EPISODE" : (kc.card.badge || (kc.card.kind === "show" ? hub.localCatalogBadge(kc.card) : ""))) }
                 readonly property bool hot: txt === "OUT NOW" || txt === "NEW EPISODE"
                 visible: txt !== ""
                 x: 7; y: 7; height: 20; radius: 5; color: hot ? hub.accent : "#B3000000"; width: lbT.implicitWidth + 12
@@ -1208,7 +1260,11 @@ Rectangle {
                                 }
                             }
                             MouseArea { id: comingUpMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: { var id = showInfo.libraryId(modelData.title); if (id) hub.openShow(id, false); else showInfo.openUrl(modelData.url) } }
+                                onClicked: {
+                                    var sid = Number(modelData.sid || 0)
+                                    var id = sid ? showInfo.localFor(sid, modelData.title) : showInfo.libraryId(modelData.title)
+                                    if (id) hub.openShow(id, false); else showInfo.openUrl(modelData.url)
+                                } }
                         }
                     }
                 }
@@ -1428,7 +1484,15 @@ Rectangle {
             for (var i = 0; i < eps.length; i++) if (eps[i].path && eps[i].simkl !== true && (eps[i].season || 0) > 0) return eps[i].path
             return firstPath
         }
-        readonly property string matchText: { tracker.rev; return matchPath !== "" ? tracker.matchFor(matchPath) : "" }
+        readonly property var exactMatch: !remote ? (hub.cur.providerIdentity || ({})) : ({})
+        // A manually selected Simkl catalog identity is metadata, not a
+        // scrobble-provider setting. MAL still owns anime when configured.
+        readonly property string matchService: exactMatch.id ? "Simkl" : service
+        readonly property string matchText: {
+            tracker.rev
+            if (exactMatch.id) return String(exactMatch.title || "") + (exactMatch.year ? " (" + exactMatch.year + ")" : "")
+            return matchPath !== "" ? tracker.matchFor(matchPath) : ""
+        }
         readonly property bool tracked: { tracker.rev; return tracker.tracks(firstPath) }
         readonly property bool unmatched: { tracker.rev; return matchPath !== "" && tracker.noMatch(matchPath) }
 
@@ -1458,7 +1522,7 @@ Rectangle {
                 spacing: 10
                 Flow {
                     width: parent.width; spacing: 10
-                    Text { text: (hub.cur.kindLabel || "").toUpperCase(); color: "#BFFFFFFF"; font.pixelSize: 12; font.weight: Font.DemiBold; font.letterSpacing: 1 }
+                    Text { objectName: "libraryShowKind"; text: (hub.cur.kindLabel || "").toUpperCase(); color: "#BFFFFFFF"; font.pixelSize: 12; font.weight: Font.DemiBold; font.letterSpacing: 1 }
                     Rectangle {
                         visible: hub.siOk && (hub.si.badge || "") !== ""
                         height: 20; radius: 10; width: stRow.implicitWidth + 16
@@ -1473,7 +1537,7 @@ Rectangle {
                         Text { id: ndT; anchors.centerIn: parent; text: hub.cur.catalog === true ? "SIMKL CATALOG" : "NOT ON YOUR DRIVE"; color: "#D8D8DE"; font.pixelSize: 11; font.weight: Font.Bold; font.letterSpacing: 0.4 }
                     }
                 }
-                Text { width: parent.width; text: hub.cur.title || ""; color: hub.text1; font.pixelSize: 40; font.weight: Font.Bold; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight; lineHeight: 1.05 }
+                Text { objectName: "libraryShowTitle"; width: parent.width; text: hub.cur.title || ""; color: hub.text1; font.pixelSize: 40; font.weight: Font.Bold; wrapMode: Text.WordWrap; maximumLineCount: 2; elide: Text.ElideRight; lineHeight: 1.05 }
                 Text {
                     width: parent.width
                     text: hub.siOk && hub.si.line ? hub.si.line : (showFlick.remote ? (hub.si.error || (hub.si.loading ? "Loading from " + showFlick.service + "." : "")) : (hub.cur.summary || ""))
@@ -1606,10 +1670,10 @@ Rectangle {
                     spacing: 6
                     Image { source: showFlick.matchText !== "" ? "icons/simkl_watched.svg" : "icons/simkl_none.svg"; width: 14; height: 14; sourceSize: Qt.size(Math.ceil(14 * hub.zk), Math.ceil(14 * hub.zk)); anchors.verticalCenter: parent.verticalCenter }
                     Text { anchors.verticalCenter: parent.verticalCenter; color: "#BFFFFFFF"; font.pixelSize: 13
-                        text: showFlick.matchText !== "" ? "Matched on " + showFlick.service + " as " + showFlick.matchText : "No match on " + showFlick.service }
-                    Text { anchors.verticalCenter: parent.verticalCenter; leftPadding: 4; text: showFlick.matchText !== "" ? "Wrong match?" : "Pick the right title"; color: "#FFFFFF"; font.pixelSize: 13; font.underline: true
-                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                            onClicked: { tracker.setContext(showFlick.matchPath); matchField.text = hub.cur.title; tracker.search(hub.cur.title); matchPop.open() } } }
+                        text: showFlick.matchText !== "" ? "Matched on " + showFlick.matchService + " as " + showFlick.matchText : "No match on " + showFlick.matchService }
+                    Text { id: matchLink; anchors.verticalCenter: parent.verticalCenter; leftPadding: 4; text: showFlick.matchText !== "" ? "Wrong match?" : "Pick the right title"; color: "#FFFFFF"; font.pixelSize: 13; font.underline: true
+                        MouseArea { objectName: "libraryMatchOpen"; anchors.fill: parent; cursorShape: Qt.PointingHandCursor
+                            onClicked: hub.openMatch(showFlick.matchPath, matchLink) } }
                 }
                 Item { width: 1; height: 8 }
                 WrapFlow {
@@ -1672,7 +1736,7 @@ Rectangle {
                         visible: !showFlick.isMovie && hub.si.movie !== true
                         width: Math.min(parent.width, naturalWidth); height: implicitHeight
                         spacing: 10
-                        readonly property bool anime: hub.siOk ? hub.si.anime === true : hub.curId.indexOf("anime:") === 0
+                        readonly property bool anime: !showFlick.remote && hub.cur.category ? hub.cur.category === "anime" : (hub.siOk ? hub.si.anime === true : hub.curId.indexOf("anime:") === 0)
                         readonly property int season: { var s = listCol.season; return s && s.eps && s.eps.length ? (s.eps[0].season || 0) : 0 }
                         // names on the MyAnimeList button only when they fit
                         readonly property bool wide: parent.width >= (anime ? 470 : 320)
@@ -1912,7 +1976,7 @@ Rectangle {
                         Component.onCompleted: cancelWatchedLookup()
                         opacity: sk && modelData.future && !modelData.soon ? 0.6 : 1
                         // not on your drive, already out, not watched yet: pointing at it offers "Mark as watched"
-                        readonly property bool canMark: sk && !modelData.watched && modelData.future !== true && ((hub.si.sid || 0) > 0 ? simkl.connected : (hub.si.sid || 0) < 0)
+                        readonly property bool canMark: sk && hub.si.remoteWatchEnabled !== false && !modelData.watched && modelData.future !== true && ((hub.si.sid || 0) > 0 ? simkl.connected : (hub.si.sid || 0) < 0)
                         MouseArea { id: rowM; anchors.fill: parent; hoverEnabled: true; cursorShape: parent.sk ? Qt.ArrowCursor : Qt.PointingHandCursor
                             onClicked: if (!parent.sk) hub.play(modelData.path, showFlick.isMovie ? [modelData.path] : hub.cur.paths) }
                         Rectangle {
@@ -1978,12 +2042,14 @@ Rectangle {
                                             font.weight: uwM.containsMouse ? Font.DemiBold : Font.Normal; anchors.verticalCenter: parent.verticalCenter }
                                     }
                                     MouseArea {
-                                        id: uwM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        id: uwM; anchors.fill: parent; hoverEnabled: enabled; cursorShape: Qt.PointingHandCursor
+                                        enabled: modelData.simkl !== true || hub.si.remoteWatchEnabled !== false
                                         onClicked: {
+                                            if (modelData.simkl === true && hub.si.remoteWatchEnabled === false) return
                                             var sid = hub.si.sid || 0
                                             var sks = modelData.skSeason !== undefined ? modelData.skSeason : modelData.season    // Simkl's numbering
                                             if (modelData.simkl === true) showInfo.unwatchEpisode(sid, sks, modelData.episode)
-                                            else { tracker.unwatchPath(modelData.path); if (sid) showInfo.forgetSeen(sid, sks, modelData.episode) }
+                                            else { tracker.unwatchPath(modelData.path); if (sid && hub.si.remoteWatchEnabled !== false) showInfo.forgetSeen(sid, sks, modelData.episode) }
                                             hub.toast((hub.cur.title || "") + " · " + (modelData.code || "") + " marked as not watched")
                                         }
                                     }
@@ -2010,7 +2076,9 @@ Rectangle {
                                     }
                                     MouseArea {
                                         id: mwM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        enabled: hub.si.remoteWatchEnabled !== false
                                         onClicked: {
+                                            if (hub.si.remoteWatchEnabled === false) return
                                             showInfo.watchEpisode(hub.si.sid || 0, modelData.skSeason !== undefined ? modelData.skSeason : modelData.season, modelData.episode)
                                             hub.toast((hub.cur.title || "") + " · " + (modelData.code || "") + " marked as watched")
                                         }
@@ -2128,36 +2196,112 @@ Rectangle {
         }
     }
 
-    // ------------------------------------------------------------------ wrong Simkl match
+    // ------------------------------------------------------------------ explicit title rematch
+    function openMatch(path, anchor) {
+        if (!path) return
+        matchPop.contextPath = String(path)
+        tracker.setContext(path)
+        matchField.text = hub.cur.title || ""
+        var point = anchor.mapToItem(hub, 0, anchor.height + 8)
+        matchPop.x = Math.max(10, Math.min(hub.width - matchPop.width - 10, point.x))
+        matchPop.y = Math.max(10, Math.min(hub.height - matchPop.height - 10, point.y))
+        matchPop.open()
+        tracker.search(matchField.text)
+        matchField.forceActiveFocus()
+    }
+    function pickMatch(index) {
+        rematchAnchor = matchPop.contextPath
+        var accepted = tracker.pick(index)
+        if (accepted !== false) {
+            refresh()
+            matchPop.close()
+        }
+        rematchAnchor = ""
+    }
+    function matchResultMeta(r) {
+        var provider = r.mal ? "MyAnimeList" : "Simkl"
+        var kind = r.catalog_kind === "anime" ? "Anime" :
+                   r.catalog_kind === "tv" || r.catalog_kind === "show" ? "TV show" :
+                   r.catalog_kind === "movie" || r.catalog_kind === "movies" ? "Movie" : ""
+        var yr = String(r.release_year || r.year || "")
+        if (kind && r.release_year) yr = yr + " · " + kind
+        return yr.indexOf(provider) >= 0 ? yr : [yr, provider].filter(t => t).join(" · ")
+    }
     Popup {
         id: matchPop
+        objectName: "libraryMatchPopup"
+        property string contextPath: ""
         parent: hub
-        x: 32 + 150 + 28; y: top.height + band.height - 40
-        width: 340; padding: 10
+        width: Math.min(420, hub.width - 20)
+        padding: 12
+        focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         onClosed: tracker.setContext("")
+        // Search replies can make the list taller after opening. Keep it on screen.
+        onHeightChanged: if (visible) y = Math.max(10, Math.min(y, hub.height - height - 10))
         background: Rectangle { color: "#1E1E24"; radius: 12; border.color: "#34343C" }
         contentItem: Column {
-            spacing: 6
-            Text { text: "PICK THE RIGHT TITLE"; color: "#A8A8A8"; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6; leftPadding: 2 }
-            TextField {
-                id: matchField
-                width: 320; height: 32
-                placeholderText: "Search " + showFlick.service; placeholderTextColor: "#5E5E66"
-                color: hub.text1; font.pixelSize: 13; selectByMouse: true; leftPadding: 10
-                background: Rectangle { radius: 8; color: "#17171C"; border.color: matchField.activeFocus ? hub.accent : "#2E2E36" }
-                onAccepted: tracker.search(text)
+            spacing: 8
+            Text {
+                text: "PICK THE RIGHT TITLE"; color: "#A8A8A8"; font.pixelSize: 11; font.weight: Font.DemiBold; font.letterSpacing: 0.6; leftPadding: 2
             }
-            Text { visible: tracker.searching; text: "Searching…"; color: hub.text2; font.pixelSize: 12; leftPadding: 4 }
-            Text { visible: !tracker.searching && tracker.results.length === 0; text: tracker.searchError !== "" ? tracker.searchError : "No results. Try another spelling."; wrapMode: Text.WordWrap; width: parent.width; color: hub.text2; font.pixelSize: 12; leftPadding: 4 }
-            Repeater {
+            Row {
+                width: parent.width; spacing: 6
+                TextField {
+                    id: matchField
+                    objectName: "libraryMatchField"
+                    width: parent.width - matchSearch.width - parent.spacing; height: 34
+                    placeholderText: "Search title"; placeholderTextColor: "#5E5E66"
+                    color: hub.text1; font.pixelSize: 13; selectByMouse: true; leftPadding: 10
+                    background: Rectangle { radius: 8; color: "#17171C"; border.color: matchField.activeFocus ? hub.accent : "#2E2E36" }
+                    onTextEdited: if (tracker.searching || tracker.results.length) tracker.setContext(matchPop.contextPath)
+                    onAccepted: tracker.search(text)
+                }
+                Button {
+                    id: matchSearch
+                    objectName: "libraryMatchSearch"
+                    text: "Search"; height: 34; leftPadding: 12; rightPadding: 12
+                    enabled: matchField.text.trim() !== ""
+                    onClicked: tracker.search(matchField.text)
+                    contentItem: Text { text: matchSearch.text; color: "#17171C"; font.pixelSize: 13; font.weight: Font.DemiBold; verticalAlignment: Text.AlignVCenter }
+                    background: Rectangle { radius: 8; color: matchSearch.enabled ? hub.accent : "#686872" }
+                }
+            }
+            Text {
+                objectName: "libraryMatchStatus"
+                visible: tracker.searching || tracker.results.length === 0
+                text: tracker.searching ? "Searching..." :
+                      tracker.searchError !== "" ? tracker.searchError : "No results. Try another spelling, then Search."
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap; width: parent.width; color: hub.text2; font.pixelSize: 12; leftPadding: 4
+            }
+            ListView {
+                id: matchResults
+                objectName: "libraryMatchResults"
+                visible: count > 0
+                width: parent.width
+                height: visible ? Math.max(0, Math.min(318, hub.height - 150, count * 49)) : 0
                 model: tracker.results
-                Rectangle {
-                    width: 320; height: 34; radius: 6; color: mrM.containsMouse ? "#14FFFFFF" : "transparent"
-                    Text { x: 10; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 20; elide: Text.ElideRight; textFormat: Text.StyledText
-                        text: modelData.title + "  <font color='#8E8E98'>" + modelData.year + "</font>"; color: hub.text1; font.pixelSize: 13 }
-                    MouseArea { id: mrM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: { tracker.pick(index); matchPop.close() } }
+                spacing: 3; clip: true; boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar {}
+                delegate: Rectangle {
+                    id: matchRow
+                    required property var modelData
+                    required property int index
+                    width: matchResults.width - 6; height: 46; radius: 7
+                    color: mrM.containsMouse ? "#2D2D36" : "transparent"
+                    Column {
+                        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 10; rightMargin: 10 }
+                        spacing: 3
+                        Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: matchRow.modelData.title || ""; color: hub.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
+                        Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: hub.matchResultMeta(matchRow.modelData); color: hub.text2; font.pixelSize: 12 }
+                    }
+                    MouseArea {
+                        id: mrM
+                        objectName: "libraryMatchRow-" + matchRow.index
+                        anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: hub.pickMatch(matchRow.index)
+                    }
                 }
             }
         }

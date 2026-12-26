@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.9", "date": "2026-12-27", "items": [
+  "Fixed manual Simkl matching for same-name movies, TV shows and anime. The selected exact provider identity updates the Library category, year, title details and artwork, survives a rescan or restart, and leaves your configured watch-tracking provider unchanged. The title picker can be searched again without losing the selected local media."
+ ]},
  {"version": "1.2.8", "date": "2026-12-26", "items": [
   "Rescan & Rename recognizes more episode filename patterns, including 1, 01, (1), (01), A (1), A01, E01, Ep 01 and Episode 1. Consistent numbered sequences wait for identification instead of being mistaken for unrelated movies. Legitimate movie titles remain supported and letter-only files are never numbered by guesswork."
  ]},

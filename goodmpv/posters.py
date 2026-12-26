@@ -184,6 +184,28 @@ def wikipedia(title, year):
     return None
 
 
+def exact_identity(value):
+    """Validated immutable Simkl poster identity for a selected catalog result.
+
+    Keep identifier and media kind (and known release year) separate from
+    display titles: unrelated works can have the same title.
+    """
+    if not isinstance(value, dict) or value.get("kind") not in ("tv", "anime", "movies"):
+        return None
+    sid = value.get("id")
+    if isinstance(sid, bool) or not isinstance(sid, (str, int)) or not re.fullmatch(r"[0-9]{1,10}", str(sid)):
+        return None
+    sid = int(sid)
+    if not 0 < sid <= 2147483647:
+        return None
+    year = value.get("year")
+    if isinstance(year, bool) or not isinstance(year, (int, str)) or not re.fullmatch(r"[0-9]{1,4}", str(year)):
+        year = 0
+    else:
+        year = int(year)
+    return value["kind"], sid, year
+
+
 def poster_url(kind, title, year):
     """kind: 'tv', 'anime' or 'movie'."""
     if not can_lookup(kind, title, year):

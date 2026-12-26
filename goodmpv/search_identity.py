@@ -116,6 +116,15 @@ def _group_identity(entry, title_counts, id_counts, picks, matches, account_rows
     if id_counts[item_id] != 1:
         return None
 
+    # Explicit local group choices are authoritative, not title-keyed
+    # legacy picks. Never let another remake hide this group's exact result.
+    selected = _dict(row.get("providerIdentity"))
+    if selected:
+        sid, actual = _sid(selected.get("id")), _typed(selected.get("kind"))
+        if not sid or actual != kind:
+            return None
+        return (sid, actual), _year(selected.get("year"))
+
     candidates = set()
     # Old manual picks are keyed by title only, not by local movie year. A
     # same-title remake or category conflict makes that pick ambiguous.

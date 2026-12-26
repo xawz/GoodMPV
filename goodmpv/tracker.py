@@ -80,11 +80,18 @@ class Tracker(QObject):
     def matchFor(self, path):
         if rename_pending(self._lib, path):
             return ""
+        exact = getattr(self._lib, "providerIdentity", lambda p: None)(path)
+        if exact:
+            # Local metadata choice is independent of the account which
+            # normally tracks anime when both accounts are connected.
+            return exact.get("title", "") + (f" ({exact['year']})" if exact.get("year") else "")
         return self._mal.titleOf(path) if self.ownsMal(path) else self._sk.matchFor(path)
 
     @Slot(str, result=bool)
     def noMatch(self, path):
         if rename_pending(self._lib, path):
+            return False
+        if getattr(self._lib, "providerIdentity", lambda p: None)(path):
             return False
         if self.ownsMal(path):
             return self._lib.item(path)["kind"] != "special" and self._mal.look(path) is None
@@ -110,7 +117,11 @@ class Tracker(QObject):
             self._cur = path
             d = self._lib.describe(path) if path else {}
             self._curTitle, self._curCode = d.get("title", ""), d.get("code", "")
-            self._results = []
+            # A Library detail picker belongs to its explicitly selected
+            # path, not to a background playback context change.
+            if not self._ctx:
+                self._ask += 1
+                self._results, self._err, self._searching = [], "", False
             self._owned = None
         self._route()
 
@@ -232,7 +243,9 @@ class Tracker(QObject):
         if not text or not ctx or rename_pending(self._lib, ctx):
             return
         film = self._lib.item(ctx)["kind"] == "movie"
-        sk = bool(self._sk.property("connected")) and (film or not self.ownsMal(ctx))
+        # The user is correcting a match, not merely following automatic
+        # tracker ownership. Always offer the connected Simkl catalog.
+        sk = bool(self._sk.property("connected"))
         mal = self._mal.property("active") and (film or self.ownsMal(ctx))
         own = self.ownsMal(ctx)
         self._ask += 1
@@ -252,7 +265,9 @@ class Tracker(QObject):
                         bits = [str((m.get("startDate") or {}).get("year") or ""), kind, f"{m['episodes']} eps" if m.get("episodes") and m["episodes"] > 1 else ""]
                         name = t.get("romaji") or t.get("english") or text
                         out.append({"title": t.get("english") or name, "name": name, "mal": m["idMal"],
-                                    "year": " · ".join(b for b in bits + (["MyAnimeList"] if sk else []) if b)})
+                                    "source": "MyAnimeList", "catalog_kind": "anime",
+                                    "release_year": (m.get("startDate") or {}).get("year") or 0,
+                                    "year": " · ".join(b for b in bits if b)})
                 except Exception as e:
                     err = e
             if sk:
@@ -266,7 +281,8 @@ class Tracker(QObject):
             return out
 
         def done(res):
-            if mine != self._ask:                                # an older search, or the box was closed
+            if mine != self._ask or ctx != (self._ctx or self._cur):
+                # An older search, a closed picker, or another context.
                 return
             self._searching = False
             if rename_pending(self._lib, ctx):
@@ -293,31 +309,30 @@ class Tracker(QObject):
     searching = Property(bool, lambda s: s._searching, notify=curChanged)
     searchError = Property(str, lambda s: s._err, notify=curChanged)
 
-    @Slot(int)
+    @Slot(int, result=bool)
     def pick(self, index):
         """Use search result `index` for this file's show (for MyAnimeList: this season of it) from now on."""
         ctx = self._ctx or self._cur
         if not ctx or rename_pending(self._lib, ctx) or not 0 <= index < len(self._results):
-            return
+            return False
         r = self._results[index]
-        self._results = []
-        it = self._lib.item(ctx)
         if r.get("mal"):
+            self._results = []
+            self._ask += 1
             self._mal.pick(ctx, r["name"], r["mal"])
             self._owned = None
             self._route()
-            # episodes of this season you had already watched were never sent: they go now, the last one first
-            same = [p for p, x in self._lib._byPath.items() if x["kind"] == it["kind"] and self._lib.isWatched(p) and
-                    ((x.get("show"), x.get("season")) == (it.get("show"), it.get("season")) if it["kind"] == "episode" else p == ctx)]
-            for p in sorted(same, key=lambda p: -(self._lib.item(p).get("episode") or 0)):
-                self.markWatched(p)
-            return
-        if it["kind"] == "movie" and self._mal.property("active"):
-            self._mal.pick(ctx, r["title"], 0)                   # not anime after all
+            return True
+        if not self._sk.choose(ctx, r):
+            self._err = "Could not save this exact match. Search again."
+            self._bump()
+            return False
+        self._results, self._err, self._searching = [], "", False
+        self._ask += 1
         self._owned = None
         self._route()
-        self._sk.choose(ctx, r)
         self._bump()
+        return True
 
 
 def _libKey(title):
