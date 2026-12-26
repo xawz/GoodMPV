@@ -368,6 +368,7 @@ def main():
     library.posterSource = poster_source
     together = Syncplay(settings)
     subs = Subtitles(settings, library)
+    library.renameMediaBusy = subs.renameBusy
     # Preserve the original local application's Anime4K presets and per-show
     # overrides; classification uses the same Library/MAL anime identity.
     from goodmpv.anime4k import Anime4K

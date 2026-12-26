@@ -21,6 +21,29 @@ Signing in is not required for catalog browsing, but it is for account actions.
 The Library checks your folder on startup and keeps account lists current with
 rate-limited background checks. Unavailable drives retain the cached Library.
 
+Rescan & Rename (Library) can identify episodes named 0 (1), 0 (10), S01 (1)
+and similar numbered placeholders. Choose the exact folder, enter the show
+title and season, review each original/new filename and confirm. The episode
+number and original extension stay unchanged; matching subtitle files keep their
+language suffixes. Already named or unrelated files are not renamed. Conflicts
+and changed files stop the operation rather than overwriting anything. Safe
+batch rename supports local Windows NTFS media and profile folders, one season
+folder at a time; network shares and linked folders are not supported.
+Undo last rename is available for the last successful rename in the current
+session, provided files and original names are still safe to restore.
+
+If an interruption reports a recovery transaction ID, or leaves a
+.goodmpv-rename-*.tmp file, stop applications/downloads touching that folder.
+Do not manually delete/rename temporary files, attempt another rename, or retry
+after restarting GoodMPV. Keep the original files and data/rename-journal intact.
+Contact the GoodMPV maintainer with the transaction ID (do not post the private
+journal contents publicly). In the matching GoodMPV source on Windows, the
+maintainer can explicitly call goodmpv.rename_transaction.recover_rename with
+the exact journal directory and transaction ID; it verifies file identities
+and refuses unsafe/conflicting recovery. There is no automatic recovery on
+startup or a general recovery button in this build. If recovery refuses, keep
+the files and journal unchanged for further investigation.
+
 My List's SubSource icon shows Arabic subtitle availability for the exact next
 episode and individual unwatched episodes. Hover for SubSource, embedded
 subtitle status and last checked time. An online listing does not guarantee

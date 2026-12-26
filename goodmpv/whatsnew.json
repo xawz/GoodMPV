@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.7", "date": "2026-12-26", "items": [
+  "Use Rescan & Rename in the Library to identify numbered episodes, preview exact filenames and matching subtitle sidecars, then safely rename and refresh the selected folder. Undo the last successful rename in the current session."
+ ]},
  {"version": "1.2.6", "date": "2026-12-26", "items": [
   "Turn off Forced subtitle font in the Subtitles menu to use the translator's styling when a text track supplies it. The existing GoodMPV look remains the default.",
   "Watch Together reconnects to your room after a connection timeout. Cancel stops the retries.",

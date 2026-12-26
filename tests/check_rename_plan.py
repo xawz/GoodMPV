@@ -1,0 +1,123 @@
+"""Pure, scoped placeholder rename planning tests; no media filesystem access."""
+import os
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from goodmpv.rename_plan import detect_placeholders, plan_rename
+
+
+FOLDER = os.path.abspath(os.path.join(os.sep, "virtual-tests", "NotRealMedia"))
+OTHER = os.path.join(os.path.dirname(FOLDER), "Another")
+def files(*names, root=FOLDER):
+    return [os.path.join(root, name) for name in names]
+def leaf_pairs(plan):
+    return [(os.path.basename(a), os.path.basename(b)) for a, b in plan.pairs]
+
+
+class RenamePlanTests(unittest.TestCase):
+    def test_numeric_season_required_exact_index_and_extension(self):
+        media = files("0 (10).mKv", "0 (2).mp4", "0 (1).mkv", "Existing Show S05E03.mkv")
+        unavailable = plan_rename(media, media, "New Show")
+        self.assertTrue(unavailable.needs_season)
+        self.assertFalse(unavailable.pairs)
+        self.assertIsNone(unavailable.season)
+        plan = plan_rename(media, media, "New Show", 7)
+        self.assertFalse(plan.errors)
+        self.assertEqual(leaf_pairs(plan), [("0 (1).mkv", "New Show S07E01.mkv"),
+                                           ("0 (2).mp4", "New Show S07E02.mp4"),
+                                           ("0 (10).mKv", "New Show S07E10.mKv")])
+        self.assertEqual([row.episode for row in plan.rows], [1, 2, 10])
+        self.assertIn("Existing Show", plan.skipped[0])
+
+    def test_explicit_season_and_numeric_mixture(self):
+        media = files("s01 (1).mkv", "S01 (010).mkv")
+        plan = plan_rename(media, media, "Show")
+        self.assertEqual(plan.season, 1)
+        self.assertFalse(plan.needs_season)
+        self.assertEqual(leaf_pairs(plan)[1][1], "Show S01E10.mkv")
+        self.assertTrue(plan_rename(media, media, "Show", "2").errors)
+        mixed = media + files("0 (2).mp4")
+        self.assertTrue(plan_rename(mixed, mixed, "Show").needs_season)
+        self.assertFalse(plan_rename(mixed, mixed, "Show", "01").errors)
+        different = media + files("S02 (3).mp4")
+        self.assertTrue(plan_rename(different, different, "Show", "2").errors)
+
+    def test_subtitle_companions_match_exact_stems_and_known_suffixes(self):
+        media = files("0 (1).mkv", "0 (10).MP4")
+        good = files("0 (1).ar.srt", "0 (1).EN.ass", "0 (1).srt", "0 (1).en-US.forced.SSA",
+                     "0 (10).en.srt", "0 (10).index.idx", "0 (1).Arabic.srt",
+                     "0 (10).zh-Hans.srt", "0 (1).idx", "0 (1).sub")
+        other = files("0 (1).spoiler.srt", "0 (11).en.ass", "0 (1).nfo", "0 (1) not matching.srt",
+                      "0 (10).ar.srt", "0 (1).unrelated.en.ass")
+        plan = plan_rename(media, media + good + other, "\u0627\u0644\u0645\u0633\u0644\u0633\u0644 Show", 1)
+        out = dict(leaf_pairs(plan))
+        self.assertEqual(out["0 (1).ar.srt"], "\u0627\u0644\u0645\u0633\u0644\u0633\u0644 Show S01E01.ar.srt")
+        self.assertEqual(out["0 (1).EN.ass"], "\u0627\u0644\u0645\u0633\u0644\u0633\u0644 Show S01E01.EN.ass")
+        self.assertEqual(out["0 (1).en-US.forced.SSA"], "\u0627\u0644\u0645\u0633\u0644\u0633\u0644 Show S01E01.en-US.forced.SSA")
+        self.assertEqual([row.sidecar_count for row in plan.rows], [7, 3])
+        self.assertNotIn("0 (1).spoiler.srt", out)
+        self.assertNotIn("0 (1).unrelated.en.ass", out)
+        self.assertNotIn("0 (10).index.idx", out)
+        self.assertNotIn("0 (11).en.ass", out)
+        self.assertFalse(plan.errors)
+
+    def test_detect_only_anchored_exact_patterns(self):
+        entries = files("0 (1).mkv", "s02 (23).mkv", "S00 (5).mkv",
+                        "Show (1).mkv", "0 (1) 1080p.mkv", "s01 (0).mkv", "s01 (1000).mkv",
+                        "s01 (1).srt", "0 (1).ar.mp4", "0 (1).txt", "s123 (1).mkv")
+        detected = detect_placeholders(entries)
+        self.assertEqual([(os.path.basename(x.path), x.season, x.episode) for x in detected],
+                         [("0 (1).mkv", None, 1), ("S00 (5).mkv", 0, 5), ("s02 (23).mkv", 2, 23)])
+        self.assertTrue(plan_rename([entries[5]], [entries[5]], "Show").errors)
+        self.assertTrue(plan_rename([entries[6]], [entries[6]], "Show").errors)
+
+    def test_duplicate_episodes_and_existing_windows_collisions(self):
+        media = files("0 (1).mkv")
+        for obstacle in files("Show S01E01.mkv", "SHOW s01e01.MKV", "show s01e01.mp4", "Show.S01E01.1080p.mkv", "Show - 1x01.mkv", "[Group] Show.S01E01-E03.mkv"):
+            with self.subTest(obstacle=obstacle):
+                plan = plan_rename(media, media + [obstacle], "Show", 1)
+                self.assertTrue(plan.errors)
+                self.assertFalse(plan.pairs)
+        dupes = files("0 (1).mkv", "0 (01).mp4")
+        self.assertTrue(plan_rename(dupes, dupes, "Show", 1).errors)
+        companions = files("0 (1).ar.srt", "SHoW s01e01.AR.SRT")
+        plan = plan_rename(media, media + companions, "Show", 1)
+        self.assertTrue(plan.errors)
+        self.assertFalse(plan.pairs)
+        ambiguous = media + files("0 (1).mp4", "0 (1).ar.srt")
+        self.assertTrue(plan_rename(media, ambiguous, "Show", 1).errors)
+
+    def test_name_validation_and_scope(self):
+        media = files("0 (1).mkv")
+        for title in ("", " ", "Show.", " Show", "Show ", "Show/Other", r"..\Other",
+                      "Show: Title", "Show?Title", "CON", "NUL.txt", "LPT\u00b9",
+                      "Show\u0000", "x" * 250, "Show S01E01", "Show 1x02"):
+            with self.subTest(title=title):
+                plan = plan_rename(media, media, title, 1)
+                self.assertTrue(plan.errors)
+                self.assertFalse(plan.pairs)
+        for season in (True, 100, -1, "abc", 1.5):
+            self.assertTrue(plan_rename(media, media, "Show", season).errors)
+        self.assertTrue(plan_rename([], media, "Show", 1).errors)
+        self.assertTrue(plan_rename(["relative.mkv"], ["relative.mkv"], "Show", 1).errors)
+        self.assertTrue(plan_rename(media, [], "Show", 1).errors)
+        self.assertTrue(plan_rename(media, media + files("0 (1).ar.srt", root=OTHER), "Show", 1).errors)
+        self.assertTrue(plan_rename(media + media, media, "Show", 1).errors)
+
+    def test_regular_files_and_collision_directories(self):
+        media = files("0 (1).mkv")
+        sidecar = files("0 (1).srt")
+        siblings = media + sidecar
+        plan = plan_rename(media, siblings, "Show", 1, regular_siblings=media)
+        self.assertFalse(plan.pairs)
+        self.assertIn("not a regular subtitle", plan.errors[0])
+        self.assertTrue(plan_rename(media, siblings, "Show", 1, regular_siblings=sidecar).errors)
+        future_directory = files("Show S01E01.mkv")
+        self.assertTrue(plan_rename(media, siblings + future_directory, "Show", 1,
+                                    regular_siblings=media+sidecar).errors)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

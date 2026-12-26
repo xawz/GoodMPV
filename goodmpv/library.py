@@ -16,6 +16,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import stat
 import threading
 import time
 from ctypes import wintypes
@@ -452,6 +454,17 @@ class Library(QObject):
         self._settings = settings
         self._items = {"movies": [], "tv": [], "anime": []}
         self._byPath = {}
+        self._renameCandidates = []
+        self._renamePreview = None
+        self._renameUndo = None
+        self._renameScope = None
+        self._renameBusy = False
+        self._renameRecovery = None
+        self._renamedOldPaths = set()
+        self._renameNames = self._readRenameJson("rename-names.json")
+        self._noAuto = set()
+        self._sure = {}
+        self._ctimes = {}
         self._scanning = False
         self._lastFound = -1
         self._newCount = 0
@@ -518,6 +531,9 @@ class Library(QObject):
         if key == "secOrder":
             self.changed.emit()
         elif key == "libPath":
+            self._renamePreview = None
+            self._renameUndo = None
+            self.renameUndoChanged.emit()
             self.scan()
         elif key == "firstRun" and not value:       # setup is finished: now the pictures can start
             self.startPosters()
@@ -531,6 +547,8 @@ class Library(QObject):
         with self._frameLock:
             while self.playing():
                 time.sleep(1)
+            if not os.path.isfile(a[0]):
+                return False
             return make_thumb(*a)
 
     _scanDone = Signal(object, int)
@@ -594,11 +612,15 @@ class Library(QObject):
 
     @Slot()
     def scan(self):
+        self._beginScan()
+
+    def _beginScan(self, folder=None):
         root = self.root()
         if self._scanning:
             if root != self._scanRoot:              # another folder was picked: stop this one, then start that
                 self._scanAgain = True
             return
+        self._renameScope = folder
         self._scanning = True
         self._scanState = "scanning"
         self._scanFailure = ""
@@ -608,8 +630,8 @@ class Library(QObject):
         self.progressChanged.emit()
         self.scanningChanged.emit()
         self._scanT0 = time.time()
-        _log("library", "Scanning the library folder")
-        threading.Thread(target=self._scanThread, args=(root,), daemon=True).start()
+        _log("library", "Rescanning selected folder" if folder else "Scanning the library folder")
+        threading.Thread(target=self._scanThread, args=(root, folder), daemon=True).start()
 
     # ------------------------------------------------------------ cache + thumbnails
     def _cachePath(self):
@@ -929,16 +951,21 @@ class Library(QObject):
                 return "file:///" + t.replace("\\", "/")
         return ""
 
-    def _scanThread(self, root):
+    def _scanThread(self, root, folder=None):
         _gentle_disk()
         parsed, files, art = [], [], {}
+        # A scoped refresh rebuilds only this immediate directory. Untouched
+        # files, tags, and folder art remain exactly as in the last complete scan.
+        base = list(self._byPath.values()) if folder else []
+        base_art = dict(self._artDirs) if folder else {}
+        base_times = dict(self._ctimes) if folder else {}
         try:
             if root and not os.path.isdir(root):
                 raise _LibraryUnavailable()
-            files = self._walk(root, art) if root else []
+            files = self._walk(folder or root, art, recurse=not folder) if root else []
             if root and not os.path.isdir(root):
                 raise _LibraryUnavailable()
-            tags, times = self._readTags(files, root)
+            tags, times = self._readTags(files, root, scope=folder)
             if not self._scanAgain:
                 for i, f in enumerate(files):
                     if self._scanAgain:
@@ -949,6 +976,14 @@ class Library(QObject):
                 if not self._scanAgain:
                     if root and not os.path.isdir(root):
                         raise _LibraryUnavailable()
+                    if folder:
+                        if not os.path.isdir(folder):
+                            raise _LibraryUnavailable()
+                        k = self._renameKey(folder)
+                        different_folder = lambda p: self._renameKey(os.path.dirname(p)) != k
+                        parsed = [it for it in base if different_folder(it["path"])] + parsed
+                        art = {**{d: x for d, x in base_art.items() if self._renameKey(d) != k}, **art}
+                        times = {**{p: x for p, x in base_times.items() if different_folder(p)}, **times}
                     self._scanArt, self._scanTimes = art, times
                     self._saveCache(parsed, root, art)
         except _LibraryUnavailable:
@@ -957,7 +992,7 @@ class Library(QObject):
             self._scanFailure = "offline" if root and not os.path.isdir(root) else "error"
             _log("library", f"Library scan stopped ({type(e).__name__})", "warn")
             parsed = None
-        self._scanDone.emit(parsed, len(files))
+        self._scanDone.emit(parsed, len(parsed) if parsed is not None else len(files))
 
     _scanAgain = False
     _scanRoot = None
@@ -972,7 +1007,7 @@ class Library(QObject):
             self._toldAt = t
             self._progress.emit(done, total, what)
 
-    def _walk(self, root, art):
+    def _walk(self, root, art, recurse=True):
         """Every video under root. `art` gets each video folder's own poster picture, so the page doesn't
         have to look for them on the disk later. Links to folders are followed once, never in circles."""
         files, todo, linked = [], [root], set()
@@ -986,6 +1021,8 @@ class Library(QObject):
                     for e in it:
                         try:
                             if e.is_dir():
+                                if not recurse:
+                                    continue
                                 low = e.name.lower()
                                 if low in SKIP_DIRS or low.startswith(".") or (whole_drive and d == root and low in SKIP_TOP):
                                     continue
@@ -1019,7 +1056,7 @@ class Library(QObject):
             todo.extend(reversed(dirs))
         return files
 
-    def _readTags(self, files, root):
+    def _readTags(self, files, root, scope=None):
         """Each file's own title (metadata), read only for new or changed files."""
         from . import metatags
         p = os.path.join(self._settings.folder, "tags.json")
@@ -1063,10 +1100,19 @@ class Library(QObject):
                     saved = time.monotonic()
                     save(dict(cache, **fresh))
             fresh[k] = [sig, meta]
-            if meta:
+            # An explicit, confirmed rename is the user's chosen identity.
+            # Trust that name only while the same native file stamp still
+            # matches; a newly downloaded replacement gets normal tag parsing.
+            if self._renameNames.get(self._renameKey(path)) != self._renameStamp(st) and meta:
                 out[path] = meta
         if self._scanAgain or (root and not os.path.isdir(root)):
             save(dict(cache, **fresh))
+        elif scope:
+            k = self._renameKey(scope)
+            merged = {p: v for p, v in cache.items() if self._renameKey(os.path.dirname(p)) != k}
+            merged.update(fresh)
+            if merged != cache:
+                save(merged)
         elif changed or len(fresh) != len(cache):
             save(fresh)
         self._tell(len(files), len(files), "", True)
@@ -1074,6 +1120,7 @@ class Library(QObject):
 
     @Slot(object, int)
     def _onScanDone(self, parsed, count):
+        scope, self._renameScope = self._renameScope, None
         if self._scanAgain or parsed is None:      # another folder was picked meanwhile, or it failed
             again, self._scanAgain = self._scanAgain, False
             self._scanning = False
@@ -1088,9 +1135,12 @@ class Library(QObject):
         self._artDirs = dict(self._scanArt)
         self._ctimes = dict(self._scanTimes)
         self._build(parsed)
+        # A newly discovered replacement using an old name is a different
+        # file, and must be able to receive legitimate fresh watch updates.
+        self._renamedOldPaths.difference_update(self._renameKey(p) for p in self._byPath)
         same_root = getattr(self, "_lastRoot", None) == self.root()
         self._newCount = len(set(self._byPath) - old) if (self._scanned and same_root and old) else 0
-        _log("library", f"Scan done: {count} files, {self._newCount} new, {time.time() - getattr(self, '_scanT0', time.time()):.1f} s")
+        _log("library", f"{'Selected folder rescan' if scope else 'Scan'} done: {count} library files, {self._newCount} new, {time.time() - getattr(self, '_scanT0', time.time()):.1f} s")
         self._lastRoot = self.root()
         self._prunePictures()
         self._startThumbs()
@@ -1129,6 +1179,7 @@ class Library(QObject):
         for k in out:
             out[k].sort(key=lambda x: x["title"].lower())
         self._items = out
+        self._updateRenameCandidates()
 
     # ------------------------------------------------------------ history
     def _h(self, path):
@@ -1151,7 +1202,7 @@ class Library(QObject):
     @Slot(str, float, float)
     def progress(self, path, pos, dur):
         """Called by the player every few seconds and when a file ends."""
-        if not path or dur <= 0:
+        if not path or dur <= 0 or self._renameKey(path) in self._renamedOldPaths:
             return
         k = os.path.normcase(path)
         h = self._hist.setdefault(k, {})
@@ -1203,6 +1254,8 @@ class Library(QObject):
         changed = False
         sure = self._sure            # file -> what Simkl says about exactly this one
         for pth, m in (matches or {}).items():
+            if self._renameKey(pth) in self._renamedOldPaths:
+                continue
             try:
                 ids = (m or {}).get("show", {}).get("ids") or {}
                 r = by_id.get(ids.get("simkl") or ids.get("simkl_id"))
@@ -1260,7 +1313,7 @@ class Library(QObject):
 
     def tick(self, paths):
         """Mark files as watched because an account says so. Only ever adds ticks."""
-        new = [p for p in paths if not self._h(p).get("watched")]
+        new = [p for p in paths if self._renameKey(p) not in self._renamedOldPaths and not self._h(p).get("watched")]
         for p in new:
             h = self._hist.setdefault(os.path.normcase(p), {})
             h["watched"] = True
@@ -1275,6 +1328,8 @@ class Library(QObject):
 
     @Slot(str, bool)
     def setWatched(self, path, on):
+        if self._renameKey(path) in self._renamedOldPaths:
+            return
         h = self._hist.setdefault(os.path.normcase(path), {})
         changed_watch = bool(h.get("watched")) != bool(on)
         h["watched"] = bool(on)
@@ -1523,9 +1578,410 @@ class Library(QObject):
         t = it["title"] + (f" ({it['year']})" if it.get("year") else "")
         return {"title": t, "code": "", "ep": it.get("edition", ""), "category": "movie"}
 
+
+    # ------------------------------------------------------------ confirmed batch rename
+    # All preview state is private to the backend. QML only holds an opaque
+    # token; it never supplies filesystem pairs to the commit operation.
+    renameUndoChanged = Signal()
+    renameUndoAvailable = Property(bool, lambda self: self._renameUndo is not None,
+                                   notify=renameUndoChanged)
+    renameCandidates = Property("QVariantList", lambda self: self._renameCandidates, notify=changed)
+
+    @staticmethod
+    def _renameKey(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    @staticmethod
+    def _renameStamp(st):
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+    def _readRenameJson(self, name):
+        try:
+            with open(os.path.join(self._settings.folder, name), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _writeRenameJson(self, name, data):
+        p = os.path.join(self._settings.folder, name)
+        with open(p + ".rename.tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(p + ".rename.tmp", p)
+
+    def _renameFolder(self, folder):
+        root = self.root()
+        if not root or not folder:
+            raise ValueError("Choose a folder inside your configured Library.")
+        folder, root = os.path.abspath(folder), os.path.abspath(root)
+        # Avoid even enumerating external shares or redirecting junctions from
+        # this manual operation. The filesystem transaction repeats all checks.
+        if folder.startswith(("\\\\", "//")) or root.startswith(("\\\\", "//")):
+            raise ValueError("Renaming is only supported on local folders.")
+        try:
+            if os.path.commonpath([self._renameKey(root), self._renameKey(folder)]) != self._renameKey(root):
+                raise ValueError()
+        except ValueError:
+            raise ValueError("Choose a folder inside your configured Library.") from None
+        if not os.path.isdir(folder):
+            raise ValueError("The selected folder is unavailable.")
+        if self._renameKey(os.path.realpath(folder)) != self._renameKey(folder):
+            raise ValueError("Linked folders cannot be renamed.")
+        # A Windows reparse point may resolve to itself; check each ancestor.
+        here = folder
+        while here != os.path.dirname(here):
+            st = os.lstat(here)
+            if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+                raise ValueError("Linked folders cannot be renamed.")
+            here = os.path.dirname(here)
+        return folder
+
+    def _renameListing(self, folder):
+        folder = self._renameFolder(folder)
+        media, siblings, regular = [], [], []
+        with os.scandir(folder) as it:
+            for entry in it:
+                if len(siblings) >= 8192:
+                    raise ValueError("This folder is too large for a safe batch rename.")
+                siblings.append(entry.path)
+                st = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+                    continue
+                regular.append(entry.path)
+                if os.path.splitext(entry.name)[1].lower() in VIDEO_EXT and "sample" not in entry.name.lower():
+                    media.append(entry.path)
+        return folder, tuple(media), tuple(siblings), tuple(regular)
+
+    @staticmethod
+    def _candidate(folder, files):
+        from .rename_plan import detect_placeholders
+        detected = detect_placeholders(files)
+        seasons = {p.season for p in detected}
+        season = str(next(iter(seasons))) if len(seasons) == 1 and None not in seasons else ""
+        return {"folder": folder, "label": os.path.basename(folder.rstrip("/\\")) or folder,
+                "count": len(detected), "season": season}
+
+    def _updateRenameCandidates(self):
+        groups = {}
+        for path in self._byPath:
+            groups.setdefault(os.path.dirname(path), []).append(path)
+        rows = [self._candidate(folder, paths) for folder, paths in groups.items()]
+        self._renameCandidates = sorted((r for r in rows if r["count"]), key=lambda r: (r["label"].casefold(), r["folder"].casefold()))
+
+    @Slot(str, result="QVariantList")
+    def renameFolders(self, item_id):
+        item = self._find(item_id)
+        if not item:
+            return []
+        files = item.get("eps") or item.get("versions") or []
+        folders = {os.path.dirname(f["path"]) for f in files}
+        return [r for r in self._renameCandidates if r["folder"] in folders]
+
+    @Slot(str, result="QVariantMap")
+    def inspectRenameFolder(self, folder):
+        try:
+            folder, media, _, _ = self._renameListing(folder)
+            return self._candidate(folder, media)
+        except (ValueError, OSError) as e:
+            return {"error": str(e) if isinstance(e, ValueError) else "Couldn't read the selected folder."}
+
+    @staticmethod
+    def _renameProblem(message):
+        _log("library", "Rename request refused; preview or state needs refreshing.", "warn")
+        return {"ok": False, "error": message}
+
+    def _renameFailure(self, operation, error):
+        recovery = getattr(error, "recovery_id", None)
+        if recovery:
+            self._renameRecovery = recovery
+            _log("library", f"{operation} needs recovery; transaction {recovery}.", "warn")
+            return {"ok": False, "error": f"{error} Recovery transaction: {recovery}. Do not rename these files again until recovered."}
+        _log("library", f"{operation} refused ({type(error).__name__}); original names retained.", "warn")
+        return {"ok": False, "error": str(error) if not isinstance(error, OSError) else "Couldn't safely finish the operation."}
+
+    renameMediaBusy = staticmethod(lambda: False)
+
+    def _renameGuard(self):
+        if self._renameRecovery:
+            return "Recover the interrupted rename before starting another rename."
+        if self._scanning or self._renameBusy:
+            return "Wait for the current Library scan to finish, then try again."
+        if self.playing():
+            return "Close the current video before renaming Library files."
+        if self.renameMediaBusy():
+            return "Wait for the current subtitle download or sync to finish."
+        if not self._scanned or getattr(self, "_lastRoot", None) != self.root():
+            return "Wait until the configured Library is scanned."
+        if self._scanState != "ready":
+            return "Refresh the available Library folder before renaming."
+        return ""
+
+    def _resumeName(self, path):
+        # Bundled libmpv writes MD5 of the case-preserving absolute Windows
+        # path as uppercase hexadecimal. Never guess from basename alone.
+        return os.path.join(self._settings.folder, "resume",
+                            hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest().upper())
+
+    def _checkRenameHistory(self, pairs):
+        sources = {self._renameKey(a) for a, _ in pairs}
+        choices = self._readRenameJson("subs_picked.json")
+        synced = self._readRenameJson("synced.json")
+        for _, b in pairs:
+            key = self._renameKey(b)
+            if os.path.splitext(b)[1].lower() in VIDEO_EXT and key in self._hist and key not in sources:
+                raise ValueError("A destination already has saved watch history. Choose a different name rather than overwrite it.")
+            if os.path.splitext(b)[1].lower() in VIDEO_EXT and key not in sources and os.path.lexists(self._resumeName(b)):
+                raise ValueError("A destination already has a saved playback position. Choose a different name.")
+            if key not in sources and (key in choices or key in synced):
+                raise ValueError("A destination already has saved subtitle information. Choose a different name.")
+
+    @Slot(str, str, str, result="QVariantMap")
+    def previewRename(self, folder, title, seasonText):
+        from .rename_plan import plan_rename
+        from .rename_transaction import RenameError, prepare_rename
+        self._renamePreview = None
+        base = {"token": "", "rows": [], "videos": 0, "sidecars": 0, "errors": [], "skipped": []}
+        guard = self._renameGuard()
+        if guard:
+            _log("library", "Rename preview refused: playback, scan, or recovery is active.", "warn")
+            return dict(base, errors=[guard])
+        try:
+            folder, media, siblings, regular = self._renameListing(folder)
+            seasonText = seasonText.strip()
+            if seasonText and not re.fullmatch(r"[0-9]{1,2}", seasonText):
+                raise ValueError("Enter a season number from 0 to 99, or leave blank to infer it.")
+            plan = plan_rename(media, siblings, title, int(seasonText) if seasonText else None,
+                               regular_siblings=regular)
+            if plan.errors or plan.needs_season or not plan.pairs:
+                _log("library", "Rename preview needs a different title, season, or unambiguous files.", "warn")
+                return dict(base, errors=list(plan.errors) or ["No recognizable episode filenames to rename."],
+                            skipped=list(plan.skipped))
+            for row in plan.rows:
+                identity = parse(row.target, self.root())
+                if (identity.get("kind"), identity.get("season"), identity.get("episode")) != ("episode", row.season, row.episode) \
+                        or not _clean(title) or identity.get("show") == "Unknown":
+                    raise ValueError("This title doesn't produce a recognizable episode. Enter a plain show title.")
+                # The confirmed title must be the title the Library will
+                # actually identify, not a cleaned-away prefix/folder guess.
+                entered = _title_case(_clean(title))
+                if identity.get("show") != entered and not (identity.get("year") and entered == f"{identity.get('show')} {identity['year']}"):
+                    raise ValueError("This title is ambiguous to the Library. Enter a plain show title.")
+            self._checkRenameHistory(plan.pairs)
+            checked = prepare_rename(plan.pairs, allowed_dirs=[folder])
+            token = secrets.token_urlsafe(24)
+            rows = [{"oldName": os.path.basename(a), "newName": os.path.basename(b),
+                     "sidecar": os.path.splitext(a)[1].lower() not in VIDEO_EXT} for a, b in checked.pairs]
+            videos = sum(not r["sidecar"] for r in rows)
+            self._renamePreview = (token, self.root(), folder, checked, time.monotonic(),
+                                   frozenset(map(self._renameKey, siblings)), frozenset(map(self._renameKey, regular)))
+            _log("library", f"Rename preview: {videos} episodes, {len(rows) - videos} sidecars; no files changed.")
+            return dict(base, token=token, rows=rows, videos=videos, sidecars=len(rows)-videos,
+                        skipped=list(plan.skipped))
+        except (ValueError, RenameError, OSError) as e:
+            _log("library", f"Rename preview refused ({type(e).__name__}); no files changed.", "warn")
+            return dict(base, errors=[str(e) if isinstance(e, (ValueError, RenameError)) else "Couldn't read or validate the selected folder."])
+
+    @Slot(str)
+    def discardRename(self, token):
+        if self._renamePreview and self._renamePreview[0] == token:
+            self._renamePreview = None
+
+    def _renameRegistry(self, name, mapping, picked=False):
+        records = self._readRenameJson(name)
+        before = dict(records)
+        for old, new in mapping.items():
+            if old not in before or new in before and new not in mapping:
+                continue
+            records.pop(old, None)
+            records[new] = before[old]
+        if picked:
+            for key, rec in list(records.items()):
+                if isinstance(rec, dict) and isinstance(rec.get("file"), str):
+                    replacement = mapping.get(self._renameKey(rec["file"]))
+                    if replacement:
+                        records[key] = dict(rec, file=replacement)
+        if records != before:
+            self._writeRenameJson(name, records)
+
+    def _migrateRenamed(self, pairs, original_names=None):
+        """Only confirmed, completed moves reach here. Never send account writes
+        or transfer subtitle-provider identities from a previous guess."""
+        mapping = {self._renameKey(a): self._renameKey(b) for a, b in pairs}
+        videos = [(a, b) for a, b in pairs if os.path.splitext(a)[1].lower() in VIDEO_EXT]
+        warn = []
+        old_paths = {self._renameKey(p): p for p in self._byPath}
+        self._metaGet("")
+        obsolete_shows = []
+        for a, b in videos:
+            old, new = self._renameKey(a), self._renameKey(b)
+            self._renamedOldPaths.add(old)
+            self._renamedOldPaths.discard(new)
+            if old in self._hist:
+                self._hist[new] = self._hist.pop(old)
+                self._histDirty = True
+            if old in self._noAuto:
+                self._noAuto.discard(old)
+                self._noAuto.add(new)
+            self._sure.pop(old, None)
+            self._sure.pop(new, None)
+            # Transfer exact native mpv resume config, not shared parent-folder
+            # redirect files. Use the actual indexed path spelling if present.
+            src, dst = self._resumeName(old_paths.get(old, a)), self._resumeName(b)
+            try:
+                if os.path.isfile(src) and not os.path.lexists(dst):
+                    os.rename(src, dst)
+            except OSError:
+                warn.append("playback position")
+            if old in self._meta:
+                self._meta[new] = self._meta.pop(old)
+                self._metaDirty = True
+            # Thumbnails and stills are keyed by path, not media. Retain the
+            # decoded image but don't overwrite an older destination cache.
+            for picture in (self.thumbFor, self.stillFor):
+                src, dst = picture(a), picture(b)
+                try:
+                    if os.path.isfile(src) and not os.path.lexists(dst):
+                        os.rename(src, dst)
+                except OSError:
+                    pass
+            self._renameNames.pop(old, None)
+            if original_names is None:
+                try:
+                    self._renameNames[new] = self._renameStamp(os.stat(b))
+                except OSError:
+                    warn.append("identity")
+            elif new in original_names:
+                self._renameNames[new] = original_names[new]
+            else:
+                self._renameNames.pop(new, None)
+
+            # Update the in-memory snapshot immediately: if the subsequent
+            # metadata refresh fails, it must not resurrect nonexistent paths.
+            prev = self._byPath.pop(old_paths.get(old, a), None)
+            it = parse(b, self.root())
+            self._byPath[b] = it
+            if prev:
+                self._ctimes.pop(prev["path"], None)
+                if prev["kind"] == "episode":
+                    obsolete_shows.append(("show:" + prev["category"] + ":" + _key(prev["show"]),
+                                            prev["season"], prev["episode"], self._hist.get(new, {}).get("last", 0)))
+            h = self._hist.get(new, {})
+            if h.get("watched") and it["kind"] == "episode":
+                show_key = "show:" + it["category"] + ":" + _key(it["show"])
+                if h.get("last", 0) >= self._hist.get(show_key, {}).get("last", 0):
+                    self._placeIn(b, h)
+                    self._histDirty = True
+        self._build(list(self._byPath.values()))
+        # Remove a stale show-level pointer only when it is exactly the
+        # renamed watched episode and no file of that old show remains.
+        for key, season, episode, last in obsolete_shows:
+            marker = self._hist.get(key)
+            if marker == {"season": season, "episode": episode, "last": last} and not self._find(key[5:]):
+                self._hist.pop(key, None)
+                self._histDirty = True
+        try:
+            self._writeRenameJson("rename-names.json", self._renameNames)
+        except OSError:
+            warn.append("filename identity")
+        try:
+            self.saveHistory()
+        except OSError:
+            warn.append("history")
+        try:
+            self._metaSave()
+        except OSError:
+            warn.append("thumbnail metadata")
+        # Preserve synchronized-subtitle registry and explicit subtitle choices,
+        # but never move profile-wide cached downloads by guessing their owner.
+        from .subtitles import Subtitles
+        for name, pick in (("synced.json", False), ("subs_picked.json", True)):
+            try:
+                if pick:
+                    self._renameRegistry(name, mapping, picked=True)
+                else:
+                    with Subtitles._regLock:
+                        self._renameRegistry(name, mapping)
+            except (OSError, ValueError):
+                warn.append("subtitle registry")
+        self._saveCache(list(self._byPath.values()))
+        self.changed.emit()
+        if warn:
+            _log("library", "Rename completed; some local metadata needs a retry.", "warn")
+        return ("Files renamed, but some profile metadata couldn't be saved. "
+                "Your existing files and transaction journal are retained." if warn else "")
+
+    @Slot(str, result="QVariantMap")
+    def applyRename(self, token):
+        from .rename_transaction import RenameError, execute_rename
+        preview = self._renamePreview
+        self._renamePreview = None            # one-use approval
+        guard = self._renameGuard()
+        if guard:
+            return self._renameProblem(guard)
+        if not preview or preview[0] != token or preview[1] != self.root() or time.monotonic() - preview[4] > 900:
+            return self._renameProblem("This preview expired. Preview the files again.")
+        _, root, folder, plan, _, names, regular = preview
+        try:
+            _, _, siblings, files = self._renameListing(folder)
+            if names != frozenset(map(self._renameKey, siblings)) or regular != frozenset(map(self._renameKey, files)):
+                return self._renameProblem("The folder changed after preview. Preview the files again.")
+            self._checkRenameHistory(plan.pairs)
+            before = {self._renameKey(a): self._renameNames[self._renameKey(a)] for a, _ in plan.pairs
+                      if self._renameKey(a) in self._renameNames}
+            self._renameBusy = True
+            result = execute_rename(plan, journal_dir=os.path.join(self._settings.folder, "rename-journal"))
+            # From this point the requested media rename is complete. If a
+            # bookkeeping write fails, don't pretend the media didn't move.
+            self._renameUndo = (root, folder, result.transaction_id, before, result.pairs)
+            self.renameUndoChanged.emit()
+            try:
+                warning = self._migrateRenamed(result.pairs)
+            except Exception as e:
+                warning = "Files renamed, but some local metadata couldn't be migrated. The rename journal and Undo are retained."
+                _log("library", f"Rename metadata migration incomplete ({type(e).__name__}).", "warn")
+            _log("library", f"Rename confirmed: {len(result.pairs)} files; refreshing selected folder.")
+            self._beginScan(folder)
+            return {"ok": True, "renamed": len(result.pairs), "warning": warning}
+        except (ValueError, RenameError, OSError) as e:
+            return self._renameFailure("Rename", e)
+        finally:
+            self._renameBusy = False
+
+    @Slot(result="QVariantMap")
+    def undoRename(self):
+        from .rename_transaction import RenameError, undo_rename
+        guard = self._renameGuard()
+        if guard:
+            return self._renameProblem(guard)
+        undo = self._renameUndo
+        if not undo or undo[0] != self.root():
+            return self._renameProblem("There is no current rename to undo.")
+        _, folder, tx, before, forward = undo
+        try:
+            self._renameFolder(folder)
+            self._checkRenameHistory([(b, a) for a, b in forward])
+            self._renameBusy = True
+            result = undo_rename(os.path.join(self._settings.folder, "rename-journal"), tx)
+            self._renameUndo = None
+            self.renameUndoChanged.emit()
+            try:
+                warning = self._migrateRenamed(result.pairs, original_names=before)
+            except Exception as e:
+                warning = "Original filenames restored, but some local metadata couldn't be migrated. The transaction journal is retained."
+                _log("library", f"Undo metadata migration incomplete ({type(e).__name__}).", "warn")
+            _log("library", f"Rename undone: {len(forward)} files; refreshing selected folder.")
+            self._beginScan(folder)
+            return {"ok": True, "renamed": len(forward), "warning": warning}
+        except (ValueError, RenameError, OSError) as e:
+            return self._renameFailure("Undo", e)
+        finally:
+            self._renameBusy = False
+
     # ------------------------------------------------------------ deleting (Recycle Bin)
     @Slot("QVariantList", result=bool)
     def recycleFiles(self, paths):
+        if self._renameBusy or self._renameScope:
+            return False
         paths = [str(p) for p in paths]
         # the videos, their subtitles (next to them, and the ones GoodMPV downloaded for them),
         # and folders left with nothing worth keeping: all to the Recycle Bin

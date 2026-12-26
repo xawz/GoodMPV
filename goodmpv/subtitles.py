@@ -724,6 +724,34 @@ class Subtitles(QObject):
         self._resText = ""
         self._job = 0
         self._syncing = False
+        # Track workers through delivery of their GUI callback, independently
+        # of the current video's status. Closing a video doesn't stop an
+        # in-flight download/sync from writing a subtitle at its old path.
+        self._renameJobs = 0
+
+    def renameBusy(self):
+        return self._renameJobs > 0
+
+    def _startRenameTrackedJob(self, fn, cb):
+        self._renameJobs += 1
+
+        def finish(res):
+            try:
+                cb(res)
+            finally:
+                self._renameJobs -= 1
+
+        def run():
+            try:
+                res = fn()
+            except Exception as e:
+                res = e
+            self._done.emit(finish, res)
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception:
+            self._renameJobs -= 1
+            raise
 
     # ------------------------------------------------------------ state for QML
     def _emit(self):
@@ -813,13 +841,7 @@ class Subtitles(QObject):
     def _bg(self, fn, cb):
         job = self._job
 
-        def run():
-            try:
-                res = fn()
-            except Exception as e:
-                res = e
-            self._done.emit(lambda r: cb(r) if job == self._job else None, res)
-        threading.Thread(target=run, daemon=True).start()
+        self._startRenameTrackedJob(fn, lambda r: cb(r) if job == self._job else None)
 
     @Slot(object, object)
     def _finish(self, cb, res):
@@ -942,13 +964,7 @@ class Subtitles(QObject):
             else:
                 self._set("", "")                  # already in sync: nothing worth showing
 
-        def run():
-            try:
-                res = work()
-            except Exception as e:
-                res = e
-            self._done.emit(done, res)         # always report back, even after switching files
-        threading.Thread(target=run, daemon=True).start()
+        self._startRenameTrackedJob(work, done)  # always report back, even after switching files
 
     def _maybeFetch(self):
         p, st = self._player, self._st

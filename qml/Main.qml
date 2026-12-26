@@ -512,6 +512,7 @@ ApplicationWindow {
         onPlay: (path, playlist) => win.playFrom(path, playlist)
         onOpenSettings: win.openSettings()
         onToast: (m) => win.toast(m)
+        onRenameAttempted: win.fwdStack = []  // route paths may no longer exist
         // Transfer focus directly while Hub's search field still holds it.
         // Clearing it first can leave Qt's internal root item focused.
         onSearchFocusReleased: {
