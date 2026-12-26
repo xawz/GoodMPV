@@ -66,7 +66,7 @@ _JUNK = re.compile(
     r"hdr10\+?|hdr|dv|dovi|sdr|x26[45]|h\.?26[45]|hevc|avc|vc-1|aac|ac3|e-?ac-?3|ddp?\d?|dts(-hd)?|truehd|atmos|flac|"
     r"10bit|8bit|proper|repack|internal|amzn|nf|hmax|dsnp|atvp|multi|dual[ ._-]?audio|extended|unrated|imax|"
     r"director'?s[ ._-]?cut|theatrical|remaster(ed)?|criterion|complete|stabilized)\b.*$", re.I)
-_GENERIC_DIR = re.compile(r"^(new folder( \(\d+\))?|(?:season|s)[ ._-]?\d+|specials?|extras?|movies?|tv ?shows?|shows|series|anime|"
+_GENERIC_DIR = re.compile(r"^(new folder( \(\d+\))?|(?:season|s)[ ._-]?\d+|specials?|extras?|movies?|films?|tv(?: ?shows?)?|shows|series|anime|"
                           r"downloads?|videos?|torrents?|complete|disc ?\d+|cd ?\d+)$", re.I)
 
 SE = re.compile(r"(?:^|[ ._\-\[(])[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})(?:[-Ee]+(\d{1,3}))?(?=$|[ ._\-\])])")
@@ -460,6 +460,15 @@ class Library(QObject):
         self._movieTitles = Counter()
         self._movieIdentities = Counter()
         self._pendingRenamePaths = frozenset()
+        self._unresolvedVideos = []
+        review_state = self._readRenameJson("rename-review-state.json").get("state")
+        # Only an actual new setup (or a new setup awaiting its still
+        # incomplete first scan) is eligible for unsolicited review.
+        self._renameReviewState = review_state
+        self._renameReviewEligible = (review_state == "awaiting" or
+                                      (review_state != "done" and settings.get("firstRun") is True))
+        self._renameReviewInitialRoot = ""
+        self._renameReviewPending = False
         self._posterAllowed = frozenset()
         self._pendingPosterFiles = frozenset()
         self._renameCandidates = []
@@ -470,6 +479,7 @@ class Library(QObject):
         self._renameRecovery = None
         self._renamedOldPaths = set()
         self._renameNames = self._readRenameJson("rename-names.json")
+        self._renameIdentified = self._readRenameJson("rename-identities.json")
         # Manual Simkl identity is scoped to a local show folder/title/year,
         # never to a global title string or a particular release filename.
         self._providerPicks = self._readRenameJson("provider-identities.json")
@@ -547,11 +557,18 @@ class Library(QObject):
         if key == "secOrder":
             self.changed.emit()
         elif key == "libPath":
+            # A folder changed during setup invalidates the previous
+            # completed-scan evidence and any not-yet-displayed prompt.
+            self._renameReviewInitialRoot = ""
+            self.dismissRenameReview()
             self._renamePreview = None
             self._renameUndo = None
             self.renameUndoChanged.emit()
             self.scan()
         elif key == "firstRun" and not value:       # setup is finished: now the pictures can start
+            if self._renameReviewEligible and not self._renameReviewInitialRoot:
+                self._persistRenameReviewState("awaiting")
+            self._maybeOfferRenameReview()
             self.startPosters()
             self._startThumbs()
 
@@ -682,6 +699,11 @@ class Library(QObject):
             _log("library", "Saved library cache could not be read; refreshing it.", "warn")
             return False
         self._lastRoot = self.root()
+        # A pre-existing cache is not a first successful live scan. A
+        # persisted awaiting state is different: setup was started by this
+        # version and deliberately waits for its first complete live scan.
+        if self._renameReviewState != "awaiting":
+            self._renameReviewEligible = False
         self._scanned = True
         self._scanState = "cached"
         self.scanningChanged.emit()
@@ -1259,7 +1281,7 @@ class Library(QObject):
         same_root = getattr(self, "_lastRoot", None) == self.root()
         self._newCount = len(set(self._allParsed) - old) if (self._scanned and same_root and old) else 0
         if self._pendingRenamePaths and self._pendingRenamePaths != old_pending:
-            _log("library", f"{len(self._pendingRenamePaths)} numbered videos need identification; skipping automatic metadata searches.")
+            _log("library", f"{len(self._pendingRenamePaths)} videos need identification; skipping automatic metadata searches.")
         _log("library", f"{'Selected folder rescan' if scope else 'Scan'} done: {count} library files, {self._newCount} new, {time.time() - getattr(self, '_scanT0', time.time()):.1f} s")
         self._lastRoot = self.root()
         self._prunePendingPosters()
@@ -1270,8 +1292,57 @@ class Library(QObject):
         self._scanned = True
         self._scanning = False
         self._scanState = "ready" if self.root() else "idle"
+        if self._renameReviewEligible and scope is None and self.root() and self._scanState == "ready":
+            self._renameReviewInitialRoot = self.root()
+            if self._settings.get("firstRun"):
+                self._persistRenameReviewState("awaiting")
+        # A deferred initial prompt is unnecessary if a successful later
+        # scan finds no remaining eligible unidentified files.
+        if self._renameReviewPending and not any(row.get("eligible") for row in self._unresolvedVideos):
+            self.dismissRenameReview()
         self.scanningChanged.emit()
         self.changed.emit()
+        self._maybeOfferRenameReview()
+
+    renameReviewChanged = Signal()
+    renameReviewRequested = Signal()
+    renameReviewPending = Property(bool, lambda self: self._renameReviewPending, notify=renameReviewChanged)
+
+    def _persistRenameReviewState(self, state):
+        if self._renameReviewState == state:
+            return
+        # This is an app-owned flag, separate from the settings/account data.
+        # Even a disk error cannot cause repeat modal offers during this run.
+        self._renameReviewState = state
+        try:
+            self._writeRenameJson("rename-review-state.json", {"state": state})
+        except OSError:
+            _log("library", "Could not save the initial rename review flag.", "warn")
+
+    def _maybeOfferRenameReview(self):
+        if (not self._renameReviewEligible or self._settings.get("firstRun") or
+                self._scanning or self._scanState != "ready" or not self.root() or
+                self._renameReviewInitialRoot != self.root()):
+            return
+        # Only the initial scan can schedule an automatic review. A request
+        # may wait while the wizard, playback or another modal is open;
+        # keep that request awaiting until QML actually opens/dismisses it.
+        self._renameReviewEligible = False
+        if not any(row.get("eligible") for row in self._unresolvedVideos):
+            self._persistRenameReviewState("done")
+            return
+        self._persistRenameReviewState("awaiting")
+        self._renameReviewPending = True
+        self.renameReviewChanged.emit()
+        _log("library", f"Initial scan found {self.unresolvedCount} unidentified videos; review is available.")
+        self.renameReviewRequested.emit()
+
+    @Slot()
+    def dismissRenameReview(self):
+        if self._renameReviewPending:
+            self._renameReviewPending = False
+            self._persistRenameReviewState("done")
+            self.renameReviewChanged.emit()
 
 
     @staticmethod
@@ -1364,6 +1435,49 @@ class Library(QObject):
             return None
         return pick
 
+    def _confirmedRenameRecord(self, path):
+        """Only a confirmed exact choice for the same native file is trusted."""
+        record = self._renameIdentified.get(self._renameKey(path))
+        if not isinstance(record, dict):
+            return None
+        try:
+            st = os.lstat(path)
+            if (not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400
+                    or record.get("stamp") != self._renameStamp(st)):
+                return None
+            kind = record.get("kind")
+            if kind not in ("movies", "tv", "anime") or not self._providerId(record.get("id")):
+                return None
+            title, year = record.get("title"), record.get("year")
+            if not isinstance(title, str) or not title.strip() or len(title) > 1024:
+                return None
+            if type(year) is not int or not 0 <= year <= 9999:
+                return None
+            if kind != "movies" and (type(record.get("season")) is not int
+                    or not 0 <= record["season"] <= 99 or type(record.get("episode")) is not int
+                    or not 1 <= record["episode"] <= 999):
+                return None
+            return record
+        except (OSError, ValueError, TypeError):
+            return None
+
+    def _confirmedRenameItem(self, raw, record):
+        if not record:
+            return raw
+        out = dict(raw)
+        out.pop("fromMeta", None)
+        if record["kind"] == "movies":
+            for key in ("show", "season", "episode", "epTitle"):
+                out.pop(key, None)
+            out.update(kind="movie", category="movie", title=record["title"],
+                       year=record["year"], edition=out.get("edition", ""))
+        else:
+            for key in ("title", "edition"):
+                out.pop(key, None)
+            out.update(kind="episode", category=record["kind"], show=record["title"],
+                       year=record["year"], season=record["season"], episode=record["episode"], epTitle="")
+        return out
+
     def _resolveProviderIdentity(self, it, scope):
         exact = self._validProviderIdentity(it, self._providerPicks.get(scope)) if scope else None
         if exact:
@@ -1447,6 +1561,11 @@ class Library(QObject):
         if not path:
             return None
         key = self._renameKey(path)
+        # A confirmed rename is an exact, native-stamped per-file choice.
+        # A replacement at that same path must not inherit the stale cache.
+        if key in self._renameIdentified:
+            record = self._confirmedRenameRecord(path)
+            return {k: record[k] for k in ("kind", "id", "title", "year")} if record else None
         if key in self._providerResolved:
             return dict(self._providerResolved[key])
         # Preserve explicit choices for a directly opened file not yet in the
@@ -1468,8 +1587,15 @@ class Library(QObject):
         scope = self._providerScopes.get(key)
         if not scope:
             return (str(path),)
+        # A per-file selection must never spread through a similarly named
+        # but unrelated group; ordinary scoped picks must not overwrite it.
+        exact = self._confirmedRenameRecord(path)
         return tuple(it["path"] for k, it in self._parsedByKey.items()
-                     if self._providerScopes.get(k) == scope and k not in self._pendingRenamePaths)
+                     if self._providerScopes.get(k) == scope and k not in self._pendingRenamePaths
+                     and (all(self._providerResolved.get(k, {}).get(field) == exact[field]
+                              for field in ("kind", "id", "year"))
+                          and bool(self._confirmedRenameRecord(it["path"])) if exact
+                          else not self._confirmedRenameRecord(it["path"])))
 
     @Slot(str, result=str)
     def groupIdFor(self, path):
@@ -1507,13 +1633,24 @@ class Library(QObject):
         old_groups = {self.groupIdFor(p) for p in affected}
         old_groups.discard("")
         picks = dict(self._providerPicks)
-        picks[scope] = identity
+        file_choices = dict(self._renameIdentified)
+        exact = self._confirmedRenameRecord(path)
         try:
-            self._writeRenameJson("provider-identities.json", picks)
+            if exact:
+                for selected in affected:
+                    k = self._renameKey(selected)
+                    record = self._confirmedRenameRecord(selected)
+                    if record:
+                        file_choices[k] = dict(record, **identity)
+                self._writeRenameJson("rename-identities.json", file_choices)
+            else:
+                picks[scope] = identity
+                self._writeRenameJson("provider-identities.json", picks)
         except OSError:
             _log("library", "Couldn't save the selected catalog identity.", "warn")
             return ()
         self._providerPicks = picks
+        self._renameIdentified = file_choices
         for p in affected:
             self._sure.pop(self._renameKey(p), None)
         self._build(list(self._allParsed.values()))
@@ -1561,7 +1698,16 @@ class Library(QObject):
         # Reclassify cached indexes as well as freshly scanned indexes before
         # constructing any cards or initiating metadata/poster work.
         self._allParsed = {it["path"]: it for it in parsed}
-        self._parsedByKey = {self._renameKey(p): it for p, it in self._allParsed.items()}
+        # Keep raw scan/cache data unchanged. Exact confirmed identities are
+        # applied only to their stamped native files in the presentation model.
+        confirmed = {}
+        for p in self._allParsed:
+            if self._renameKey(p) in self._renameIdentified:
+                record = self._confirmedRenameRecord(p)
+                if record:
+                    confirmed[self._renameKey(p)] = record
+        self._parsedByKey = {self._renameKey(p): self._confirmedRenameItem(it, confirmed.get(self._renameKey(p)))
+                             for p, it in self._allParsed.items()}
         self._providerScopes = {k: self._providerScope(it) for k, it in self._parsedByKey.items()}
         legacy_scopes = {}
         for k, it in self._parsedByKey.items():
@@ -1575,13 +1721,20 @@ class Library(QObject):
         resolved_by_path = {}
         for k, it in self._parsedByKey.items():
             scope = self._providerScopes[k]
+            if k in confirmed:
+                resolved_by_path[k] = {name: confirmed[k][name] for name in ("kind", "id", "title", "year")}
+                continue
+            if k in self._renameIdentified:
+                # This path was replaced; do not revive its previous pick
+                # through an ambiguous local folder/legacy title match.
+                continue
             if scope and scope not in resolved_by_scope:
                 resolved_by_scope[scope] = self._resolveProviderIdentity(it, scope)
             if scope and resolved_by_scope.get(scope):
                 resolved_by_path[k] = resolved_by_scope[scope]
         self._providerResolved = resolved_by_path
         self._groupByPath = {}
-        movies_only = [it for it in self._allParsed.values() if it.get("kind") == "movie"]
+        movies_only = [it for it in self._parsedByKey.values() if it.get("kind") == "movie"]
         self._movieTitles = Counter(str(it.get("title") or "").casefold() for it in movies_only)
         self._movieIdentities = Counter((str(it.get("title") or "").casefold(), it.get("year") or 0) for it in movies_only)
         self._updateRenameCandidates()
@@ -1591,8 +1744,7 @@ class Library(QObject):
         for raw in self._allParsed.values():
             if raw["kind"] in ("episode", "special") and raw.get("year"):
                 show_years.setdefault((raw["category"], _key(raw["show"])), set()).add(raw["year"])
-        for raw in self._allParsed.values():
-            it = raw
+        for it in self._parsedByKey.values():
             if self._renameKey(it["path"]) in self._pendingRenamePaths:
                 if it.get("kind") == "movie":
                     pending_posters.add(self.posterFor(it))
@@ -1702,9 +1854,10 @@ class Library(QObject):
 
     def item(self, path):
         cached = self._byPath.get(path)
-        if cached:
+        record = self._confirmedRenameRecord(path) if self._renameKey(path) in self._renameIdentified else None
+        if cached and (self._renameKey(path) not in self._renameIdentified or record):
             return cached
-        it = parse(path, "")
+        it = self._confirmedRenameItem(parse(path, ""), record)
         identity = self.providerIdentity(path)
         if identity:
             it["category"] = "movie" if identity["kind"] == "movies" else identity["kind"]
@@ -1746,7 +1899,15 @@ class Library(QObject):
                 ep = (m or {}).get("episode") or {}
                 if not r or not ep.get("episode"):
                     continue
-                key = (int(ep.get("season") or 1), int(ep["episode"]))
+                exact_record = self._confirmedRenameRecord(pth)
+                if exact_record and exact_record["kind"] != "movies":
+                    # A cached pre-rename answer for the same provider ID
+                    # must not mark a different episode watched.
+                    key = (exact_record["season"], exact_record["episode"])
+                    if (int(ep.get("season", 1)), int(ep["episode"])) != key:
+                        continue
+                else:
+                    key = (int(ep.get("season") or 1), int(ep["episode"]))
                 sure[os.path.normcase(pth)] = r["status"] == "completed" or key in {tuple(w) for w in r.get("watched") or []}
                 if sure[os.path.normcase(pth)]:
                     h = self._hist.setdefault(os.path.normcase(pth), {})
@@ -1797,6 +1958,8 @@ class Library(QObject):
                                    and sure.get(os.path.normcase(e["path"])) is not False]
                         if r["kind"] == "shows" and (seen or not r.get("count")):
                             for e in eps:
+                                if self.isRenamePending(e["path"]):
+                                    continue
                                 k = os.path.normcase(e["path"])
                                 h = self._hist.get(k) or {}
                                 if (e["season"], e["episode"]) not in seen and not sure.get(k) \
@@ -1804,6 +1967,8 @@ class Library(QObject):
                                     h["watched"] = False
                                     changed = True
                 for pth in targets:
+                    if self.isRenamePending(pth):
+                        continue
                     h = self._hist.setdefault(os.path.normcase(pth), {})
                     if not h.get("watched"):
                         h["watched"] = True
@@ -2094,6 +2259,9 @@ class Library(QObject):
     renameUndoAvailable = Property(bool, lambda self: self._renameUndo is not None,
                                    notify=renameUndoChanged)
     renameCandidates = Property("QVariantList", lambda self: self._renameCandidates, notify=changed)
+    unresolvedVideos = Property("QVariantList", lambda self: self._unresolvedVideos, notify=changed)
+    renamePendingFiles = Property("QVariantList", lambda self: self._unresolvedVideos, notify=changed)
+    unresolvedCount = Property(int, lambda self: len(self._unresolvedVideos), notify=changed)
 
     @staticmethod
     def _renameKey(path):
@@ -2166,7 +2334,9 @@ class Library(QObject):
         if not path:
             return False
         key = self._renameKey(path)
-        return key in self._pendingRenamePaths or key in self._renamedOldPaths
+        return (key in self._pendingRenamePaths or key in self._renamedOldPaths
+                or (key in self._renameIdentified and key in self._providerResolved
+                    and not self._confirmedRenameRecord(path)))
 
     def _placeholderLabel(self, label, placeholder, field):
         """Metadata echoing the unnamed stem is not an actual media identity.
@@ -2194,12 +2364,12 @@ class Library(QObject):
         return bool(fallback) and label.casefold() == fallback.casefold()
 
     def _bareNeedsName(self, it, placeholder):
+        if self._providerResolved.get(self._renameKey(placeholder.path)):
+            return False
         if not placeholder.bare:
             return True
         if not it:
             return True
-        if self._providerResolved.get(self._renameKey(placeholder.path)):
-            return False
         if it["kind"] == "episode" and it.get("show") not in ("", "Unknown", None):
             # Already recognized by actual episode metadata or season folder.
             return False
@@ -2234,6 +2404,97 @@ class Library(QObject):
                      if self._bareNeedsName(self._parsedByKey.get(self._renameKey(p.path)), p))
 
     @staticmethod
+    def _opaqueRenameName(stem):
+        """Specific locally meaningless filenames, never a failed search.
+
+        Bare numerals, short letter names, ordinary words and titled releases
+        may be genuine movies. The separate contextual placeholder detector
+        handles proven numeric cohorts; do not expand it by guessing titles.
+        """
+        value = stem.strip()
+        if not any(c.isalnum() for c in value):
+            return True
+        if re.fullmatch(r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value):
+            return True
+        if re.fullmatch(r"(?i)[0-9a-f]{24,64}", value) and any(c.isdigit() for c in value):
+            return True
+        if re.fullmatch(r"(?i)(?:video|file|download|recording|clip|untitled|new[ ._-]+video)[ ._-]*\(?[0-9]{1,5}\)?", value):
+            return True
+        # Release-tag-only bundles are not a title, but a single bracketed
+        # name such as [REC] can be a real movie.
+        if not _clean(value) and _QUALITY.search(value):
+            return True
+        return False
+
+    def _unrecognizedRenameReason(self, path, it):
+        """Require positive local evidence of missing identity.
+
+        No network response, missing poster, account state, timeout or
+        provider match cache ever enters this decision.
+        """
+        if not it or self._providerResolved.get(self._renameKey(path)):
+            return ""
+        stem = os.path.splitext(os.path.basename(path))[0]
+        kind = it.get("kind")
+        if kind in ("episode", "special"):
+            show = str(it.get("show") or "").strip()
+            if show and show.casefold() != "unknown":
+                return ""
+            # "Unknown S01E01" can literally be someone's named show;
+            # don't confuse that supplied title with our fallback sentinel.
+            marker = SE.search(stem) or XE.search(stem)
+            if marker and _clean(stem[:marker.start()]):
+                return ""
+            if it.get("fromMeta") and show and it.get("year"):
+                return ""
+            if kind == "special" and it.get("epTitle") and not self._opaqueRenameName(str(it["epTitle"])):
+                return ""
+            return "Missing series title"
+        if kind != "movie":
+            return ""
+        title = str(it.get("title") or "").strip()
+        if it.get("year") and title and not self._opaqueRenameName(title):
+            return ""
+        if it.get("fromMeta") and title and not self._opaqueRenameName(title):
+            # A meaningful tag may rescue an otherwise opaque filename.
+            fallback = str(parse(path, self.root()).get("title") or "").strip()
+            if title.casefold() != fallback.casefold():
+                return ""
+        if not title or self._opaqueRenameName(stem):
+            return "Filename has no recognizable title"
+        return ""
+
+    def _renameInventoryRow(self, path, it, placeholder=None, reason="", folder_ok=True):
+        folder, name = os.path.dirname(path), os.path.basename(path)
+        kind = (it or {}).get("kind")
+        season, episode = -1, 0
+        if placeholder is not None:
+            season = placeholder.season if placeholder.season is not None else -1
+            episode = placeholder.episode
+        elif kind == "episode":
+            try:
+                season, episode = int(it.get("season", -1)), int(it.get("episode") or 0)
+            except (ValueError, TypeError):
+                pass
+        title = "" if reason else str((it or {}).get("show" if kind in ("episode", "special") else "title") or "")
+        suggestion = "" if reason else "movies" if kind == "movie" else str((it or {}).get("category") or "")
+        stamp = ""
+        if folder_ok:
+            try:
+                stamp = self._renameSelectionStamp(path)
+            except (OSError, ValueError, TypeError):
+                pass
+        return {"path": path, "file": name, "fileName": name, "folder": folder,
+                "title": title, "reason": reason or "Choose its correct identity",
+                "kind": suggestion, "season": season, "episode": episode,
+                "stamp": stamp, "eligible": bool(stamp)}
+
+    @staticmethod
+    def _renameInventorySort(row):
+        return (row["folder"].casefold(), row["episode"] if row["episode"] > 0 else 99999,
+                row["fileName"].casefold())
+
+    @staticmethod
     def _candidate(folder, detected, manual=False):
         seasons = {p.season for p in detected}
         season = str(next(iter(seasons))) if len(seasons) == 1 and None not in seasons else ""
@@ -2244,23 +2505,52 @@ class Library(QObject):
         groups = {}
         for path in self._allParsed:
             groups.setdefault(os.path.dirname(path), []).append(path)
-        rows, pending = [], set()
+        rows, pending, unresolved = [], set(), []
         for folder, paths in groups.items():
             detected = self._renameDetected(paths)
+            ph_by_key = {self._renameKey(ph.path): ph for ph in detected}
+            group_files = []
+            needed = []
+            for path in paths:
+                key = self._renameKey(path)
+                it = self._parsedByKey.get(key) or {}
+                ph = ph_by_key.get(key)
+                reason = self._unrecognizedRenameReason(path, it)
+                if ph is not None and ph.bare:
+                    reason = "Numbered file needs a series title"
+                elif (ph is not None and (ph.season is not None or re.fullmatch(
+                          r"0+ +\([0-9]+\)", os.path.splitext(os.path.basename(path))[0]))
+                      and it.get("kind") == "movie"
+                      and self._placeholderLabel(it.get("title"), ph, "title")):
+                    # A season-coded placeholder which the local parser
+                    # couldn't classify as an actual show is not a movie.
+                    # A bare numeric title without a season marker stays
+                    # protected by the ordinary numeric-film rules.
+                    reason = "Season-coded file needs a series title"
+                if reason:
+                    pending.add(key)
+                if reason or ph is not None:
+                    needed.append((path, it, ph, reason))
+            # Snapshot only review/manual candidates, not the whole library.
+            # A folder that disappeared, or traverses a link outside the
+            # configured root, is non-actionable during a cached refresh.
+            if needed:
+                try:
+                    self._renameFolder(folder)
+                    folder_ok = True
+                except (OSError, ValueError):
+                    folder_ok = False
+                for path, it, ph, reason in needed:
+                    row = self._renameInventoryRow(path, it, ph, reason, folder_ok)
+                    if reason:
+                        unresolved.append(row)
+                    if ph is not None:
+                        group_files.append(row)
             if detected:
-                rows.append(self._candidate(folder, detected))
-                for ph in detected:
-                    # Existing explicit season/episode codes may already have
-                    # a valid show from their containing folder or metadata.
-                    # A genuinely titleless S01E01 must never be sent to a
-                    # provider as a show named "Unknown".
-                    key = self._renameKey(ph.path)
-                    it = self._parsedByKey.get(key) or {}
-                    titleless = (not ph.bare and SE.fullmatch(os.path.splitext(os.path.basename(ph.path))[0])
-                                 and it.get("kind") == "episode" and it.get("show") in ("", "Unknown", None))
-                    if ph.bare or titleless:
-                        pending.add(key)
+                rows.append(dict(self._candidate(folder, detected),
+                                 files=sorted(group_files, key=self._renameInventorySort)))
         self._pendingRenamePaths = frozenset(pending)
+        self._unresolvedVideos = sorted(unresolved, key=self._renameInventorySort)
         self._renameCandidates = sorted(rows, key=lambda r: (r["label"].casefold(), r["folder"].casefold()))
 
     @Slot(str, result="QVariantList")
@@ -2276,9 +2566,30 @@ class Library(QObject):
     def inspectRenameFolder(self, folder):
         try:
             folder, media, _, _ = self._renameListing(folder)
-            return self._candidate(folder, self._renameDetected(media, manual=True), manual=True)
+            detected = self._renameDetected(media, manual=True)
+            files = [self._renameInventoryRow(ph.path, self._parsedByKey.get(self._renameKey(ph.path)), ph)
+                     for ph in detected]
+            return dict(self._candidate(folder, detected, manual=True),
+                        files=sorted(files, key=self._renameInventorySort))
         except (ValueError, OSError) as e:
             return {"error": str(e) if isinstance(e, ValueError) else "Couldn't read the selected folder."}
+
+    @Slot(str, result="QVariantList")
+    def renameFiles(self, folder):
+        """Explicit immediate-folder inventory; no network or whole-drive walk."""
+        try:
+            from .rename_plan import detect_placeholders
+            folder, media, _, _ = self._renameListing(folder)
+            placeholders = {self._renameKey(ph.path): ph for ph in detect_placeholders(media, allow_bare=True)}
+            rows = []
+            for path in media:
+                key = self._renameKey(path)
+                it = self._parsedByKey.get(key) or parse(path, self.root())
+                rows.append(self._renameInventoryRow(path, it, placeholders.get(key),
+                                                     self._unrecognizedRenameReason(path, it)))
+            return sorted(rows, key=self._renameInventorySort)
+        except (OSError, ValueError, TypeError):
+            return []
 
     @staticmethod
     def _renameProblem(message):
@@ -2317,16 +2628,30 @@ class Library(QObject):
         return os.path.join(self._settings.folder, "resume",
                             hashlib.md5(os.path.abspath(path).encode("utf-8")).hexdigest().upper())
 
+    renameCatalogChoice = staticmethod(lambda token: None)
+
+    @staticmethod
+    def _renameSelectionStamp(path):
+        st = os.lstat(path)
+        if (not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & (0x400 | 0x1000 | 0x40000 | 0x400000)
+                or st.st_nlink != 1):
+            raise ValueError("The selected file isn't an ordinary local video.")
+        return ":".join(str(x) for x in Library._renameStamp(st))
+
     def _checkRenameHistory(self, pairs):
         sources = {self._renameKey(a) for a, _ in pairs}
+        resume_sources = {self._resumeName(a) for a, _ in pairs if os.path.splitext(a)[1].lower() in VIDEO_EXT}
         choices = self._readRenameJson("subs_picked.json")
         synced = self._readRenameJson("synced.json")
         for _, b in pairs:
             key = self._renameKey(b)
             if os.path.splitext(b)[1].lower() in VIDEO_EXT and key in self._hist and key not in sources:
                 raise ValueError("A destination already has saved watch history. Choose a different name rather than overwrite it.")
-            if os.path.splitext(b)[1].lower() in VIDEO_EXT and key not in sources and os.path.lexists(self._resumeName(b)):
+            if (os.path.splitext(b)[1].lower() in VIDEO_EXT and self._resumeName(b) not in resume_sources
+                    and os.path.lexists(self._resumeName(b))):
                 raise ValueError("A destination already has a saved playback position. Choose a different name.")
+            if key not in sources and key in self._renameIdentified:
+                raise ValueError("A destination already has a saved exact media identity. Choose a different name.")
             if key not in sources and (key in choices or key in synced):
                 raise ValueError("A destination already has saved subtitle information. Choose a different name.")
 
@@ -2383,6 +2708,88 @@ class Library(QObject):
             _log("library", f"Rename preview refused ({type(e).__name__}); no files changed.", "warn")
             return dict(base, errors=[str(e) if isinstance(e, (ValueError, RenameError)) else "Couldn't read or validate the selected folder."])
 
+    @Slot("QVariantList", result="QVariantMap")
+    def previewIdentifiedRename(self, selections):
+        """Freeze exact catalogue selections and source identities; no file writes."""
+        from .rename_plan import plan_identified_rename
+        from .rename_transaction import RenameError, prepare_rename
+        self._renamePreview = None
+        base = {"token": "", "rows": [], "videos": 0, "sidecars": 0, "errors": [], "skipped": []}
+        guard = self._renameGuard()
+        if guard:
+            return dict(base, errors=[guard])
+        try:
+            if not selections or len(selections) > 512:
+                raise ValueError("Select 1 to 512 videos for a rename preview.")
+            folders, chosen, stamps = {}, [], {}
+            def number(value, limit, allow_zero):
+                if value in ("", None, -1, "-1"):
+                    return None
+                if isinstance(value, bool) or not re.fullmatch(r"[0-9]{1,3}", str(value)):
+                    raise ValueError("Enter a valid season and episode number.")
+                n = int(value)
+                if not (0 if allow_zero else 1) <= n <= limit:
+                    raise ValueError("Season must be 0–99 and episode must be 1–999.")
+                return n
+            for item in selections:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    raise ValueError("Select a video from the local Library.")
+                path = item["path"]
+                if not os.path.isabs(path):
+                    raise ValueError("Select a video from the local Library.")
+                folder = self._renameFolder(os.path.dirname(path))
+                if folder not in folders:
+                    if len(folders) >= 32:
+                        raise ValueError("Review at most 32 folders in one batch. Split larger selections.")
+                    folders[folder] = self._renameListing(folder)
+                    if sum(len(row[2]) for row in folders.values()) > 16384:
+                        raise ValueError("The selected folders contain too many files for one safe preview. Split the batch.")
+                listing = folders[folder]
+                if path not in listing[1]:
+                    raise ValueError("A selected file is no longer available for rename. Refresh the list.")
+                stamp = item.get("stamp")
+                if not isinstance(stamp, str) or stamp != self._renameSelectionStamp(path):
+                    raise ValueError("A selected file changed. Refresh the list and select it again.")
+                if self._renameKey(path) in stamps:
+                    raise ValueError("A video was selected more than once.")
+                stamps[self._renameKey(path)] = stamp
+                identity = self.renameCatalogChoice(item.get("choice"))
+                if not identity:
+                    raise ValueError("Select an exact Simkl search result again; the selection expired.")
+                kind = identity["kind"]
+                chosen.append(dict(identity, path=path,
+                                   season=None if kind == "movies" else number(item.get("season"), 99, True),
+                                   episode=None if kind == "movies" else number(item.get("episode"), 999, False)))
+            siblings = tuple(p for row in folders.values() for p in row[2])
+            regular = tuple(p for row in folders.values() for p in row[3])
+            plan = plan_identified_rename(chosen, siblings, regular_siblings=regular)
+            if plan.errors or not plan.pairs:
+                return dict(base, errors=list(plan.errors) or ["No files need renaming."], skipped=list(plan.skipped))
+            self._checkRenameHistory(plan.pairs)
+            checked = prepare_rename(plan.pairs, allowed_dirs=list(folders))
+            for row in plan.rows:
+                if stamps.get(self._renameKey(row.source)) != self._renameSelectionStamp(row.source):
+                    raise ValueError("A selected file changed. Refresh the list.")
+            identities = {self._renameKey(row.target): {"kind": row.kind, "id": row.id,
+                           "title": row.title, "year": row.year, "season": row.season, "episode": row.episode,
+                           "stamp": [int(x) for x in stamps[self._renameKey(row.source)].split(":")]}
+                          for row in plan.rows}
+            token = secrets.token_urlsafe(24)
+            rows = [{"oldName": os.path.basename(a), "newName": os.path.basename(b),
+                     "folder": os.path.dirname(a),
+                     "sidecar": os.path.splitext(a)[1].lower() not in VIDEO_EXT} for a, b in checked.pairs]
+            videos = sum(not r["sidecar"] for r in rows)
+            self._renamePreview = (token, self.root(), tuple(folders), checked, time.monotonic(),
+                                   frozenset(map(self._renameKey, siblings)), frozenset(map(self._renameKey, regular)),
+                                   identities)
+            _log("library", f"Identified rename preview: {videos} videos, {len(rows)-videos} sidecars; no files changed.")
+            return dict(base, token=token, rows=rows, videos=videos, sidecars=len(rows)-videos,
+                        skipped=list(plan.skipped))
+        except (ValueError, RenameError, OSError, KeyError, TypeError) as e:
+            _log("library", "Identified rename preview refused; no files changed.", "warn")
+            return dict(base, errors=[str(e) if isinstance(e, (ValueError, RenameError))
+                                      else "Couldn't validate the selected files. Refresh and try again."])
+
     @Slot(str)
     def discardRename(self, token):
         if self._renamePreview and self._renamePreview[0] == token:
@@ -2405,7 +2812,7 @@ class Library(QObject):
         if records != before:
             self._writeRenameJson(name, records)
 
-    def _migrateRenamed(self, pairs, original_names=None):
+    def _migrateRenamed(self, pairs, original_names=None, identities=None):
         """Only confirmed, completed moves reach here. Never send account writes
         or transfer subtitle-provider identities from a previous guess."""
         mapping = {self._renameKey(a): self._renameKey(b) for a, b in pairs}
@@ -2446,12 +2853,30 @@ class Library(QObject):
                         os.rename(src, dst)
                 except OSError:
                     pass
+            self._renameIdentified.pop(old, None)
+            selected = (identities or {}).get(new)
+            if selected:
+                try:
+                    # Native rename preserves file identity; never stamp a
+                    # replacement that may have appeared after handles closed.
+                    if selected.get("stamp") == self._renameStamp(os.lstat(b)):
+                        self._renameIdentified[new] = dict(selected)
+                    else:
+                        warn.append("exact catalog identity")
+                except OSError:
+                    warn.append("exact catalog identity")
             self._renameNames.pop(old, None)
             if original_names is None:
-                try:
-                    self._renameNames[new] = self._renameStamp(os.stat(b))
-                except OSError:
-                    warn.append("identity")
+                if selected:
+                    if new in self._renameIdentified:
+                        self._renameNames[new] = list(selected["stamp"])
+                    else:
+                        self._renameNames.pop(new, None)
+                else:
+                    try:
+                        self._renameNames[new] = self._renameStamp(os.stat(b))
+                    except OSError:
+                        warn.append("identity")
             elif new in original_names:
                 self._renameNames[new] = original_names[new]
             else:
@@ -2466,9 +2891,10 @@ class Library(QObject):
             self._byPath[b] = it
             if prev:
                 self._ctimes.pop(prev["path"], None)
-                if prev["kind"] == "episode":
-                    obsolete_shows.append((self._showHistoryKey(prev_grouped or prev),
-                                            prev["season"], prev["episode"], self._hist.get(new, {}).get("last", 0)))
+                old_item = prev_grouped or prev
+                if old_item["kind"] == "episode":
+                    obsolete_shows.append((self._showHistoryKey(old_item),
+                                            old_item["season"], old_item["episode"], self._hist.get(new, {}).get("last", 0)))
         self._build(list(self._allParsed.values()))
         for _, b in videos:
             it, h = self._byPath.get(b), self._h(b)
@@ -2488,6 +2914,10 @@ class Library(QObject):
             self._writeRenameJson("rename-names.json", self._renameNames)
         except OSError:
             warn.append("filename identity")
+        try:
+            self._writeRenameJson("rename-identities.json", self._renameIdentified)
+        except OSError:
+            warn.append("exact catalog identity")
         try:
             self.saveHistory()
         except OSError:
@@ -2525,27 +2955,37 @@ class Library(QObject):
             return self._renameProblem(guard)
         if not preview or preview[0] != token or preview[1] != self.root() or time.monotonic() - preview[4] > 900:
             return self._renameProblem("This preview expired. Preview the files again.")
-        _, root, folder, plan, _, names, regular = preview
+        _, root, folder, plan, _, names, regular = preview[:7]
+        folders = (folder,) if isinstance(folder, str) else folder
+        identities = preview[7] if len(preview) > 7 else None
         try:
-            _, _, siblings, files = self._renameListing(folder)
+            listings = [self._renameListing(f) for f in folders]
+            siblings = [p for row in listings for p in row[2]]
+            files = [p for row in listings for p in row[3]]
             if names != frozenset(map(self._renameKey, siblings)) or regular != frozenset(map(self._renameKey, files)):
                 return self._renameProblem("The folder changed after preview. Preview the files again.")
             self._checkRenameHistory(plan.pairs)
             before = {self._renameKey(a): self._renameNames[self._renameKey(a)] for a, _ in plan.pairs
                       if self._renameKey(a) in self._renameNames}
+            before_identities = {self._renameKey(a): record for a, _ in plan.pairs
+                                 if (record := self._confirmedRenameRecord(a))}
             self._renameBusy = True
-            result = execute_rename(plan, journal_dir=os.path.join(self._settings.folder, "rename-journal"))
+            # The durable pre-move native journal retains exact choices if
+            # the process stops before profile migration can finish.
+            metadata = {"identified": identities, "previousIdentities": before_identities} if identities else None
+            result = execute_rename(plan, journal_dir=os.path.join(self._settings.folder, "rename-journal"),
+                                    metadata=metadata)
             # From this point the requested media rename is complete. If a
             # bookkeeping write fails, don't pretend the media didn't move.
-            self._renameUndo = (root, folder, result.transaction_id, before, result.pairs)
+            self._renameUndo = (root, folders, result.transaction_id, before, result.pairs, before_identities)
             self.renameUndoChanged.emit()
             try:
-                warning = self._migrateRenamed(result.pairs)
+                warning = self._migrateRenamed(result.pairs, identities=identities)
             except Exception as e:
                 warning = "Files renamed, but some local metadata couldn't be migrated. The rename journal and Undo are retained."
                 _log("library", f"Rename metadata migration incomplete ({type(e).__name__}).", "warn")
-            _log("library", f"Rename confirmed: {len(result.pairs)} files; refreshing selected folder.")
-            self._beginScan(folder)
+            _log("library", f"Rename confirmed: {len(result.pairs)} files; refreshing selected folders.")
+            self._beginScan(folders[0] if len(folders) == 1 else None)
             return {"ok": True, "renamed": len(result.pairs), "warning": warning}
         except (ValueError, RenameError, OSError) as e:
             return self._renameFailure("Rename", e)
@@ -2561,21 +3001,22 @@ class Library(QObject):
         undo = self._renameUndo
         if not undo or undo[0] != self.root():
             return self._renameProblem("There is no current rename to undo.")
-        _, folder, tx, before, forward = undo
+        _, folders, tx, before, forward, before_identities = undo
         try:
-            self._renameFolder(folder)
+            for folder in folders:
+                self._renameFolder(folder)
             self._checkRenameHistory([(b, a) for a, b in forward])
             self._renameBusy = True
             result = undo_rename(os.path.join(self._settings.folder, "rename-journal"), tx)
             self._renameUndo = None
             self.renameUndoChanged.emit()
             try:
-                warning = self._migrateRenamed(result.pairs, original_names=before)
+                warning = self._migrateRenamed(result.pairs, original_names=before, identities=before_identities)
             except Exception as e:
                 warning = "Original filenames restored, but some local metadata couldn't be migrated. The transaction journal is retained."
                 _log("library", f"Undo metadata migration incomplete ({type(e).__name__}).", "warn")
-            _log("library", f"Rename undone: {len(forward)} files; refreshing selected folder.")
-            self._beginScan(folder)
+            _log("library", f"Rename undone: {len(forward)} files; refreshing selected folders.")
+            self._beginScan(folders[0] if len(folders) == 1 else None)
             return {"ok": True, "renamed": len(forward), "warning": warning}
         except (ValueError, RenameError, OSError) as e:
             return self._renameFailure("Undo", e)

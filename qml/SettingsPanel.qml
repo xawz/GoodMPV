@@ -10,6 +10,7 @@ Item {
     objectName: "shortcutSettingsPanel"
     anchors.fill: parent
     signal closed()
+    signal renameReviewRequested()
 
     property color accent: settings.values.accent || "#F59A23"
     readonly property color card: "#17171C"
@@ -150,6 +151,15 @@ Item {
                     var r = g.rows[k]
                     if (q === "" || r.label.toLowerCase().indexOf(q) >= 0 || (r.help || "").toLowerCase().indexOf(q) >= 0)
                         rows.push(r)
+                }
+                // This is a review action, not a stored setting. Keep it in
+                // Library / Folder and searchable without saving fake values.
+                if (t.id === "library" && g.title === "Folder") {
+                    var review = {key:"rescanRename", type:"action", label:"Rescan & Rename",
+                                  help:"Review unidentified video files, select exact Simkl titles and confirm filename changes.",
+                                  opts:"Review files"}
+                    if (q === "" || review.label.toLowerCase().indexOf(q) >= 0 || review.help.toLowerCase().indexOf(q) >= 0)
+                        rows.push(review)
                 }
                 if (rows.length) out.push({ title: q === "" ? g.title : t.label + " · " + g.title, note: q === "" ? g.note : "", rows: rows })
             }
@@ -867,9 +877,12 @@ Item {
         Component {
             id: actionC
             PlainButton {
+                objectName: row.key === "rescanRename" ? "libraryRenameSettingsAction" : ""
                 text: row.opts
+                enabled: row.key !== "rescanRename" || (settings.values.libPath || "") !== "" || library.renameUndoAvailable === true
                 onClicked: {
-                    if (row.key === "cfg") settings.openFolder()
+                    if (row.key === "rescanRename") root.renameReviewRequested()
+                    else if (row.key === "cfg") settings.openFolder()
                     else if (row.key === "reset") resetDlg.open()
                     else if (row.key === "audSaved") { manage.kind = "audio"; manage.open() }
                     else if (row.key === "subSaved") { manage.kind = "sub"; manage.open() }

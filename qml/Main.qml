@@ -41,7 +41,30 @@ ApplicationWindow {
     property bool playedSinceLibrary: false
     readonly property bool nowPlaying: !video.idle
     onNowPlayingChanged: if (nowPlaying) playedSinceLibrary = true
-    onHubShownChanged: if (hubShown) openMenu = "", playedSinceLibrary && (playedSinceLibrary = false, tracker.refreshAfterWatching())
+    onHubShownChanged: {
+        if (hubShown) {
+            openMenu = ""
+            if (playedSinceLibrary) { playedSinceLibrary = false; tracker.refreshAfterWatching() }
+            Qt.callLater(maybeReviewUnresolved)
+        }
+    }
+    onSettingsOpenChanged: if (!settingsOpen) Qt.callLater(maybeReviewUnresolved)
+    onConsoleOpenChanged: if (!consoleOpen) Qt.callLater(maybeReviewUnresolved)
+
+    function openRenameReview(folders, firstReview) {
+        if (renameDialog.opened) return
+        if (hub.visible) hub.releaseSearchFocus()
+        renameDialog.showChoices(folders || library.renameCandidates || [], firstReview === true)
+        if (typeof library.dismissRenameReview === "function") library.dismissRenameReview()
+    }
+    function maybeReviewUnresolved() {
+        if (typeof library.renameReviewPending === "undefined" || !library.renameReviewPending) return
+        // Never interrupt setup, the welcome splash, an update notice, a video
+        // or an open settings/console/menu; the backend retains the pending flag.
+        if (!hubShown || wizardLoader.active || welcome.shown || settingsOpen || consoleOpen ||
+                updatePanel.visible || openMenu !== "" || renameDialog.opened || library.scanning) return
+        openRenameReview(library.renameCandidates, true)
+    }
     readonly property string roomText: together.state === "reconnecting" ? "Watch together · Reconnecting…" : together.state === "in" ? "Watch together · " + together.room + " · " + together.users.length + (together.users.length === 1 ? " person" : " people") : ""
 
     property bool uiShown: true
@@ -512,7 +535,7 @@ ApplicationWindow {
         onPlay: (path, playlist) => win.playFrom(path, playlist)
         onOpenSettings: win.openSettings()
         onToast: (m) => win.toast(m)
-        onRenameAttempted: win.fwdStack = []  // route paths may no longer exist
+        onRequestRenameReview: folders => win.openRenameReview(folders, false)
         // Transfer focus directly while Hub's search field still holds it.
         // Clearing it first can leave Qt's internal root item focused.
         onSearchFocusReleased: {
@@ -1651,7 +1674,10 @@ ApplicationWindow {
     UpdatePanel {
         id: updatePanel
         z: 95; accent: win.accent
-        onClosed: if (!win.settingsOpen) keys.forceActiveFocus()
+        onClosed: {
+            if (!win.settingsOpen) keys.forceActiveFocus()
+            Qt.callLater(win.maybeReviewUnresolved)
+        }
         Connections { target: updates; function onShowPanel(check) { updatePanel.open(check) } }
         // once after an update: what changed
         Component.onCompleted: if (startFiles.length === 0 && updates.justUpdated()) Qt.callLater(() => updatePanel.open(false, true))
@@ -1673,15 +1699,38 @@ ApplicationWindow {
         source: "SettingsPanel.qml"
         onLoaded: item.forceActiveFocus()
         Connections { target: settingsLoader.item; function onClosed() { win.settingsOpen = false; keys.forceActiveFocus() }
-                      function onZoomNote(m) { win.toast(m) } }
+                      function onZoomNote(m) { win.toast(m) }
+                      function onRenameReviewRequested() { win.openRenameReview(null, false) } }
     }
 
+    RenameEpisodes {
+        id: renameDialog
+        parent: win.contentItem
+        controller: library
+        catalog: typeof renameCatalog !== "undefined" ? renameCatalog : null
+        accent: win.accent
+        libraryRoot: settings.values.libPath || ""
+        onOperationAttempted: win.fwdStack = []
+        onClosed: {
+            if (win.settingsOpen && settingsLoader.item) settingsLoader.item.forceActiveFocus()
+            else keys.forceActiveFocus()
+            Qt.callLater(win.maybeReviewUnresolved)
+        }
+    }
+    Connections {
+        target: library
+        ignoreUnknownSignals: true
+        function onRenameReviewRequested() { Qt.callLater(win.maybeReviewUnresolved) }
+        function onRenameReviewChanged() { Qt.callLater(win.maybeReviewUnresolved) }
+        function onScanningChanged() { if (!library.scanning) Qt.callLater(win.maybeReviewUnresolved) }
+    }
     Loader {
         id: wizardLoader
         anchors.fill: parent
         z: 70
         active: win.cfg.firstRun === true && !selftest && startFiles.length === 0
         source: "Wizard.qml"
+        onActiveChanged: if (!active) Qt.callLater(win.maybeReviewUnresolved)
         onLoaded: item.player = video
         Connections { target: wizardLoader.item; function onFinished() { welcome.greet(true); wizardLoader.active = false; keys.forceActiveFocus() } }
     }
@@ -1691,6 +1740,7 @@ ApplicationWindow {
         id: welcome
         // decided once at launch: finishing the wizard later must not bring this up (it was a black screen)
         property bool shown: false
+        onShownChanged: if (!shown) Qt.callLater(win.maybeReviewUnresolved)
         property bool fadeIn: false
         property bool firstTime: false          // right after the wizard: "Welcome to your library"
         anchors.fill: parent

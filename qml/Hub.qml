@@ -30,12 +30,14 @@ Rectangle {
     signal detailOpened()
     signal searchFocusReleased()
     signal renameAttempted()
+    signal requestRenameReview(var folders)
     property string roomText: ""
     property string roomTip: ""
     readonly property var renameCandidates: typeof library.renameCandidates !== "undefined" ? library.renameCandidates : []
+    readonly property int unresolvedCount: typeof library.unresolvedCount !== "undefined" ? Number(library.unresolvedCount) : 0
     function openRenameFolders(folders) {
         releaseSearchFocus()
-        renameDialog.showChoices(folders || renameCandidates)
+        requestRenameReview(folders || renameCandidates)
     }
 
     // Library zoom (Ctrl +/−, Ctrl+wheel): the pages under the title bar are laid out for a
@@ -494,19 +496,6 @@ Rectangle {
                 ToolTip.text: statusText
                 ToolTip.delay: 600
             }
-            Button {
-                id: headerRename
-                objectName: "libraryRenameButton"
-                visible: typeof library.previewRename === "function"
-                enabled: !library.scanning && ((settings.values.libPath || "") !== "" || library.renameUndoAvailable === true)
-                height: 30; leftPadding: 11; rightPadding: 11
-                text: "Rescan & Rename"
-                onClicked: hub.openRenameFolders(hub.renameCandidates)
-                contentItem: Text { text: headerRename.text; color: headerRename.enabled ? hub.text1 : hub.text2; font.pixelSize: 12; font.weight: Font.DemiBold; verticalAlignment: Text.AlignVCenter }
-                background: Rectangle { radius: 8; color: headerRename.hovered ? "#303039" : "#202027"; border.color: "#34343C" }
-                ToolTip.visible: hovered; ToolTip.delay: 500; ToolTip.text: "Review numbered episodes and rename them using an exact show title and season"
-            }
-            // search
             TextField {
                 id: searchField
                 objectName: "librarySearchField"
@@ -1164,7 +1153,7 @@ Rectangle {
             }
             // empty / no folder
             Column {
-                visible: !library.scanning && library.sections.length === 0 && hub.query === "" && hub.renameCandidates.length === 0
+                visible: !library.scanning && library.sections.length === 0 && hub.query === "" && hub.renameCandidates.length === 0 && hub.unresolvedCount === 0
                 width: parent.width; spacing: 12; topPadding: 80
                 Text { anchors.horizontalCenter: parent.horizontalCenter; text: settings.values.libPath ? "Nothing found in your library folder" : "Choose your library folder"
                     color: hub.text1; font.pixelSize: 20; font.weight: Font.DemiBold }
@@ -1181,24 +1170,14 @@ Rectangle {
             Rectangle {
                 id: renameBanner
                 objectName: "libraryRenameBanner"
-                visible: hub.query === "" && !library.scanning && hub.renameCandidates.length > 0
-                width: parent.width; height: visible ? renameNotice.implicitHeight + 24 : 0
+                visible: hub.query === "" && !library.scanning && (hub.unresolvedCount > 0 || hub.renameCandidates.length > 0)
+                width: parent.width; height: visible ? unresolvedText.implicitHeight + 24 : 0
                 radius: 10; color: "#211C16"; border.color: "#584329"
-                WrapFlow {
-                    id: renameNotice; x: 12; y: 12; width: parent.width - 24; spacing: 10
-                    Column {
-                        width: Math.max(180, Math.min(parent.width, 380)); spacing: 4
-                        Text { width: parent.width; text: hub.renameCandidates.length + (hub.renameCandidates.length === 1 ? " folder has numbered videos to identify" : " folders have numbered videos to identify")
-                            wrapMode: Text.WordWrap; color: "#FFD19A"; font.pixelSize: 14; font.weight: Font.DemiBold }
-                        Text { width: parent.width; text: "Identify the show and season, then review the proposed names."; wrapMode: Text.WordWrap; color: hub.text2; font.pixelSize: 12 }
-                    }
-                    Button {
-                        objectName: "libraryRenameSuggested"
-                        height: 36; leftPadding: 12; rightPadding: 12; text: "Rescan & Rename"
-                        onClicked: hub.openRenameFolders(hub.renameCandidates)
-                        contentItem: Text { text: parent.text; color: "#17120A"; font.pixelSize: 13; font.weight: Font.DemiBold; verticalAlignment: Text.AlignVCenter }
-                        background: Rectangle { radius: 8; color: parent.hovered ? Qt.lighter(hub.accent, 1.08) : hub.accent }
-                    }
+                Column {
+                    id: unresolvedText; x: 12; y: 12; width: parent.width - 24; spacing: 4
+                    Text { width: parent.width; text: hub.unresolvedCount > 0 ? hub.unresolvedCount + (hub.unresolvedCount === 1 ? " video needs identification" : " videos need identification") : "Numbered videos are available to review"
+                        wrapMode: Text.WordWrap; color: "#FFD19A"; font.pixelSize: 14; font.weight: Font.DemiBold }
+                    Text { width: parent.width; text: "Review in Settings → Library → Rescan & Rename."; wrapMode: Text.WordWrap; color: hub.text2; font.pixelSize: 12 }
                 }
             }
             Item { visible: renameBanner.visible; width: 1; height: visible ? 24 : 0 }
@@ -1719,16 +1698,6 @@ Rectangle {
                             Text { text: resumeBtn.text; color: "#1A1206"; font.pixelSize: 14; font.weight: Font.Bold; anchors.verticalCenter: parent.verticalCenter } }
                         leftPadding: 18; rightPadding: 18
                         background: Rectangle { radius: 10; color: resumeBtn.hovered ? Qt.lighter(hub.accent, 1.08) : hub.accent }
-                    }
-                    Button {
-                        id: showRename
-                        objectName: "libraryRenameShow"
-                        visible: showFlick.localValid && showFlick.renameFolders.length > 0
-                        enabled: !library.scanning
-                        height: 42; leftPadding: 16; rightPadding: 16; text: "Rescan & Rename"
-                        onClicked: hub.openRenameFolders(showFlick.renameFolders)
-                        contentItem: Text { text: showRename.text; color: hub.text1; font.pixelSize: 14; font.weight: Font.DemiBold; verticalAlignment: Text.AlignVCenter }
-                        background: Rectangle { radius: 10; color: showRename.hovered ? "#66000000" : "#47000000"; border.color: "#2EFFFFFF" }
                     }
                     // the season you're looking at on ext.to + uindex.org (anime: nyaa.si), then its MyAnimeList page
                     WrapFlow {
@@ -2305,15 +2274,6 @@ Rectangle {
                 }
             }
         }
-    }
-
-    RenameEpisodes {
-        id: renameDialog
-        parent: hub
-        controller: library
-        accent: hub.accent
-        libraryRoot: settings.values.libPath || ""
-        onOperationAttempted: hub.renameAttempted()
     }
 
     FolderDialog {

@@ -332,6 +332,9 @@ def main():
     from goodmpv.global_search import GlobalSearch
     from goodmpv.rating_sources import RatingSources
     globalSearch = GlobalSearch(settings, simkl, app)
+    from goodmpv.rename_catalog import RenameCatalog
+    renameCatalog = RenameCatalog(settings, simkl, app)
+    library.renameCatalogChoice = renameCatalog.resolve
     ratingSources = RatingSources(settings, simkl, app)
     showInfo = ShowInfo(settings, library, simkl, mal, tracker)
     showInfo.attachRatingSources(ratingSources)
@@ -397,6 +400,7 @@ def main():
     ctx.setContextProperty("tracker", tracker)
     ctx.setContextProperty("showInfo", showInfo)
     ctx.setContextProperty("globalSearch", globalSearch)
+    ctx.setContextProperty("renameCatalog", renameCatalog)
     ctx.setContextProperty("together", together)
     ctx.setContextProperty("subs", subs)
     ctx.setContextProperty("anime4k", anime4k)
@@ -438,6 +442,7 @@ def main():
     code = app.exec()
     anime4k.close()
     globalSearch.close()
+    renameCatalog.close()
     ratingSources.close()
     showInfo.closeCatalog()
     arStatus.close()

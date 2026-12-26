@@ -1,4 +1,8 @@
 [
+ {"version": "1.2.11", "date": "2026-12-27", "items": [
+  "Rescan & Rename is now in Settings. Select individual files or numbered episode groups, search Simkl for the exact movie, TV show or anime, and confirm a preview before any filenames or matching subtitle files are changed.",
+  "On new Library setup, GoodMPV offers to review clearly unidentified files after the first successful scan; existing libraries can open the review manually. Exact selections are remembered for the same local file, with the previous watch history and playback position preserved. Undo the latest confirmed rename in the current session."
+ ]},
  {"version": "1.2.10", "date": "2026-12-27", "items": [
   "Fixed a Windows resize cursor sometimes remaining visible over the Library or playback controls after leaving the window edge or restoring the window."
  ]},

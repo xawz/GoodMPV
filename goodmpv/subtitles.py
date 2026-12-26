@@ -863,6 +863,17 @@ class Subtitles(QObject):
 
     def _info(self, path):
         d = self._lib.describe(path)
+        # Explicit catalogue selections may intentionally correct the
+        # filename parser (including movie/anime/TV and an exact episode).
+        # Use that chosen identity, not the former or sanitized raw title.
+        get_item = getattr(self._lib, "item", None)
+        selected = get_item(path) if callable(get_item) else {}
+        if selected.get("providerIdentity"):
+            identity = selected["providerIdentity"]
+            return {"title": identity["title"], "year": identity.get("year", 0),
+                    "kind": "episode" if selected["kind"] == "episode" else "movie",
+                    "season": selected.get("season", 1), "episode": selected.get("episode", 1),
+                    "code": d.get("code", "")}
         from .library import parse
         it = parse(path, "")
         return {"title": d["title"].split(" (")[0] if d["category"] == "movie" else d["title"], "year": it.get("year", 0),

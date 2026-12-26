@@ -415,7 +415,7 @@ def _restore(handles, entries, positions):
     return failures
 
 
-def _execute(plan, journal_dir, active_paths, *, mode="rename", parent_id=None):
+def _execute(plan, journal_dir, active_paths, *, mode="rename", parent_id=None, metadata=None):
     _check_platform()
     with ExitStack() as stack:
         try:
@@ -430,6 +430,11 @@ def _execute(plan, journal_dir, active_paths, *, mode="rename", parent_id=None):
                     raise RenameError("A temporary filename is occupied. Try again.")
             journal = _journal_path(journal_dir, transaction_id)
             header = _journal_header(plan, stages, transaction_id, parent_id=parent_id, mode=mode)
+            if metadata is not None:
+                # Informational only: recovery still uses exclusively the
+                # immutable plan identities and paths; never trust this data
+                # to select or rename any additional source files.
+                header["metadata"] = metadata
             if len(json.dumps(header, ensure_ascii=True)) > _MAX_JOURNAL - 1024:
                 raise RenameError("This preview would exceed the safe recovery journal size.")
             stream = stack.enter_context(open(_long(journal), "x", encoding="utf-8", newline="\n"))
@@ -464,10 +469,10 @@ def _execute(plan, journal_dir, active_paths, *, mode="rename", parent_id=None):
         return RenameResult(plan.pairs, transaction_id)
 
 
-def execute_rename(plan, *, journal_dir, active_paths=()):
+def execute_rename(plan, *, journal_dir, active_paths=(), metadata=None):
     """Commit only the frozen, explicitly confirmed preview."""
     with _LOCK:
-        return _execute(plan, journal_dir, active_paths)
+        return _execute(plan, journal_dir, active_paths, metadata=metadata)
 
 
 def _read_journal(journal_dir, transaction_id):

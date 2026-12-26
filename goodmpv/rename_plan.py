@@ -68,8 +68,12 @@ class PreviewRow:
     source: str
     target: str
     sidecar_count: int
-    episode: int
-    season: int
+    episode: int | None
+    season: int | None
+    kind: str = ""
+    id: int = 0
+    title: str = ""
+    year: int = 0
 
 
 @dataclass(frozen=True)
@@ -463,3 +467,275 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
 
     return RenamePlan(tuple(proposed) if not errors else (), tuple(rows),
                       tuple(dict.fromkeys(errors)), tuple(dict.fromkeys(skipped)), chosen_season)
+
+
+# Catalog titles often contain punctuation forbidden by Win32. Fullwidth
+# equivalents give the user readable names without deleting title characters;
+# the actual unmodified provider title/id remains in the selected identity.
+_FILENAME_PUNCT = str.maketrans({
+    '<': '\uFF1C', '>': '\uFF1E', ':': '\uFF1A', '"': '\uFF02',
+    '/': '\uFF0F', '\\': '\uFF3C', '|': '\uFF5C', '?': '\uFF1F', '*': '\uFF0A',
+})
+_CATALOG_YEAR = re.compile(r"(?:^|[ ._(\[])((?:1[89]|20|21)\d{2})(?=$|[ ._)\]])")
+
+
+def _catalog_filename_title(title):
+    if (not isinstance(title, str) or not title.strip() or not title.strip(" .")
+            or any(not c.isprintable() for c in title)):
+        return None
+    name = title.strip().translate(_FILENAME_PUNCT)
+    if name.endswith('.'):
+        name = name.rstrip('.') + '\uFF0E' * (len(name) - len(name.rstrip('.')))
+    return name
+
+
+def _integer(value, minimum, maximum, *, optional=False):
+    if optional and (value is None or value == ""):
+        return None
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+        number = int(value)
+    else:
+        raise ValueError()
+    if not minimum <= number <= maximum:
+        raise ValueError()
+    return number
+
+
+def _separate_year(title):
+    """Extract only a trailing release year, not a four-digit title itself."""
+    matches = [m for m in _CATALOG_YEAR.finditer(title) if m.start() > 0]
+    if matches and re.fullmatch(r"[ )\]]*", title[matches[-1].end():]):
+        return _canonical_show(title[:matches[-1].start()]), int(matches[-1].group(1))
+    return _canonical_show(title), 0
+
+
+def _subtitle_owners(sibling, videos):
+    """All same-directory exact video stems matching this subtitle.
+
+    Index by every possible *dot-boundary* prefix, never substring or fuzzy
+    matching. Comparing normalized keys, but slicing actual spelling at the
+    dot, preserves suffixes even for Unicode/casefold expansions such as ß.
+    """
+    stem, ext = os.path.splitext(os.path.basename(sibling))
+    if ext.casefold() not in _SUB:
+        return (), ()
+    parent = _path_key(os.path.dirname(sibling))
+    matched = [(video, ext) for video in videos.get((parent, _key(stem)), ())]
+    unknown = []
+    for i, char in enumerate(stem):
+        if char != '.':
+            continue
+        owners = videos.get((parent, _key(stem[:i])), ())
+        if not owners:
+            continue
+        tags = stem[i+1:].split('.')
+        if all(tags) and all(_language(tag.casefold()) for tag in tags):
+            matched.extend((video, stem[i:] + ext) for video in owners)
+        else:
+            unknown.extend(owners)
+    return tuple(matched), tuple(unknown)
+
+
+def plan_identified_rename(selections, sibling_paths, *, regular_siblings=None):
+    """Plan one or more explicitly selected, already verified catalog identities.
+
+    Each selection is a dict with path, kind ('movies', 'tv', 'anime'), id,
+    title, year (0/None if unknown), season and episode. Movies have no episode
+    fields; shows use exact explicit values or retain deterministic placeholder
+    indices/season. The caller must bind these selections to actual catalog
+    results (IDs are not validated against any service by this pure function).
+
+    A complete immediate-directory snapshot of every selected parent must be
+    provided. All mappings stay in their original parent, preserve the exact
+    media extension, and include only uniquely matched subtitle companions.
+    Any ambiguity or error blocks the entire plan. No paths are read or written.
+    """
+    errors, skipped, rows, proposed = [], [], [], []
+    try:
+        selected = list(selections)
+        siblings = [_path(p) for p in sibling_paths]
+    except TypeError:
+        return RenamePlan(errors=("Select videos and their directory snapshots.",))
+    if not selected or any(not isinstance(x, dict) for x in selected):
+        return RenamePlan(errors=("Select one or more files with an exact catalog result.",))
+    sources = [_path(x.get('path')) for x in selected]
+    if any(p is None for p in (*sources, *siblings)):
+        return RenamePlan(errors=("Select files in absolute folders.",))
+    keys = [_path_key(p) for p in sources]
+    snapshot = {_path_key(p): p for p in siblings}
+    if len(set(keys)) != len(keys) or len(snapshot) != len(siblings):
+        return RenamePlan(errors=("Duplicate or ambiguous case-insensitive paths in the selection.",))
+    if any(k not in snapshot for k in keys):
+        return RenamePlan(errors=("A selected folder changed. Rescan and preview again.",))
+    actual = [snapshot[k] for k in keys]
+    parents = {_path_key(os.path.dirname(p)): os.path.dirname(p) for p in actual}
+    if any(parents.get(_path_key(os.path.dirname(p))) != os.path.dirname(p) for p in siblings):
+        return RenamePlan(errors=("Supply only exact directory snapshots for the selected files.",))
+    regular = set(snapshot)
+    if regular_siblings is not None:
+        try:
+            paths = [_path(p) for p in regular_siblings]
+        except TypeError:
+            return RenamePlan(errors=("A selected folder changed. Rescan and preview again.",))
+        if any(p is None or _path_key(p) not in snapshot for p in paths):
+            return RenamePlan(errors=("A selected folder changed. Rescan and preview again.",))
+        regular = {_path_key(p) for p in paths}
+    selected_by_key = {}
+    logical = set()
+    logical_names = set()
+    needs_season = False
+    for path, selection in zip(actual, selected):
+        leaf = os.path.basename(path)
+        old, ext = os.path.splitext(leaf)
+        if ext.casefold() not in _VIDEO or _path_key(path) not in regular:
+            errors.append(f"{leaf}: select a regular video file.")
+            continue
+        kind, title = selection.get('kind'), selection.get('title')
+        if kind not in ('movies', 'tv', 'anime'):
+            errors.append(f"{leaf}: choose an exact movie, TV or anime result.")
+            continue
+        safe_title = _catalog_filename_title(title)
+        if not safe_title:
+            errors.append(f"{leaf}: the selected catalog title cannot make a safe filename.")
+            continue
+        try:
+            sid = _integer(selection.get('id'), 1, 2**53 - 1)
+            year = _integer(selection.get('year'), 0, 9999, optional=True) or 0
+            if year and year < 1000:
+                raise ValueError()
+            season = _integer(selection.get('season'), 0, 99, optional=True)
+            episode = _integer(selection.get('episode'), 1, 999, optional=True)
+        except ValueError:
+            errors.append(f"{leaf}: invalid catalog identity, release year, season or episode.")
+            continue
+        if kind == 'movies':
+            if season is not None or episode is not None:
+                errors.append(f"{leaf}: a movie does not have a season or episode number.")
+                continue
+        else:
+            ph = _parse(path, allow_bare=True)
+            # An exact placeholder carries a literal number, never its sort
+            # position. Do not silently change explicit numbering.
+            if ph:
+                if ((season is not None and ph.season is not None and season != ph.season)
+                        or (episode is not None and episode != ph.episode)):
+                    errors.append(f"{leaf}: the chosen episode or season conflicts with the filename's explicit number.")
+                    continue
+                season = ph.season if season is None else season
+                episode = ph.episode if episode is None else episode
+            if season is None or episode is None:
+                needs_season |= season is None
+                errors.append(f"{leaf}: choose the season and episode explicitly.")
+                continue
+        base = f"{safe_title} ({year})" if year else safe_title
+        if kind != 'movies':
+            base += f" S{season:02d}E{episode:02d}"
+        target = os.path.join(os.path.dirname(path), base + ext)
+        problem = _name_error(os.path.basename(target))
+        if problem:
+            errors.append(f"{leaf}: {problem}")
+            continue
+        item_key = (kind, sid, season, episode)
+        name_key = (_path_key(os.path.dirname(path)), _key(base))
+        if item_key in logical or name_key in logical_names:
+            errors.append(f"{leaf}: duplicate catalog episode or movie in the selection.")
+            continue
+        logical.add(item_key)
+        logical_names.add(name_key)
+        if path == target:
+            errors.append(f"{leaf}: already has the selected filename; no rename is needed.")
+            continue
+        selected_by_key[_path_key(path)] = (path, target, base, kind, sid, title, safe_title, year, season, episode)
+    if errors:
+        return RenamePlan(errors=tuple(dict.fromkeys(errors)), needs_season=needs_season)
+
+    # Create a complete same-directory index. A subtitle matching one selected
+    # stem and a different (unselected) video stem still counts as ambiguous.
+    videos = {}
+    for sibling in siblings:
+        stem, ext = os.path.splitext(os.path.basename(sibling))
+        if ext.casefold() in _VIDEO:
+            videos.setdefault((_path_key(os.path.dirname(sibling)), _key(stem)), []).append(sibling)
+    companions = {k: [] for k in selected_by_key}
+    target_videos = {}
+    for item in selected_by_key.values():
+        source, target, base = item[:3]
+        target_videos.setdefault((_path_key(os.path.dirname(target)), _key(base)), []).append(target)
+    for sibling in sorted(siblings, key=_path_key):
+        owners, unknown = _subtitle_owners(sibling, videos)
+        relevant = [(video, suffix) for video, suffix in owners if _path_key(video) in selected_by_key]
+        new_owners, _ = _subtitle_owners(sibling, target_videos)
+        if new_owners and not relevant:
+            errors.append(f"{os.path.basename(sibling)}: an existing unselected subtitle matches a proposed filename.")
+        if relevant:
+            if len(owners) != 1 or len(relevant) != 1:
+                errors.append(f"{os.path.basename(sibling)}: ambiguous video/subtitle match.")
+            elif _path_key(sibling) not in regular:
+                errors.append(f"{os.path.basename(sibling)}: not a regular subtitle file.")
+            else:
+                video, suffix = relevant[0]
+                companions[_path_key(video)].append((sibling, suffix))
+        elif not owners and any(_path_key(video) in selected_by_key for video in unknown):
+            skipped.append(f"{os.path.basename(sibling)}: unrecognized subtitle suffix.")
+
+    # For release-style existing filenames (different extension/quality) detect
+    # duplicates of the same title/episode/year in the selected folder. Parse
+    # each sibling once; unknown show year is conservative rather than guessing.
+    occupied = {}
+    for (folder, stem_key), paths in videos.items():
+        for sibling in paths:
+            if _path_key(sibling) in selected_by_key:
+                continue
+            stem = os.path.splitext(os.path.basename(sibling))[0]
+            code = _existing_episode(stem)
+            if code:
+                title_year = _separate_year(code[0])
+                known = (*title_year, code[1], code[2], code[3])
+            else:
+                matches = [m for m in _CATALOG_YEAR.finditer(stem) if m.start() > 0]
+                m = matches[-1] if matches else None
+                known = (_canonical_show(stem[:m.start()]), int(m.group(1)), None, None, None) if m else None
+            occupied.setdefault(folder, []).append((stem_key, known))
+    for key, item in selected_by_key.items():
+        path, target, base, kind, sid, title, safe_title, year, season, episode = item
+        parent = _path_key(os.path.dirname(path))
+        identity_title = _canonical_show(safe_title)
+        base_key = _key(base)
+        for stem_key, known in occupied.get(parent, ()):
+            duplicate = stem_key == base_key
+            if known and not duplicate:
+                sibling_title, sibling_year, sibling_season, first, last = known
+                if kind != 'movies':
+                    duplicate = (sibling_title == identity_title and sibling_season == season
+                                 and first is not None and first <= episode <= last
+                                 and (not year or not sibling_year or year == sibling_year))
+                elif year:
+                    duplicate = (sibling_season is None and sibling_year == year
+                                 and sibling_title == identity_title)
+            if duplicate:
+                errors.append(f"{os.path.basename(target)}: a matching movie or episode already exists.")
+                break
+        proposed.append((path, target))
+        pairs = [(sub, os.path.join(os.path.dirname(sub), base + suffix))
+                 for sub, suffix in companions[key]]
+        # A case-only media rename may already have correctly spelled sidecars.
+        # Leave those unchanged rather than forcing a redundant move.
+        pairs = [(a, b) for a, b in pairs if a != b]
+        proposed.extend(pairs)
+        rows.append(PreviewRow(path, target, len(pairs), episode, season, kind, sid, title, year))
+
+    destinations = set()
+    for source, target in proposed:
+        leaf = os.path.basename(target)
+        problem = _name_error(leaf)
+        if problem:
+            errors.append(f"{os.path.basename(source)}: {problem}")
+        k = _path_key(target)
+        # As the transaction layer does, support a case-only rename of the
+        # same file, but never a destination occupied by a different source.
+        if source == target or (k in snapshot and k != _path_key(source)) or k in destinations:
+            errors.append(f"{leaf}: destination already exists or is duplicated.")
+        destinations.add(k)
+    return RenamePlan(tuple(proposed) if not errors else (), tuple(rows), tuple(dict.fromkeys(errors)), tuple(dict.fromkeys(skipped)))
