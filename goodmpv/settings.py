@@ -197,13 +197,14 @@ def schema():
                 ["ssSave", "toggle", "Save subtitles next to the video", "Keeps the downloaded, synced file beside the video, so it loads instantly next time and works in other players.", True],
             ]),
             _G("Look", [
-                ["font", "font", "Font", "The typeface used for all text subtitles, including ASS/SSA.", "Segoe UI"],
+                ["forceSubStyle", "toggle", "Forced subtitle font", "Use your Look settings instead of the subtitle file's own font and styling. Turn off to keep translator styling when present.", True],
+                ["font", "font", "Font", "The typeface used for all text subtitles when forced, or as a fallback for plain text.", "Segoe UI"],
                 ["subSize", "slider", "Size", "How big subtitles are. The size buttons in the subtitle menu change this too.", 60, {"min": 50, "max": 200, "step": 5, "unit": "%"}],
-                ["subColor", "swatch", "Text colour", "The colour of all text subtitles, including ASS/SSA.", "#FFFFFF", ["#FFFFFF", "#FFE45C", "#9EE7FF", "#C7F59A"]],
+                ["subColor", "swatch", "Text colour", "The colour of all text subtitles when forced, or as a fallback for plain text.", "#FFFFFF", ["#FFFFFF", "#FFE45C", "#9EE7FF", "#C7F59A"]],
                 ["outline", "slider", "Outline thickness", "A dark outline keeps text readable on bright scenes.", 2, {"min": 0, "max": 6, "step": 0.5, "unit": " px"}],
                 ["shadow", "toggle", "Drop shadow", "Adds a soft shadow under the text.", True],
                 ["subPos", "slider", "Distance from bottom", "How high subtitles sit above the bottom edge of the picture.", 4, {"min": 0, "max": 20, "step": 1, "unit": "%"}],
-            ], "Your Look settings apply to all text subtitles, including ASS/SSA. Source styling is ignored. Image subtitles such as PGS/VobSub and subtitles burned into the picture cannot be restyled."),
+            ], "With Forced subtitle font on, your Look settings apply to all text subtitles, including ASS/SSA. When off, source styles and supported inline formatting are preserved. Plain text still uses your Look settings. Image subtitles such as PGS/VobSub and subtitles burned into the picture cannot be restyled."),
             _G("Timing", [
                 ["delayStep", "seg", "Delay step", "How much each − / + press in the subtitle and audio menus moves the timing.", "0.1 s", ["0.05 s", "0.1 s", "0.25 s"]],
             ]),
@@ -352,6 +353,8 @@ class Settings(QObject):
             with open(self.path, encoding="utf-8") as f:
                 saved = json.load(f)
             self._v.update({k: v for k, v in saved.items() if k in self._defaults})
+            if type(self._v["forceSubStyle"]) is not bool:
+                self._v["forceSubStyle"] = self._defaults["forceSubStyle"]
             for key in (*_A4K_CHOICES, "a4kShows"):
                 self._v[key] = _a4k_value(key, self._v[key])
             locked = bool(saved.get("simklToken"))
@@ -647,6 +650,7 @@ def _num(s):
 
 def mpv_options(v):
     """All mpv properties that follow from the settings, as {name: value}."""
+    force_sub_style = v.get("forceSubStyle", True) is not False
     scale = {
         "Fast": {"scale": "bilinear", "cscale": "bilinear", "dscale": "bilinear"},
         "Standard": {"scale": "lanczos", "cscale": "lanczos", "dscale": "hermite"},
@@ -693,13 +697,13 @@ def mpv_options(v):
         # 4% is mpv's normal spot; higher values lift subtitles, lower ones shrink the bottom margin
         "sub-pos": 100 - max(0, int(v["subPos"]) - 4),
         "sub-margin-y": 22 if int(v["subPos"]) >= 4 else round(22 * int(v["subPos"]) / 4),
-        # Treat every text track as plain text, including inline ASS styling.
-        # Image-based subtitles are not text and retain their own appearance.
-        "sub-ass-override": "strip",
+        # strip removes author styles and inline tags. no leaves the ASS script
+        # intact; mpv still uses the configured Look for unstyled plain text.
+        "sub-ass-override": "strip" if force_sub_style else "no",
         "sub-shaper": "complex",
         "sub-vsfilter-bidi-compat": "no",
         "sub-font-provider": "auto",
-        "embeddedfonts": "no",
+        "embeddedfonts": "no" if force_sub_style else "yes",
         "cache-secs": int(_num(v["netBuf"])),
         **scale,
     }

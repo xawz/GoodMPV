@@ -195,14 +195,20 @@ def _movie_year(stem):
     return None, 0
 
 
+def _private_or_hash(normalized):
+    stem = _stem(normalized).strip(" [](){}<>*_-").casefold()
+    # Stock Syncplay uses "**Hidden filename**" or a bare 12-hex digest.
+    return (stem in _PRIVATE or stem == "hidden filename" or bool(_OPAQUE.fullmatch(stem))
+            or bool(re.fullmatch(r"[0-9a-f]{12}", normalized.strip(), re.I)))
+
+
 @lru_cache(maxsize=256)
 def _describe_leaf(leaf, trusted):
     normalized = unicodedata.normalize("NFKC", leaf)
     if len(normalized) > _MAX_NAME:
         return DisplayMedia(leaf, "Unknown media")
     stem = _stem(normalized)
-    plain = stem.strip(" [](){}<>_-").casefold()
-    if plain in _PRIVATE or _OPAQUE.fullmatch(plain):
+    if _private_or_hash(normalized):
         return DisplayMedia("", "Private/unknown media")
 
     group = library.GROUP.match(stem)
@@ -276,6 +282,31 @@ def _describe_leaf(leaf, trusted):
     if maybe_year and info.get("kind") == "movie" and str(maybe_year) not in label:
         label = f"{label} ({maybe_year})"
     return DisplayMedia(leaf, label, title=label, title_key=_key(label), year=maybe_year)
+
+
+def filename_for_info(value, *, advertised: bool) -> str:
+    """Exact displayable basename for the info popup, or empty when unavailable.
+
+    Kept separate from the human-readable title: never collapse whitespace,
+    strip release tags, truncate a name, or show part of a network address.
+    A peer's privacy placeholder/hash is not its original filename.
+    """
+    if not isinstance(value, str) or not value or len(value) > _MAX_RAW:
+        return ""
+    # Support ordinary and extended Windows filesystem paths. Other schemes
+    # (including mpv pseudo-protocols) can carry tokens, not actual filenames.
+    if value.startswith("\\\\?\\"):
+        value = value[4:]
+    if re.match(r"^[a-z][a-z0-9+.-]+:", value.lstrip(), re.I):
+        return ""
+    _, trusted, _ = _safe_leaf(value)
+    leaf = ntpath.basename(value)
+    if (not trusted or not leaf.isprintable() or len(leaf) > _MAX_NAME
+            or leaf.strip() in {"", ".", ".."}):
+        return ""
+    if advertised and _private_or_hash(unicodedata.normalize("NFKC", leaf)):
+        return ""
+    return leaf
 
 
 def describe_media(filename) -> DisplayMedia:

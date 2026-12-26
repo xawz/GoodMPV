@@ -42,7 +42,7 @@ ApplicationWindow {
     readonly property bool nowPlaying: !video.idle
     onNowPlayingChanged: if (nowPlaying) playedSinceLibrary = true
     onHubShownChanged: if (hubShown) openMenu = "", playedSinceLibrary && (playedSinceLibrary = false, tracker.refreshAfterWatching())
-    readonly property string roomText: together.state === "in" ? "Watch together · " + together.room + " · " + together.users.length + (together.users.length === 1 ? " person" : " people") : ""
+    readonly property string roomText: together.state === "reconnecting" ? "Watch together · Reconnecting…" : together.state === "in" ? "Watch together · " + together.room + " · " + together.users.length + (together.users.length === 1 ? " person" : " people") : ""
 
     property bool uiShown: true
     // pointer hides with the controls while a video plays (not over the library, menus or while zooming)
@@ -508,6 +508,7 @@ ApplicationWindow {
         zoom: win.libZoom
         visible: win.hubShown && !wizardLoader.active      // not drawn behind the setup
         roomText: win.roomText
+        roomTip: together.state === "reconnecting" ? together.status : ""
         onPlay: (path, playlist) => win.playFrom(path, playlist)
         onOpenSettings: win.openSettings()
         onToast: (m) => win.toast(m)
@@ -800,9 +801,9 @@ ApplicationWindow {
                 y: (controls.twoRows && controls.sidesFit ? controls.rowHeight + controls.rowGap : 0) + (controls.rowHeight - height) / 2
                 spacing: 2
                 IconButton { id: togetherBtn; objectName: "watchTogetherButton"; glyph: "together"
-                    tip: together.state === "in" ? "Watch together: " + together.summary + (together.startPending && together.startText ? "\n" + together.startText : "") : "Watch together"
+                    tip: together.state === "reconnecting" ? together.status : together.state === "in" ? "Watch together: " + together.summary + (together.startPending && together.startText ? "\n" + together.startText : "") : "Watch together"
                     active: win.openMenu === "together"
-                    badge: together.state === "in" ? String(together.users.length) : ""; badgeColor: together.allReady && !together.startPending ? "#5BD69A" : "#FFC266"
+                    badge: together.state === "in" ? String(together.users.length) : together.state === "reconnecting" ? "…" : ""; badgeColor: together.allReady && !together.startPending ? "#5BD69A" : "#FFC266"
                     onClicked: win.toggleMenu("together") }
                 IconButton { id: simklBtn; objectName: "playbackTrackerButton"; visible: tracker.curState !== "off"
                     glyph: tracker.curState === "none" ? "simkl_none" : tracker.curState === "watched" ? "simkl_watched" : "simkl_watching"
@@ -1029,6 +1030,33 @@ ApplicationWindow {
                 StepRow { label: "Delay"; value: (video.subDelay >= 0 ? "+" : "") + video.subDelay.toFixed(win.delayStep < 0.1 ? 2 : 1) + " s"; onMinus: video.addSubDelay(-win.delayStep); onPlus: video.addSubDelay(win.delayStep) }
                 StepRow { label: "Size"; value: (win.cfg.subSize || 100) + "%"; onMinus: video.addSubScale(-0.1); onPlus: video.addSubScale(0.1) }
                 Rectangle { width: parent.width; height: 1; color: win.line }
+                Switch {
+                    id: forceStyle
+                    objectName: "forceSubtitleFontToggle"
+                    width: parent.width; height: 36; padding: 0; leftPadding: 12; rightPadding: 8
+                    text: "Forced subtitle font"
+                    checked: win.cfg.forceSubStyle !== false
+                    onToggled: settings.setKeep("forceSubStyle", checked)
+                    Accessible.description: "Use your subtitle appearance. Turn off to keep the subtitle file's own styling."
+                    ToolTip.visible: hovered; ToolTip.delay: 650; ToolTip.text: Accessible.description
+                    background: Rectangle { radius: 6; color: forceStyle.hovered ? "#14FFFFFF" : "transparent" }
+                    contentItem: Text {
+                        text: forceStyle.text; rightPadding: 44; verticalAlignment: Text.AlignVCenter
+                        color: win.text1; font.pixelSize: 13; elide: Text.ElideRight
+                    }
+                    indicator: Rectangle {
+                        x: forceStyle.width - width - 8; anchors.verticalCenter: parent.verticalCenter
+                        width: 32; height: 18; radius: 9
+                        color: forceStyle.checked ? win.accent : "#34343C"
+                        border.color: forceStyle.visualFocus ? win.text1 : (forceStyle.checked ? win.accent : "#686871")
+                        Rectangle {
+                            width: 12; height: 12; radius: 6; anchors.verticalCenter: parent.verticalCenter
+                            x: forceStyle.checked ? parent.width - width - 3 : 3
+                            color: forceStyle.checked ? "#21170D" : "#D2D2D8"
+                        }
+                    }
+                }
+                Rectangle { width: parent.width; height: 1; color: win.line }
                 // what SubSource is doing for this video
                 Item {
                     visible: subs.phase !== ""
@@ -1233,9 +1261,46 @@ ApplicationWindow {
         visible: win.openMenu === "together" && win.uiShown
         width: 380
         property var clocks: ({})
-        onVisibleChanged: if (visible) {
-            clocks = together.clocks()
-            if (togScroll) togScroll.contentY = 0
+        onVisibleChanged: {
+            if (visible) {
+                clocks = together.clocks()
+                if (togScroll) togScroll.contentY = 0
+            } else {
+                fileClickTimer.stop()
+                filenameOwner = null
+            }
+        }
+        // One tooltip for the whole roster, including click/touch. A second row
+        // always replaces the first, and a closed menu never reopens an old tip.
+        property Item filenameOwner: null
+        function showFilename(button, clicked) {
+            if (!visible || !button.visible || !button.filename) return
+            filenameOwner = button
+            if (clicked) fileClickTimer.restart()
+            else fileClickTimer.stop()
+        }
+        function releaseFilename(button) {
+            if (filenameOwner === button && !button.hovered && !button.visualFocus && !fileClickTimer.running)
+                filenameOwner = null
+        }
+        Timer {
+            id: fileClickTimer; interval: 4000
+            onTriggered: { if (togetherMenu.filenameOwner) togetherMenu.releaseFilename(togetherMenu.filenameOwner) }
+        }
+        ToolTip {
+            id: fileTip
+            objectName: "watchTogetherFilenameTip"
+            parent: togetherMenu.filenameOwner || togetherMenu
+            visible: togetherMenu.visible && !!togetherMenu.filenameOwner && togetherMenu.filenameOwner.visible && text !== ""
+            delay: fileClickTimer.running || (togetherMenu.filenameOwner && togetherMenu.filenameOwner.visualFocus) ? 0 : 250
+            text: togetherMenu.filenameOwner ? togetherMenu.filenameOwner.filename : ""
+            width: Math.min(win.width - 24, 440, filenameText.implicitWidth + leftPadding + rightPadding)
+            contentItem: Text {
+                id: filenameText
+                objectName: "watchTogetherFilenameText"
+                text: fileTip.text; textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere
+                color: fileTip.palette.toolTipText; font: fileTip.font
+            }
         }
         Timer { running: togetherMenu.visible && togetherMenu.inRoom; interval: 100; repeat: true; onTriggered: togetherMenu.clocks = together.clocks() }
         readonly property string spread: {                // the furthest ahead minus the furthest behind
@@ -1252,6 +1317,8 @@ ApplicationWindow {
         x: visible ? win.menuX(togetherBtn, width) : 0
         anchors { bottom: bar.top; bottomMargin: 8 }
         readonly property bool inRoom: together.state === "in"
+        readonly property bool reconnecting: together.state === "reconnecting"
+        readonly property bool showJoin: !inRoom && !reconnecting
         onInRoomChanged: if (togScroll) togScroll.contentY = 0
         readonly property bool custom: serverBox.currentIndex === together.servers.length
         function serverNow() { return custom ? addrField.text.trim() : together.servers[serverBox.currentIndex] }
@@ -1280,7 +1347,7 @@ ApplicationWindow {
 
                 // ---------------- not in a room
                 Column {
-                    visible: !togetherMenu.inRoom
+                    visible: togetherMenu.showJoin
                     width: parent.width; spacing: 10; leftPadding: 10; rightPadding: 10; bottomPadding: 10; topPadding: 2
                     Column {
                         width: parent.width - 20; spacing: 4
@@ -1336,10 +1403,10 @@ ApplicationWindow {
                     Text { width: parent.width - 20; wrapMode: Text.WordWrap; color: "#8E8E8E"; font.pixelSize: 12
                         text: "Joining as " + (win.cfg.name || "GoodMPV user") + " · rooms you join are saved here" }
                 }
-                Rectangle { visible: !togetherMenu.inRoom && together.saved.length > 0; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
-                Item { visible: !togetherMenu.inRoom && together.saved.length > 0; width: 1; height: 6 }
+                Rectangle { visible: togetherMenu.showJoin && together.saved.length > 0; x: 4; width: parent.width - 8; height: 1; color: "#1AFFFFFF" }
+                Item { visible: togetherMenu.showJoin && together.saved.length > 0; width: 1; height: 6 }
                 Repeater {
-                    model: togetherMenu.inRoom ? [] : together.saved
+                    model: togetherMenu.showJoin ? together.saved : []
                     Rectangle {
                         width: togCol.width; height: 46; radius: 6
                         color: svm.containsMouse ? "#14FFFFFF" : "transparent"
@@ -1366,9 +1433,9 @@ ApplicationWindow {
                     }
                 }
 
-                // ---------------- in a room
+                // Keep the current room and cancellation available while retrying a lost connection.
                 Item {
-                    visible: togetherMenu.inRoom
+                    visible: togetherMenu.inRoom || togetherMenu.reconnecting
                     width: parent.width; height: 40
                     Column {
                         x: 10; anchors.verticalCenter: parent.verticalCenter; spacing: 1; width: parent.width - 84
@@ -1376,14 +1443,15 @@ ApplicationWindow {
                         Text {
                             objectName: "watchTogetherStartStatus"
                             width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText
-                            text: together.startPending ? together.startText : ("on " + together.server + (togetherMenu.spread !== "" ? " · " + togetherMenu.spread : ""))
-                            color: together.startPending ? "#FFC266" : "#9A9A9A"; font.pixelSize: 11
+                            text: togetherMenu.reconnecting ? together.status : together.startPending ? together.startText : ("on " + together.server + (togetherMenu.spread !== "" ? " · " + togetherMenu.spread : ""))
+                            color: togetherMenu.reconnecting || together.startPending ? "#FFC266" : "#9A9A9A"; font.pixelSize: 11
                         }
                     }
                     Button {
                         id: leaveBtn
+                        objectName: "watchTogetherLeaveButton"
                         anchors { right: parent.right; rightMargin: 10; verticalCenter: parent.verticalCenter }
-                        height: 28; width: 56; text: "Leave"
+                        height: 28; width: 56; text: togetherMenu.reconnecting ? "Cancel" : "Leave"
                         onClicked: together.leave()
                         contentItem: Text { text: leaveBtn.text; color: "#FF9E9E"; font.pixelSize: 12; horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter }
                         background: Rectangle { radius: 8; color: leaveBtn.hovered ? "#2EFFFFFF" : "#1AFFFFFF" }
@@ -1400,6 +1468,7 @@ ApplicationWindow {
                         readonly property bool comparableClock: knownClock && clock.comparable === true && isFinite(Number(clock.s))
                         readonly property string titleText: modelData.me && video.idle ? "In the library"
                             : String(modelData.displayTitle || (modelData.file ? "Unknown title" : "No file open"))
+                        readonly property string fileDetail: modelData.me && video.idle ? "" : String(modelData.realFilename || "")
                         readonly property string detailText: modelData.me || !modelData.file ? ""
                             : comparableClock ? String(clock.d || "") : knownClock ? "Not compared" : "Position unavailable"
                         readonly property color gapColor: Math.abs(clock.s) < 1 ? "#5BD69A" : Math.abs(clock.s) < 3 ? "#FFC266" : "#FF8A8A"
@@ -1411,7 +1480,41 @@ ApplicationWindow {
                         Column {
                             x: 46; anchors.verticalCenter: parent.verticalCenter; width: parent.width - 46 - pill.width - 20 - (timeT.visible ? timeT.width + 8 : 0); spacing: 1
                             Text { width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: modelData.name + (modelData.me ? " (you)" : ""); color: win.text1; font.pixelSize: 13; font.weight: Font.DemiBold }
-                            Text { objectName: "watchTogetherUserTitle"; width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: userRow.titleText; color: "#C6C6C6"; font.pixelSize: 12 }
+                            Item {
+                                id: titleLine
+                                width: parent.width; height: Math.max(titleT.implicitHeight, fileInfo.visible ? fileInfo.height : 0)
+                                Text {
+                                    id: titleT
+                                    objectName: "watchTogetherUserTitle"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: Math.min(implicitWidth, Math.max(0, titleLine.width - (fileInfo.visible ? fileInfo.width + 2 : 0)))
+                                    elide: Text.ElideRight; textFormat: Text.PlainText; text: userRow.titleText; color: "#C6C6C6"; font.pixelSize: 12
+                                }
+                                ToolButton {
+                                    id: fileInfo
+                                    objectName: "watchTogetherFilenameInfo"
+                                    anchors { left: titleT.right; leftMargin: 2; verticalCenter: parent.verticalCenter }
+                                    width: 20; height: 18; padding: 0
+                                    readonly property string filename: userRow.fileDetail
+                                    visible: filename !== ""
+                                    Accessible.name: "Show original filename"
+                                    Accessible.description: userRow.fileDetail
+                                    contentItem: Item { Image { anchors.centerIn: parent; source: "icons/info.svg"; sourceSize: Qt.size(13, 13); opacity: fileInfo.hovered || fileInfo.visualFocus ? 1 : 0.72 } }
+                                    background: Rectangle { radius: 4; color: fileInfo.hovered || fileInfo.visualFocus ? "#24FFFFFF" : "transparent" }
+                                    onHoveredChanged: {
+                                        if (hovered) togetherMenu.showFilename(fileInfo, false)
+                                        else togetherMenu.releaseFilename(fileInfo)
+                                    }
+                                    onVisualFocusChanged: {
+                                        if (visualFocus) togetherMenu.showFilename(fileInfo, false)
+                                        else togetherMenu.releaseFilename(fileInfo)
+                                    }
+                                    onClicked: {
+                                        togetherMenu.showFilename(fileInfo, true)
+                                        console.info("Watch Together: opened filename details")
+                                    }
+                                }
+                            }
                             Text { objectName: "watchTogetherUserDetail"; visible: userRow.detailText !== ""; width: parent.width; elide: Text.ElideRight; textFormat: Text.PlainText; text: userRow.detailText; color: userRow.comparableClock ? userRow.gapColor : "#9A9A9A"; font.pixelSize: 11 }
                         }
                         Text {

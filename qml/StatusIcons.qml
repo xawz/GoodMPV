@@ -52,7 +52,7 @@ Row {
     StatusIcon {
         visible: together.state !== "off" || together.icon === "error"
         glyph: "together"
-        state: together.state === "connecting" ? "busy" : (together.state === "in" ? "ok" : "error")
+        state: together.state === "connecting" || together.state === "reconnecting" ? "busy" : (together.state === "in" ? "ok" : "error")
         tip: together.state === "in"
              ? "Watch together · " + together.room + " · " + together.users.length + (together.users.length === 1 ? " person" : " people") + (together.iconText ? "\n" + together.iconText : "")
              : (together.status || together.iconText)

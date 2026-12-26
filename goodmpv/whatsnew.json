@@ -1,4 +1,9 @@
 [
+ {"version": "1.2.6", "date": "2026-12-26", "items": [
+  "Turn off Forced subtitle font in the Subtitles menu to use the translator's styling when a text track supplies it. The existing GoodMPV look remains the default.",
+  "Watch Together reconnects to your room after a connection timeout. Cancel stops the retries.",
+  "Use the info button next to a Watch Together video title to see the original filename when available."
+ ]},
  {"version": "1.2.5", "date": "2026-12-24", "items": [
   "All text subtitles, including styled ASS/SSA tracks, now use your chosen subtitle appearance rather than source styling. Image-based and burned-in subtitles cannot be restyled."
  ]},

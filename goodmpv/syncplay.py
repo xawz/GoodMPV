@@ -23,7 +23,7 @@ from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 from .pace import Pace
 from .console import log as _log
 from .sync_timing import measure, lead_time, project_position
-from .sync_display import describe_media, same_media
+from .sync_display import describe_media, filename_for_info, same_media
 from .sync_drift import same_timeline, timeline_match, DriftPolicy
 
 VERSION, REAL_VERSION = "1.2.255", "1.7.3"
@@ -43,6 +43,11 @@ EXPLICIT_ALIGN = 0.01
 SETTLE_TIMEOUT = 8.0
 READY_STABLE = 0.18
 START_MAX_LATE = 5.0
+# The relay normally sends regular State packets, including when playback is paused.
+CONNECT_TIMEOUT_MS = 15000   # includes DNS, TCP connect and the protocol Hello
+RELAY_IDLE_MS = 35000        # tolerate brief stalls without letting a dead TCP link hang forever
+RETRY_DELAYS_MS = (1000, 2000, 4000, 8000, 16000, 30000)
+RETRY_STABLE_SEC = 30.0      # a flapping relay must not reset backoff on every Hello
 DISPLAY_FRESH = 25.0  # independent participant clock, not a playback-control timeout
 
 
@@ -69,12 +74,15 @@ class Syncplay(QObject):
         self._st = settings
         self._player = None
         self._sock = QTcpSocket(self)
-        self._sock.connected.connect(self._onConnected)
-        self._sock.readyRead.connect(self._onRead)
-        self._sock.disconnected.connect(self._onDisconnected)
-        self._sock.errorOccurred.connect(self._onSockError)
+        self._wanted = None          # explicit Join intent: host, port, requested room and username
+        self._joinCredential = None  # protocol credential bound to this Join, never logged
+        self._liveSocket = None      # callbacks from a retired attempt must do nothing
+        self._deadline = None
+        self._retryTimer = None
+        self._retryCount = 0
+        self._joinedAt = None
         self._buf = b""
-        self._state = "off"          # off | connecting | in
+        self._state = "off"          # off | connecting | reconnecting | in
         self._room = ""
         self._me = ""
         self._users = {}
@@ -154,7 +162,8 @@ class Syncplay(QObject):
             comparable = bool(local) if me else self._displayComparable(local, self._displayDescriptor(f))[0]
             out.append({"name": name, "me": me, "file": f.get("name", ""),
                         "same": bool(f.get("name")) and f.get("name") == os.path.basename(self._lastFile or ""),
-                        "displayTitle": title, "comparable": comparable,
+                        "displayTitle": title, "realFilename": filename_for_info(filename, advertised=not me),
+                        "comparable": comparable,
                         "ready": bool(u.get("isReady", True))})
         return out
     users = Property("QVariantList", _usersP, notify=changed)
@@ -238,7 +247,7 @@ class Syncplay(QObject):
         return "room-" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(5))
 
     def _event(self, text):
-        self._setStatus("ok" if self._state == "in" else ("busy" if self._state == "connecting" else "error"), text)
+        self._setStatus("ok" if self._state == "in" else ("busy" if self._state in ("connecting", "reconnecting") else "error"), text)
 
     def _set(self, state=None, status=None):
         if state is not None:
@@ -281,7 +290,10 @@ class Syncplay(QObject):
             host, port = server, "8999"
         try:
             port = int(port)
+            if not 1 <= port <= 65535:
+                raise ValueError
         except ValueError:
+            self.leave(quiet=True)
             self._set("off", f"“{server}” isn’t a valid server (use host:port).")
             return
         self.leave(quiet=True)
@@ -296,20 +308,22 @@ class Syncplay(QObject):
                                                        if not (r.get("room") == room and r.get("server") == server)]
         self._st.set("wtSaved", saved[:5])
         self._st.save()
-        self._set("connecting", f"Connecting to {host}…")
-        self._sock.connectToHost(host, port)
+        self._wanted = (host, port, room, name)
+        password = str(self._st.get("spPass") or "")
+        self._joinCredential = hashlib.md5(password.encode()).hexdigest() if password else None
+        self._connectAttempt()
 
     @Slot()
     def leave(self, quiet=False):
         was = self._state != "off"
-        self._cancelStart(broadcast=was)
-        self._clearStartSession()
-        self._catch(0)
-        self._watch.stop(); self._listTimer.stop()
-        if self._sock.state() != QAbstractSocket.UnconnectedState:
-            self._sock.abort()
-        self._users = {}
-        self._buf = b""
+        self._wanted = self._joinCredential = None   # Leave, shutdown or superseding Join wins
+        timer, self._retryTimer = self._retryTimer, None
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+        self._retryCount = 0
+        self._cancelStart(broadcast=self._state == "in")
+        self._retireTransport()
         self._set("off", "")
         if was and not quiet:
             self._event("Left Watch together")
@@ -322,23 +336,90 @@ class Syncplay(QObject):
             self.changed.emit()
 
     # ------------------------------------------------------------ socket
+    def _connectAttempt(self):
+        if self._wanted is None:
+            return
+        host, port, self._room, self._me = self._wanted
+        self._sock.deleteLater()    # the idle/retired socket, never reused for another attempt
+        sock = self._sock = self._liveSocket = QTcpSocket(self)
+        deadline = self._deadline = QTimer(sock, singleShot=True)
+        deadline.timeout.connect(lambda: self._transportLost(sock, "server timeout"))
+        sock.connected.connect(lambda: self._onConnected() if sock is self._liveSocket else None)
+        sock.readyRead.connect(lambda: self._onRead(sock) if sock is self._liveSocket else None)
+        sock.disconnected.connect(lambda: self._transportLost(sock, "connection closed"))
+        sock.errorOccurred.connect(lambda err: self._onSockError(sock, err))
+        retrying = self._retryCount > 0
+        self._set("reconnecting" if retrying else "connecting",
+                  "Reconnecting to the room…" if retrying else f"Connecting to {host}…")
+        if sock is self._liveSocket:  # observers of changed may cancel/replace this Join
+            deadline.start(CONNECT_TIMEOUT_MS)
+            sock.connectToHost(host, port)
+
+    def _retireTransport(self):
+        # Invalidate before abort: on some platforms abort delivers disconnected synchronously.
+        self._liveSocket = None
+        deadline, self._deadline = self._deadline, None
+        if deadline is not None:
+            deadline.stop()
+        if self._sock.state() != QAbstractSocket.UnconnectedState:
+            self._sock.abort()
+        self._watch.stop()
+        self._listTimer.stop()
+        self._clearStartSession()
+        self._joinedAt = None
+        self._users = {}
+        self._buf = b""
+
+    def _transportLost(self, sock, reason):
+        if self._wanted is None or sock is not self._liveSocket:
+            return
+        if self._joinedAt is not None and time.monotonic() - self._joinedAt >= RETRY_STABLE_SEC:
+            self._retryCount = 0
+        self._cancelStart()
+        if sock is not self._liveSocket:
+            return
+        self._retireTransport()
+        self._retryCount += 1
+        attempt = self._retryCount
+        delay = RETRY_DELAYS_MS[min(attempt - 1, len(RETRY_DELAYS_MS) - 1)]
+        timer = self._retryTimer = QTimer(self, singleShot=True)
+        timer.timeout.connect(lambda: self._retry(timer))
+        # Start before notifying observers: an immediate Cancel/Join can retire this timer.
+        timer.start(delay)
+        text = f"Connection lost. Reconnecting in {max(1, round(delay / 1000))} s…"
+        self._set("reconnecting", text)
+        if timer is not self._retryTimer:   # canceled while announcing the change
+            return
+        self._setStatus("busy", text)
+        if attempt == 1:
+            self.notice.emit("Watch together disconnected; reconnecting")
+        if attempt <= len(RETRY_DELAYS_MS) or attempt % 10 == 0:
+            _log("together", f"Sync reconnect: {reason}; retry {attempt} in {delay / 1000:g}s")
+
+    def _retry(self, timer):
+        if timer is not self._retryTimer or self._wanted is None:
+            return
+        self._retryTimer = None
+        timer.deleteLater()
+        self._connectAttempt()
+
     def _send(self, msg):
         if self._sock.state() == QAbstractSocket.ConnectedState:
             if DEBUG:
-                print(f"[{self._me}] >>", json.dumps(msg), flush=True)
+                print("[sync] >> Hello (credential not logged)" if "Hello" in msg
+                      else f"[{self._me}] >> {json.dumps(msg)}", flush=True)
             self._sock.write(json.dumps(msg).encode() + b"\r\n")
 
     def _onConnected(self):
         hello = {"username": self._me, "room": {"name": self._room}, "version": VERSION, "realversion": REAL_VERSION,
                  "features": {"sharedPlaylists": False, "chat": True, "featureList": True, "readiness": True, "managedRooms": False, "goodmpv": 4}}
-        pw = str(self._st.get("spPass") or "")
-        if pw:
-            hello["password"] = hashlib.md5(pw.encode()).hexdigest()
+        if self._joinCredential:
+            hello["password"] = self._joinCredential
         self._send({"Hello": hello})
 
-    def _onRead(self):
-        self._buf += bytes(self._sock.readAll())
-        while b"\n" in self._buf:
+    def _onRead(self, sock):
+        self._buf += bytes(sock.readAll())
+        while sock is self._liveSocket and b"\n" in self._buf:
             line, self._buf = self._buf.split(b"\n", 1)
             line = line.strip()
             if not line:
@@ -347,9 +428,17 @@ class Syncplay(QObject):
                 msg = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(msg, dict):
+                continue
             if DEBUG:
                 print(f"[{self._me}] <<", line.decode(errors="replace"), flush=True)
             for kind, body in msg.items():
+                if sock is not self._liveSocket:
+                    return
+                if self._state != "in" and kind not in ("Hello", "Error"):
+                    continue
+                if self._state == "in" and kind in ("State", "List", "Set", "Chat"):
+                    self._deadline.start(RELAY_IDLE_MS)
                 fn = getattr(self, "_msg" + kind, None)
                 if fn:
                     try:
@@ -357,41 +446,67 @@ class Syncplay(QObject):
                     except Exception as e:      # a strange message must not break the room
                         print("GoodMPV syncplay:", kind, e)
 
-    def _onDisconnected(self):
-        self._cancelStart()
-        self._clearStartSession()
-        self._catch(0)               # nobody to catch up with any more
-        if self._state != "off":
-            self._watch.stop(); self._listTimer.stop()
-            self._users = {}
-            self._set("off", "Disconnected from the server.")
-            self.notice.emit("Disconnected from Watch together")
-            self._event("Watch together disconnected")
-
-    def _onSockError(self, err):
-        if self._state == "connecting":
-            self._set("off", "Couldn't connect: " + self._sock.errorString())
+    def _onSockError(self, sock, err):
+        if sock is not self._liveSocket or self._wanted is None:
+            return
+        # Retrying cannot correct access/authorization or unsupported protocol settings.
+        if err in (QAbstractSocket.SocketAccessError, QAbstractSocket.ProxyAuthenticationRequiredError,
+                   QAbstractSocket.UnsupportedSocketOperationError, QAbstractSocket.ProxyProtocolError):
+            message = sock.errorString()
+            self.leave(quiet=True)
+            self._set("off", "Couldn't connect: " + message)
+            self._setStatus("error", self._status)
+            _log("together", "Sync reconnect: stopped for a non-retryable connection error")
+            return
+        self._transportLost(sock, "network error")
 
     # ------------------------------------------------------------ protocol messages
     def _msgHello(self, body):
+        if self._state == "in" or not isinstance(body, dict):
+            return
+        room = body.get("room")
+        if not isinstance(body.get("username"), str) or not body["username"].strip() or not (
+                isinstance(room, dict) and isinstance(room.get("name"), str) and room["name"].strip()):
+            return  # only a valid welcome ends the connect/Hello deadline
+        sock = self._liveSocket
+        restoring = self._retryCount > 0
+        self._joinedAt = time.monotonic()
+        if self._deadline is not None:
+            self._deadline.start(RELAY_IDLE_MS)
         self._me = body.get("username", self._me)
         self._room = (body.get("room") or {}).get("name", self._room)
         self._set("in", "")
+        if self._state != "in" or self._liveSocket is not sock:
+            return
         self._lastPaused = self._player.property("paused") if self._player else None
         self._lastPos = self._player.property("position") if self._player else None
         self._lastTick = time.monotonic()
         self._lastFile = ""
         self._watch.start(); self._listTimer.start()
-        self._send({"Set": {"ready": {"isReady": True, "manuallyInitiated": False}}})
+        self._send({"Set": {"ready": {"isReady": self._ready, "manuallyInitiated": False}}})
         self._send({"List": None})
         self._sendFile()
+        if self._state != "in" or self._liveSocket is not sock:
+            return
         self._event(f"Joined room {self._room}")
+        if restoring:
+            _log("together", "Sync reconnect: rejoined; readiness and current file re-announced")
+            self.notice.emit("Reconnected to Watch together")
 
     def _msgError(self, body):
         m = (body or {}).get("message", "Server error") if isinstance(body, dict) else str(body)
+        m = str(m)
+        # Treat an explicit transport timeout like a dropped socket, not a rejection.
+        # All other protocol errors, especially passwords, kicks and version errors, remain terminal.
+        if self._liveSocket is not None and m.strip().lower().rstrip(".!") in (
+                "timeout", "timed out", "connection timed out", "connection timeout",
+                "server timeout", "server timed out", "connection with server timed out"):
+            self._transportLost(self._liveSocket, "server timeout")
+            return
         self.leave(quiet=True)
         self._set("off", m)
         self._event("Watch together: " + m)
+        _log("together", "Sync reconnect: stopped on server rejection")
 
     def _msgList(self, body):
         members = (body or {}).get(self._room) or {}

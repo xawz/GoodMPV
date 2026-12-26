@@ -124,7 +124,8 @@ class MpvItem(QObject):
         except Exception:
             pass
         _dropSavedSpeeds(os.path.join(st.folder, "resume"))
-        for k, v in mpv_options(st._v).items():
+        self._lastOpts = mpv_options(st._v)
+        for k, v in self._lastOpts.items():
             self._setOpt(k, v)
         self._applyExtra(st.get("extra"))
         self._applyLog(st.get("log"))
@@ -191,6 +192,8 @@ class MpvItem(QObject):
                 if old.get(k) != v:
                     self._setOpt(k, v)
             self._lastOpts = new
+            if key == "forceSubStyle":
+                _log("player", "Subtitle style: " + ("GoodMPV Look (forced)." if value else "original when provided; GoodMPV Look for plain text."))
             return
         self._lastOpts = mpv_options(st._v)
 
@@ -201,7 +204,7 @@ class MpvItem(QObject):
         blocked = {k for k in parsed if (k.split("/", 1)[1] if k.startswith(("options/", "file-local-options/")) else k)
                    in _SUB_LOOK_OPTIONS}
         if blocked and not getattr(self, "_subLookExtraBlocked", False):
-            _log("player", "Text subtitle appearance follows Settings; conflicting advanced style options ignored.", "warn")
+            _log("player", "Subtitle appearance follows the selected style mode; conflicting advanced style options ignored.", "warn")
         self._subLookExtraBlocked = bool(blocked)
         new = {k: v for k, v in parsed.items() if k not in blocked}
         for k, v in new.items():
