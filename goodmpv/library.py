@@ -20,6 +20,7 @@ import secrets
 import stat
 import threading
 import time
+from collections import Counter
 from ctypes import wintypes
 
 from PySide6.QtCore import Property, QObject, QStandardPaths, QTimer, Signal, Slot
@@ -453,7 +454,14 @@ class Library(QObject):
         super().__init__(parent)
         self._settings = settings
         self._items = {"movies": [], "tv": [], "anime": []}
-        self._byPath = {}
+        self._byPath = {}           # recognized media only, safe for providers
+        self._allParsed = {}        # includes unclassified files for cache, scope and rename
+        self._parsedByKey = {}
+        self._movieTitles = Counter()
+        self._movieIdentities = Counter()
+        self._pendingRenamePaths = frozenset()
+        self._posterAllowed = frozenset()
+        self._pendingPosterFiles = frozenset()
         self._renameCandidates = []
         self._renamePreview = None
         self._renameUndo = None
@@ -774,7 +782,7 @@ class Library(QObject):
         if not root or not os.path.isdir(root) or not self._byPath:
             return
         keep = set()
-        for pth in self._byPath:
+        for pth in self._allParsed:
             keep.add(os.path.basename(self.thumbFor(pth)))
             keep.add(os.path.basename(self.stillFor(pth)))
         for lst in self._items.values():
@@ -786,6 +794,8 @@ class Library(QObject):
         gone = 0
         for sub in ("thumbs", "posters"):
             d = os.path.join(self._settings.folder, sub)
+            if not self._safePictureCache(d):
+                continue
             try:
                 names = os.listdir(d)
             except OSError:
@@ -800,6 +810,46 @@ class Library(QObject):
         if gone:
             self._dirFiles = {}
             print("GoodMPV: removed", gone, "pictures of files no longer in the library")
+
+    @staticmethod
+    def _safePictureCache(folder):
+        """Generated-art cleanup never follows a redirected cache directory."""
+        try:
+            st = os.lstat(folder)
+            return (stat.S_ISDIR(st.st_mode)
+                    and not getattr(st, "st_file_attributes", 0) & 0x400
+                    and os.path.normcase(os.path.realpath(folder)) == os.path.normcase(os.path.abspath(folder)))
+        except OSError:
+            return False
+
+    def _prunePendingPosters(self):
+        """Only discard generated posters/miss/retry markers for now-unidentified
+        numeric episodes, never local media, local folder art or watch state."""
+        if not self._pendingPosterFiles:
+            return
+        removed = 0
+        self._metaGet("")
+        safe_cache = self._safePictureCache(os.path.join(self._settings.folder, "posters"))
+        for path in self._pendingPosterFiles - self._posterAllowed:
+            # This filename was derived by posterFor, inside our private cache.
+            try:
+                if safe_cache:
+                    st = os.lstat(path)
+                    if stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & 0x400:
+                        os.remove(path)
+                        removed += 1
+            except OSError:
+                pass
+            for prefix in ("posterMiss:", "posterRetry:"):
+                if self._meta.pop(prefix + path, None) is not None:
+                    self._metaDirty = True
+        try:
+            self._metaSave()
+        except OSError:
+            pass
+        if removed:
+            self._dirFiles = {}
+            _log("library", f"Removed {removed} stale generated posters for unrecognized episode filenames.")
 
     def posterFor(self, x):
         key = f"{x.get('category', '')}|{x['title'].lower()}|{x.get('year') or ''}"
@@ -843,21 +893,27 @@ class Library(QObject):
 
         def fetch(kind, title, year, out):
             import urllib.request
+            if out not in self._posterAllowed:
+                return
             try:
                 url = src(kind, title, year)
-                if url:
+                if url and out in self._posterAllowed:
                     req = urllib.request.Request(url, headers={"User-Agent": "GoodMPV/1.0 (desktop media player; posters)"})
                     data = urllib.request.urlopen(req, timeout=20).read()
-                    if len(data) > 2000:
+                    if len(data) > 2000 and out in self._posterAllowed:
                         with open(out + ".part", "wb") as f:
                             f.write(data)
                         os.replace(out + ".part", out)
+                if out not in self._posterAllowed:
+                    return
                 if not os.path.isfile(out):
                     self._meta["posterMiss:" + out] = {"miss": time.time()}
                     self._metaDirty = True
                 if self._meta.pop("posterRetry:" + out, None) is not None:
                     self._metaDirty = True
             except Exception as e:
+                if out not in self._posterAllowed:
+                    return
                 # Distinct from a genuine no-result: retry after a short cooldown.
                 self._meta["posterRetry:" + out] = {"retry": time.time()}
                 self._metaDirty = True
@@ -881,6 +937,9 @@ class Library(QObject):
 
     @Slot()
     def _onPoster(self):
+        # A background request started before a new batch was recognized must
+        # not resurrect a stale bogus movie poster/retry marker.
+        self._prunePendingPosters()
         self._metaSave()
         self._soon()
         if not self._postersBusy:
@@ -956,7 +1015,7 @@ class Library(QObject):
         parsed, files, art = [], [], {}
         # A scoped refresh rebuilds only this immediate directory. Untouched
         # files, tags, and folder art remain exactly as in the last complete scan.
-        base = list(self._byPath.values()) if folder else []
+        base = list(self._allParsed.values()) if folder else []
         base_art = dict(self._artDirs) if folder else {}
         base_times = dict(self._ctimes) if folder else {}
         try:
@@ -1131,17 +1190,21 @@ class Library(QObject):
                 self.scanningChanged.emit()
                 _log("library", "Library refresh incomplete; keeping the last scan.", "warn")
             return
-        old = set(self._byPath)
+        old = set(self._allParsed)
+        old_pending = self._pendingRenamePaths
         self._artDirs = dict(self._scanArt)
         self._ctimes = dict(self._scanTimes)
         self._build(parsed)
         # A newly discovered replacement using an old name is a different
         # file, and must be able to receive legitimate fresh watch updates.
-        self._renamedOldPaths.difference_update(self._renameKey(p) for p in self._byPath)
+        self._renamedOldPaths.difference_update(self._renameKey(p) for p in self._allParsed)
         same_root = getattr(self, "_lastRoot", None) == self.root()
-        self._newCount = len(set(self._byPath) - old) if (self._scanned and same_root and old) else 0
+        self._newCount = len(set(self._allParsed) - old) if (self._scanned and same_root and old) else 0
+        if self._pendingRenamePaths and self._pendingRenamePaths != old_pending:
+            _log("library", f"{len(self._pendingRenamePaths)} numbered videos need identification; skipping automatic metadata searches.")
         _log("library", f"{'Selected folder rescan' if scope else 'Scan'} done: {count} library files, {self._newCount} new, {time.time() - getattr(self, '_scanT0', time.time()):.1f} s")
         self._lastRoot = self.root()
+        self._prunePendingPosters()
         self._prunePictures()
         self._startThumbs()
         self.startPosters()
@@ -1156,8 +1219,21 @@ class Library(QObject):
         self._dirFiles = {}
         self._memo = {}
         shows, movies = {}, {}
+        # Reclassify cached indexes as well as freshly scanned indexes before
+        # constructing any cards or initiating metadata/poster work.
+        self._allParsed = {it["path"]: it for it in parsed}
+        self._parsedByKey = {self._renameKey(p): it for p, it in self._allParsed.items()}
+        movies_only = [it for it in self._allParsed.values() if it.get("kind") == "movie"]
+        self._movieTitles = Counter(str(it.get("title") or "").casefold() for it in movies_only)
+        self._movieIdentities = Counter((str(it.get("title") or "").casefold(), it.get("year") or 0) for it in movies_only)
+        self._updateRenameCandidates()
         self._byPath = {}
-        for it in parsed:
+        pending_posters = set()
+        for it in self._allParsed.values():
+            if self._renameKey(it["path"]) in self._pendingRenamePaths:
+                if it.get("kind") == "movie":
+                    pending_posters.add(self.posterFor(it))
+                continue
             self._byPath[it["path"]] = it
             if it["kind"] in ("episode", "special"):
                 cat = it["category"]
@@ -1179,7 +1255,8 @@ class Library(QObject):
         for k in out:
             out[k].sort(key=lambda x: x["title"].lower())
         self._items = out
-        self._updateRenameCandidates()
+        self._posterAllowed = frozenset(self.posterFor(x) for lst in out.values() for x in lst)
+        self._pendingPosterFiles = frozenset(pending_posters)
 
     # ------------------------------------------------------------ history
     def _h(self, path):
@@ -1254,7 +1331,7 @@ class Library(QObject):
         changed = False
         sure = self._sure            # file -> what Simkl says about exactly this one
         for pth, m in (matches or {}).items():
-            if self._renameKey(pth) in self._renamedOldPaths:
+            if self.isRenamePending(pth):
                 continue
             try:
                 ids = (m or {}).get("show", {}).get("ids") or {}
@@ -1313,7 +1390,7 @@ class Library(QObject):
 
     def tick(self, paths):
         """Mark files as watched because an account says so. Only ever adds ticks."""
-        new = [p for p in paths if self._renameKey(p) not in self._renamedOldPaths and not self._h(p).get("watched")]
+        new = [p for p in paths if not self.isRenamePending(p) and not self._h(p).get("watched")]
         for p in new:
             h = self._hist.setdefault(os.path.normcase(p), {})
             h["watched"] = True
@@ -1652,21 +1729,76 @@ class Library(QObject):
                     media.append(entry.path)
         return folder, tuple(media), tuple(siblings), tuple(regular)
 
-    @staticmethod
-    def _candidate(folder, files):
+    @Slot(str, result=bool)
+    def isRenamePending(self, path):
+        """In-memory only: prevent online guesses for unidentified/retired files."""
+        if not path:
+            return False
+        key = self._renameKey(path)
+        return key in self._pendingRenamePaths or key in self._renamedOldPaths
+
+    def _bareNeedsName(self, it, placeholder):
+        if not placeholder.bare:
+            return True
+        if not it:
+            return True
+        if it["kind"] == "episode" and it.get("show") not in ("", "Unknown", None):
+            # Already recognized by actual episode metadata or season folder.
+            return False
+        if it.get("kind") == "movie":
+            title = str(it.get("title") or "").strip()
+            year = it.get("year") or 0
+            # Explicit user picks live in title-keyed settings, not path-keyed
+            # records. Keep them only when the title uniquely identifies this
+            # indexed file; an unrelated same-name real movie must not approve
+            # the numbered episode by accident.
+            sp = (self._settings.get("simklPicks") or {}).get(title)
+            mp = (self._settings.get("malPicks") or {}).get(f"film|{title}|{year}")
+            if self._movieTitles[title.casefold()] == 1 and isinstance(sp, dict) and sp.get("kind") == "movie":
+                ids = sp.get("ids") or {}
+                if isinstance(ids, dict) and (ids.get("simkl") or ids.get("simkl_id")):
+                    return False
+            if self._movieIdentities[(title.casefold(), year)] == 1 and isinstance(mp, dict) and mp.get("mal"):
+                return False
+        if it.get("kind") == "movie" and it.get("fromMeta"):
+            title = str(it.get("title") or "").strip()
+            # A credible supplied actual title should continue to be honored;
+            # a tag that repeats the numeric episode filename is not one.
+            return not title or (title.isdecimal() and int(title) == placeholder.episode)
+        if it.get("kind") == "special" and it.get("fromMeta"):
+            title = str(it.get("epTitle") or "").strip()
+            return not title or (title.isdecimal() and int(title) == placeholder.episode)
+        return True
+
+    def _renameDetected(self, files, *, manual=False):
         from .rename_plan import detect_placeholders
-        detected = detect_placeholders(files)
+        return tuple(p for p in detect_placeholders(files, allow_bare=manual)
+                     if self._bareNeedsName(self._parsedByKey.get(self._renameKey(p.path)), p))
+
+    @staticmethod
+    def _candidate(folder, detected, manual=False):
         seasons = {p.season for p in detected}
         season = str(next(iter(seasons))) if len(seasons) == 1 and None not in seasons else ""
         return {"folder": folder, "label": os.path.basename(folder.rstrip("/\\")) or folder,
-                "count": len(detected), "season": season}
+                "count": len(detected), "season": season, "manual": manual}
 
     def _updateRenameCandidates(self):
         groups = {}
-        for path in self._byPath:
+        for path in self._allParsed:
             groups.setdefault(os.path.dirname(path), []).append(path)
-        rows = [self._candidate(folder, paths) for folder, paths in groups.items()]
-        self._renameCandidates = sorted((r for r in rows if r["count"]), key=lambda r: (r["label"].casefold(), r["folder"].casefold()))
+        rows, pending = [], set()
+        for folder, paths in groups.items():
+            detected = self._renameDetected(paths)
+            if detected:
+                rows.append(self._candidate(folder, detected))
+                for ph in detected:
+                    # Existing explicit parenthesized names may already have
+                    # a valid show identity. Keep their prior card behavior;
+                    # only the new proven bare-number cohorts are hidden.
+                    if ph.bare:
+                        pending.add(self._renameKey(ph.path))
+        self._pendingRenamePaths = frozenset(pending)
+        self._renameCandidates = sorted(rows, key=lambda r: (r["label"].casefold(), r["folder"].casefold()))
 
     @Slot(str, result="QVariantList")
     def renameFolders(self, item_id):
@@ -1681,7 +1813,7 @@ class Library(QObject):
     def inspectRenameFolder(self, folder):
         try:
             folder, media, _, _ = self._renameListing(folder)
-            return self._candidate(folder, media)
+            return self._candidate(folder, self._renameDetected(media, manual=True), manual=True)
         except (ValueError, OSError) as e:
             return {"error": str(e) if isinstance(e, ValueError) else "Couldn't read the selected folder."}
 
@@ -1735,8 +1867,9 @@ class Library(QObject):
             if key not in sources and (key in choices or key in synced):
                 raise ValueError("A destination already has saved subtitle information. Choose a different name.")
 
+    @Slot(str, str, str, bool, result="QVariantMap")
     @Slot(str, str, str, result="QVariantMap")
-    def previewRename(self, folder, title, seasonText):
+    def previewRename(self, folder, title, seasonText, manual=False):
         from .rename_plan import plan_rename
         from .rename_transaction import RenameError, prepare_rename
         self._renamePreview = None
@@ -1750,8 +1883,14 @@ class Library(QObject):
             seasonText = seasonText.strip()
             if seasonText and not re.fullmatch(r"[0-9]{1,2}", seasonText):
                 raise ValueError("Enter a season number from 0 to 99, or leave blank to infer it.")
-            plan = plan_rename(media, siblings, title, int(seasonText) if seasonText else None,
-                               regular_siblings=regular)
+            # Exclude files with a credible existing identity. Keep the full
+            # sibling snapshot for the collision and contextual-batch checks.
+            from .rename_plan import detect_placeholders
+            ineligible = {self._renameKey(ph.path) for ph in detect_placeholders(media, allow_bare=True)
+                          if not self._bareNeedsName(self._parsedByKey.get(self._renameKey(ph.path)), ph)}
+            selected = tuple(p for p in media if self._renameKey(p) not in ineligible)
+            plan = plan_rename(selected, siblings, title, int(seasonText) if seasonText else None,
+                               regular_siblings=regular, allow_bare=bool(manual))
             if plan.errors or plan.needs_season or not plan.pairs:
                 _log("library", "Rename preview needs a different title, season, or unambiguous files.", "warn")
                 return dict(base, errors=list(plan.errors) or ["No recognizable episode filenames to rename."],
@@ -1809,7 +1948,7 @@ class Library(QObject):
         mapping = {self._renameKey(a): self._renameKey(b) for a, b in pairs}
         videos = [(a, b) for a, b in pairs if os.path.splitext(a)[1].lower() in VIDEO_EXT]
         warn = []
-        old_paths = {self._renameKey(p): p for p in self._byPath}
+        old_paths = {self._renameKey(p): p for p in self._allParsed}
         self._metaGet("")
         obsolete_shows = []
         for a, b in videos:
@@ -1857,8 +1996,10 @@ class Library(QObject):
 
             # Update the in-memory snapshot immediately: if the subsequent
             # metadata refresh fails, it must not resurrect nonexistent paths.
-            prev = self._byPath.pop(old_paths.get(old, a), None)
+            prev = self._allParsed.pop(old_paths.get(old, a), None)
+            self._byPath.pop(old_paths.get(old, a), None)
             it = parse(b, self.root())
+            self._allParsed[b] = it
             self._byPath[b] = it
             if prev:
                 self._ctimes.pop(prev["path"], None)
@@ -1871,7 +2012,7 @@ class Library(QObject):
                 if h.get("last", 0) >= self._hist.get(show_key, {}).get("last", 0):
                     self._placeIn(b, h)
                     self._histDirty = True
-        self._build(list(self._byPath.values()))
+        self._build(list(self._allParsed.values()))
         # Remove a stale show-level pointer only when it is exactly the
         # renamed watched episode and no file of that old show remains.
         for key, season, episode, last in obsolete_shows:
@@ -1903,7 +2044,7 @@ class Library(QObject):
                         self._renameRegistry(name, mapping)
             except (OSError, ValueError):
                 warn.append("subtitle registry")
-        self._saveCache(list(self._byPath.values()))
+        self._saveCache(list(self._allParsed.values()))
         self.changed.emit()
         if warn:
             _log("library", "Rename completed; some local metadata needs a retry.", "warn")
@@ -1994,12 +2135,13 @@ class Library(QObject):
         ok = recycle(top + subs + folders)
         if ok:
             for p in paths:
+                self._allParsed.pop(p, None)
                 self._byPath.pop(p, None)
                 self._hist.pop(os.path.normcase(p), None)
             self._histDirty = True
             self.saveHistory()
-            self._build(list(self._byPath.values()))
-            self._saveCache(list(self._byPath.values()))
+            self._build(list(self._allParsed.values()))
+            self._saveCache(list(self._allParsed.values()))
             self._prunePictures()
             self.changed.emit()
             self._startThumbs()          # a show's poster came from the file that was just deleted

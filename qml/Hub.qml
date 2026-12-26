@@ -1112,7 +1112,7 @@ Rectangle {
             }
             // empty / no folder
             Column {
-                visible: !library.scanning && library.sections.length === 0 && hub.query === ""
+                visible: !library.scanning && library.sections.length === 0 && hub.query === "" && hub.renameCandidates.length === 0
                 width: parent.width; spacing: 12; topPadding: 80
                 Text { anchors.horizontalCenter: parent.horizontalCenter; text: settings.values.libPath ? "Nothing found in your library folder" : "Choose your library folder"
                     color: hub.text1; font.pixelSize: 20; font.weight: Font.DemiBold }
@@ -1136,9 +1136,9 @@ Rectangle {
                     id: renameNotice; x: 12; y: 12; width: parent.width - 24; spacing: 10
                     Column {
                         width: Math.max(180, Math.min(parent.width, 380)); spacing: 4
-                        Text { width: parent.width; text: hub.renameCandidates.length + (hub.renameCandidates.length === 1 ? " folder has numbered episode files" : " folders have numbered episode files")
+                        Text { width: parent.width; text: hub.renameCandidates.length + (hub.renameCandidates.length === 1 ? " folder has numbered videos to identify" : " folders have numbered videos to identify")
                             wrapMode: Text.WordWrap; color: "#FFD19A"; font.pixelSize: 14; font.weight: Font.DemiBold }
-                        Text { width: parent.width; text: "Identify the show, preview the changes, then rename."; wrapMode: Text.WordWrap; color: hub.text2; font.pixelSize: 12 }
+                        Text { width: parent.width; text: "Identify the show and season, then review the proposed names."; wrapMode: Text.WordWrap; color: hub.text2; font.pixelSize: 12 }
                     }
                     Button {
                         objectName: "libraryRenameSuggested"

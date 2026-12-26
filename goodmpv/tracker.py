@@ -12,6 +12,7 @@ import threading
 from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from .anilist import Matcher
+from .rename_guard import rename_pending
 
 
 class Tracker(QObject):
@@ -45,7 +46,7 @@ class Tracker(QObject):
 
     def ownsMal(self, path):
         """Does this file belong to MyAnimeList?"""
-        if not path or not self._mal.property("active"):
+        if not path or rename_pending(self._lib, path) or not self._mal.property("active"):
             return False
         it = self._lib.item(path)
         if it.get("category") == "anime":
@@ -61,24 +62,30 @@ class Tracker(QObject):
         return bool(self._mal.property("active") and self._st.get("skAnime") and self._lib.item(path)["kind"] == "movie" and self._mal.look(path) == "?")
 
     def _notSimkl(self, path):
-        return self.ownsMal(path) or self._filmUnknown(path)
+        return rename_pending(self._lib, path) or self.ownsMal(path) or self._filmUnknown(path)
 
     @Slot(str, result=str)
     def serviceFor(self, path):
+        if rename_pending(self._lib, path):
+            return ""
         return "MyAnimeList" if self.ownsMal(path) else "Simkl"
 
     @Slot(str, result=bool)
     def tracks(self, path):
         """Is there an account connected that this file goes to?"""
-        return self.ownsMal(path) or bool(self._sk.property("connected"))
+        return not rename_pending(self._lib, path) and (self.ownsMal(path) or bool(self._sk.property("connected")))
 
     # ------------------------------------------------------------ matches (show page)
     @Slot(str, result=str)
     def matchFor(self, path):
+        if rename_pending(self._lib, path):
+            return ""
         return self._mal.titleOf(path) if self.ownsMal(path) else self._sk.matchFor(path)
 
     @Slot(str, result=bool)
     def noMatch(self, path):
+        if rename_pending(self._lib, path):
+            return False
         if self.ownsMal(path):
             return self._lib.item(path)["kind"] != "special" and self._mal.look(path) is None
         return bool(self._sk.property("connected")) and self._sk.noMatch(path)
@@ -109,7 +116,7 @@ class Tracker(QObject):
 
     def _route(self):
         """Simkl only gets to see the playing file when it is Simkl's (it looks files up on its own)."""
-        own = bool(self._cur) and self.ownsMal(self._cur)
+        own = bool(self._cur) and (rename_pending(self._lib, self._cur) or self.ownsMal(self._cur))
         if own != self._owned:
             self._owned = own
             self._sk.watch("" if own else self._cur)
@@ -117,6 +124,8 @@ class Tracker(QObject):
 
     def _curStateP(self):
         p = self._cur
+        if rename_pending(self._lib, p):
+            return "off"
         if not p or not self.ownsMal(p):
             return self._sk._curState if p else "off"
         at = self._mal.look(p)
@@ -127,6 +136,8 @@ class Tracker(QObject):
         return "watched" if self._lib.isWatched(p) else "watching"
 
     def _curTitleP(self):
+        if rename_pending(self._lib, self._cur):
+            return self._curTitle
         if self._cur and self.ownsMal(self._cur):
             return self._mal.titleOf(self._cur) or self._curTitle
         return self._sk._curTitleP()
@@ -142,7 +153,7 @@ class Tracker(QObject):
     @Slot(str)
     def markWatched(self, path):
         """A file was watched to the end. (Simkl hears about it by itself and skips what isn't its.)"""
-        if self._notSimkl(path) and self._st.get("skAnime"):
+        if not rename_pending(self._lib, path) and self._notSimkl(path) and self._st.get("skAnime"):
             self._mal.send("watched", path)
 
     @Slot()
@@ -163,6 +174,11 @@ class Tracker(QObject):
     def unwatchPath(self, path):
         if not path:
             return
+        if rename_pending(self._lib, path):
+            self._lib.holdAuto(path)
+            self._lib.setWatched(path, False)
+            self._bump()
+            return
         if self.ownsMal(path):
             self._lib.holdAuto(path)
             self._mal.send("unwatch", path)                      # first: it knows at once not to tick it again
@@ -174,7 +190,7 @@ class Tracker(QObject):
     @Slot(str)
     def drop(self, path):
         """Mark the show that `path` belongs to as dropped: every season of it that's on your list."""
-        if not path:
+        if not path or rename_pending(self._lib, path):
             return
         if not self.ownsMal(path):
             self._sk.drop(path)
@@ -194,12 +210,12 @@ class Tracker(QObject):
 
     def _fromMal(self, job):
         """A watched film MyAnimeList doesn't have: it's an ordinary film."""
-        if job["op"] == "watched" and self._st.get("skMovies"):
+        if not rename_pending(self._lib, job["path"]) and job["op"] == "watched" and self._st.get("skMovies"):
             self._sk.queue("watched", job["path"], job["at"])
 
     def _fromSimkl(self, job):
         """Simkl recognised a file as anime while MyAnimeList is connected."""
-        if self._st.get("skAnime") or job["op"] != "watched":
+        if not rename_pending(self._lib, job["path"]) and (self._st.get("skAnime") or job["op"] != "watched"):
             self._mal.send(job["op"], job["path"])
 
     @Slot()
@@ -213,7 +229,7 @@ class Tracker(QObject):
     def search(self, text):
         text = (text or "").strip()
         ctx = self._ctx or self._cur
-        if not text or not ctx:
+        if not text or not ctx or rename_pending(self._lib, ctx):
             return
         film = self._lib.item(ctx)["kind"] == "movie"
         sk = bool(self._sk.property("connected")) and (film or not self.ownsMal(ctx))
@@ -253,6 +269,10 @@ class Tracker(QObject):
             if mine != self._ask:                                # an older search, or the box was closed
                 return
             self._searching = False
+            if rename_pending(self._lib, ctx):
+                self._results = []
+                self._bump()
+                return
             if isinstance(res, Exception):
                 self._err = str(res)
             else:
@@ -277,7 +297,7 @@ class Tracker(QObject):
     def pick(self, index):
         """Use search result `index` for this file's show (for MyAnimeList: this season of it) from now on."""
         ctx = self._ctx or self._cur
-        if not ctx or not 0 <= index < len(self._results):
+        if not ctx or rename_pending(self._lib, ctx) or not 0 <= index < len(self._results):
             return
         r = self._results[index]
         self._results = []

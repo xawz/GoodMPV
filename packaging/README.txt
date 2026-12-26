@@ -21,8 +21,11 @@ Signing in is not required for catalog browsing, but it is for account actions.
 The Library checks your folder on startup and keeps account lists current with
 rate-limited background checks. Unavailable drives retain the cached Library.
 
-Rescan & Rename (Library) can identify episodes named 0 (1), 0 (10), S01 (1)
-and similar numbered placeholders. Choose the exact folder, enter the show
+Rescan & Rename (Library) can identify episodes named 01.mkv, 02.mkv, 0 (1),
+0 (10), S01 (1), and similar numbered placeholders. Obvious numbered sequences
+wait for identification instead of getting incorrect movie artwork. Numeric
+movie titles remain supported; confirm that manually selected numbered videos
+really are episodes before clicking Rename. Choose the exact folder, enter the show
 title and season, review each original/new filename and confirm. The episode
 number and original extension stay unchanged; matching subtitle files keep their
 language suffixes. Already named or unrelated files are not renamed. Conflicts

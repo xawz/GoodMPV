@@ -20,6 +20,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from .autosync import ReadBackoff, retry_after
 from .console import log as _log
+from .rename_guard import rename_pending, rename_unclassified
 
 API = os.environ.get("GOODMPV_SIMKL_API", "https://api.simkl.com")
 APP_NAME, APP_VERSION = "goodmpv", "1.0"
@@ -264,7 +265,7 @@ class Simkl(QObject):
     _animeSet = frozenset()
 
     def queue(self, op, path, at=None):
-        if not self._connected() or not path:
+        if not self._connected() or not path or rename_pending(self._lib, path):
             return
         self._queue.append({"op": op, "path": path, "at": at or time.time()})
         self._saveQueue()
@@ -299,7 +300,7 @@ class Simkl(QObject):
         self._retry.timeout.connect(self.flush)
         self._retry.start()
         library.watchedNow.connect(self.markWatched)
-        library.changed.connect(self._refreshCur)
+        library.changed.connect(self._libraryChanged)
         settings.valueChanged.connect(self._onSetting)
         QTimer.singleShot(4000, self.flush)
         # your list from last time, shown at once; the network is only asked whether it changed
@@ -542,6 +543,8 @@ class Simkl(QObject):
 
     def _picked(self, path):
         """A title the user chose with 'Pick the right title…', as a /search/file style answer."""
+        if rename_pending(self._lib, path):
+            return None
         it = self._lib.item(path)
         key = it.get("show") if it["kind"] in ("episode", "special") else it.get("title")
         pick = (self._st.get("simklPicks") or {}).get(key or "")
@@ -556,6 +559,8 @@ class Simkl(QObject):
 
     def _identify(self, path, call=None):
         """What is this file on Simkl? A picked title wins, else Simkl's /search/file."""
+        if rename_pending(self._lib, path):
+            raise SimklError("Rename unresolved episode filenames first", "rename_pending")
         found = self._picked(path)
         if found:
             return found
@@ -575,6 +580,8 @@ class Simkl(QObject):
     def _byTitle(self, path):
         """Fallback when Simkl's filename matcher doesn't know a title yet (new shows): search the
         parsed show/movie name and take only an exact title match (and year, when known)."""
+        if rename_pending(self._lib, path):
+            return None
         it = self._lib.item(path)
         norm = lambda t: re.sub(r"[^a-z0-9]+", "", (t or "").lower())
         if it.get("kind") == "episode":
@@ -628,7 +635,7 @@ class Simkl(QObject):
     @Slot(str, result=str)
     def matchFor(self, path):
         """'Title (year)' Simkl matched for this file, '' while unknown or with no match. Looks it up once."""
-        if not path or not self._connected():
+        if not path or rename_pending(self._lib, path) or not self._connected():
             return ""
         if path not in self._matches:
             picked = self._picked(path)
@@ -638,6 +645,10 @@ class Simkl(QObject):
                 self._asked.add(path)
 
                 def done(res, p=path):
+                    if rename_pending(self._lib, p):
+                        self._asked.discard(p)
+                        self._matches.pop(p, None)
+                        return
                     if isinstance(res, SimklError):
                         if "recognise" in str(res) or "not the episode" in str(res):
                             self._matches[p] = None
@@ -656,7 +667,7 @@ class Simkl(QObject):
 
     @Slot(str, result=bool)
     def noMatch(self, path):
-        return path in self._matches and self._matches[path] is None
+        return not rename_pending(self._lib, path) and path in self._matches and self._matches[path] is None
 
     @Slot(str)
     def setContext(self, path):
@@ -667,6 +678,8 @@ class Simkl(QObject):
     @Slot(str)
     def watch(self, path):
         path = path or ""
+        if rename_pending(self._lib, path):
+            path = ""
         if path == self._cur:
             return
         self._cur = path
@@ -680,7 +693,7 @@ class Simkl(QObject):
 
     def _identifyCur(self):
         path = self._cur
-        if path and self._connected() and path not in self._matches:
+        if path and not rename_pending(self._lib, path) and self._connected() and path not in self._matches:
             picked = self._picked(path)
             if picked:
                 self._matches[path] = picked
@@ -689,6 +702,10 @@ class Simkl(QObject):
                 self._bump()
 
                 def done(res, p=path):
+                    if rename_pending(self._lib, p):
+                        self._matches.pop(p, None)
+                        self._refreshCur()
+                        return
                     if isinstance(res, SimklError):
                         if "recognise" in str(res) or "not the episode" in str(res):
                             self._matches[p] = None
@@ -703,7 +720,7 @@ class Simkl(QObject):
 
     def _refreshCur(self):
         p = self._cur
-        if not p or not self._connected():
+        if not p or rename_pending(self._lib, p) or not self._connected():
             st = "off"
         elif p not in self._matches:
             st = "checking" if self._curState == "checking" else "watching"
@@ -716,10 +733,17 @@ class Simkl(QObject):
         self._curState = st
         self._bump()
 
+    def _libraryChanged(self):
+        for p in list(self._matches):
+            if rename_pending(self._lib, p):
+                self._matches.pop(p, None)
+                self._asked.discard(p)
+        self._refreshCur()
+
     def _curStateP(self): return self._curState
     curState = Property(str, _curStateP, notify=curChanged)
     def _curTitleP(self):
-        m = self._matches.get(self._cur)
+        m = self._matches.get(self._cur) if not rename_pending(self._lib, self._cur) else None
         if m:
             t = (m.get("show") or m.get("movie") or {}).get("title")
             if t:
@@ -756,7 +780,7 @@ class Simkl(QObject):
             return
         self._lib.holdAuto(p)
         self._lib.setWatched(p, False)
-        if self._connected():
+        if self._connected() and not rename_pending(self._lib, p):
             self._queue.append({"op": "unwatch", "path": p, "at": time.time()})
             self._saveQueue()
             self.flush()
@@ -769,7 +793,7 @@ class Simkl(QObject):
             return
         self._lib.holdAuto(path)
         self._lib.setWatched(path, False)
-        if self._connected():
+        if self._connected() and not rename_pending(self._lib, path):
             self._queue.append({"op": "unwatch", "path": path, "at": time.time()})
             self._saveQueue()
             self.flush()
@@ -794,6 +818,8 @@ class Simkl(QObject):
 
     def choose(self, path, result):
         """A title picked by hand for this file's show or movie."""
+        if rename_pending(self._lib, path):
+            return
         self._ctx, self._results = path, [result]
         self.pick(0)
         self._ctx = ""
@@ -804,6 +830,8 @@ class Simkl(QObject):
         if not text or not self._cid():
             return
         ctx = self._ctx or self._cur
+        if rename_pending(self._lib, ctx):
+            return
         cat = self._lib.describe(ctx).get("category", "tv") if ctx else "tv"
         kind = {"anime": "anime", "movie": "movie"}.get(cat, "tv")
         self._searching, self._results, self._searchErr = True, [], ""
@@ -828,6 +856,10 @@ class Simkl(QObject):
 
         def done(res):
             self._searching = False
+            if rename_pending(self._lib, ctx):
+                self._results = []
+                self._bump()
+                return
             out = []
             if isinstance(res, Exception):
                 self._searchErr = str(res)
@@ -845,7 +877,7 @@ class Simkl(QObject):
     def pick(self, index):
         """Use search result `index` for this show/movie from now on."""
         ctx = self._ctx or self._cur
-        if not (0 <= index < len(self._results)) or not ctx:
+        if not (0 <= index < len(self._results)) or not ctx or rename_pending(self._lib, ctx):
             return
         r = self._results[index]
         it = self._lib.item(ctx)
@@ -875,7 +907,7 @@ class Simkl(QObject):
         raise SimklError("Simkl matched the show but not the episode")
 
     def _tracks(self, path):
-        if self.elsewhere(path):
+        if rename_pending(self._lib, path) or self.elsewhere(path):
             return False
         cat = self._lib.describe(path).get("category", "tv")
         if cat == "anime" and not self._st.get("skAnime"):
@@ -1037,7 +1069,7 @@ class Simkl(QObject):
         mal = bool(self._st.get("malOn"))
         res = [x for x in self.remote if x["kind"] != "anime"] if mal else self.remote
         self._lib.applyRemote(res, dict(self._st.get("simklPicks") or {}),
-                              {p: m for p, m in self._matches.items() if not self.elsewhere(p)}, anime=not mal)
+                              {p: m for p, m in self._matches.items() if not rename_pending(self._lib, p) and not self.elsewhere(p)}, anime=not mal)
 
     @Slot(str)
     def markWatched(self, path):
@@ -1050,7 +1082,7 @@ class Simkl(QObject):
     @Slot(str)
     def drop(self, path):
         """Mark the show that `path` belongs to as Dropped."""
-        if not self._connected() or not path:
+        if not self._connected() or not path or rename_pending(self._lib, path):
             return
         self._queue.append({"op": "drop", "path": path, "at": time.time()})
         self._saveQueue()
@@ -1062,8 +1094,10 @@ class Simkl(QObject):
     def flush(self):
         if self._flushing or not self._queue or not self._connected() or not self._cid():
             return
+        jobs = [j for j in self._queue if not rename_unclassified(self._lib, j.get("path"))]
+        if not jobs:
+            return
         self._flushing = True
-        jobs = list(self._queue)
         self._setStatus("busy", "Updating Simkl…")
         cid, tok = self._cid(), self._token()
         ref = str(self._st.get("simklRefresh") or "")
@@ -1089,6 +1123,7 @@ class Simkl(QObject):
 
         def work():
             done, msgs, moved = [], [], []
+            ignored = 0
             if ref and exp and time.time() > exp - 86400:
                 try:
                     renew()
@@ -1097,7 +1132,15 @@ class Simkl(QObject):
                         return e
             for job in jobs:
                 try:
+                    if rename_pending(self._lib, job["path"]):
+                        done.append(job)
+                        ignored += 1
+                        continue                    # invalid old filename job; keep local history
                     found = self._identify(job["path"], call)
+                    if rename_pending(self._lib, job["path"]):
+                        done.append(job)
+                        ignored += 1
+                        continue
                     fi = (found.get("show") or {}).get("ids") or {}
                     if self.foundAnime(fi.get("simkl") or fi.get("simkl_id")):
                         moved.append(job)
@@ -1130,13 +1173,19 @@ class Simkl(QObject):
                         msgs.append(f"{t}{' · S%02dE%02d' % (ep.get('season', 1), ep['episode']) if ep.get('episode') else ''} marked as watched on Simkl")
                     done.append(job)
                 except SimklError as e:
-                    if "recognise" in str(e) or "not the episode" in str(e):
+                    if e.code == "rename_pending":
+                        done.append(job)
+                        ignored += 1
+                    elif "recognise" in str(e) or "not the episode" in str(e):
                         done.append(job)     # never going to work: don't retry forever
                         msgs.append(str(e))
                     elif e.status == 401:
                         return e             # sign-in no longer valid
                     else:
                         break                # offline: keep the rest for later
+            if ignored:
+                _log("simkl", f"Skipped {ignored} obsolete numbered-file tracking changes; local progress retained.", "warn")
+                msgs.append("Unidentified episode changes were kept local")
             return done, msgs, moved
 
         def finished(res):

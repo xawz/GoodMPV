@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.8", "date": "2026-12-26", "items": [
+  "Rescan & Rename now also recognizes bare numbered files such as 01.mkv through 26.mkv. Clear numbered episode sequences wait for identification instead of being mistaken for unrelated movies; legitimate numerical movie titles remain supported."
+ ]},
  {"version": "1.2.7", "date": "2026-12-26", "items": [
   "Use Rescan & Rename in the Library to identify numbered episodes, preview exact filenames and matching subtitle sidecars, then safely rename and refresh the selected folder. Undo the last successful rename in the current session."
  ]},

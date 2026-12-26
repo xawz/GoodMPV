@@ -23,6 +23,7 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 from .anilist import Matcher, NotAsked, Offline, key
 from .autosync import ReadBackoff, retry_after
 from .console import log as _log
+from .rename_guard import rename_pending, rename_unclassified
 
 API = os.environ.get("GOODMPV_MAL_API", "https://api.myanimelist.net/v2")
 AUTH = os.environ.get("GOODMPV_MAL_AUTH", "https://myanimelist.net/v1/oauth2")
@@ -569,6 +570,8 @@ class Mal(QObject):
         out = dict(self._entries)
         seen = {i: set(h) for i, h in self._holes.items()}
         for j in self._queue:
+            if rename_pending(self._lib, j.get("path")):
+                continue
             at = (j["mal"], j.get("ep", 0)) if j.get("mal") else self._known.get(j.get("path"))
             if not at:
                 continue
@@ -621,7 +624,7 @@ class Mal(QObject):
 
     def look(self, path, ask=True):
         """(id, episode), None (no match), or "?" while it isn't known yet (then it's looked up, once)."""
-        if not path or not self._active():
+        if not path or rename_pending(self._lib, path) or not self._active():
             return None
         if path in self._known:
             return self._known[path]
@@ -636,6 +639,9 @@ class Mal(QObject):
 
             def done(res):
                 self._asking.discard(path)
+                if rename_pending(self._lib, path):
+                    self._known.pop(path, None)
+                    return
                 if isinstance(res, Exception):                   # offline: asked again when something changes
                     if not isinstance(res, Offline):
                         print("GoodMPV: matching failed:", repr(res))
@@ -646,7 +652,7 @@ class Mal(QObject):
                 self._overlay()
                 self.matched.emit()
                 self._tickT.start()
-            self._bg(lambda: self._look(it, True), done)
+            self._bg(lambda: None if rename_pending(self._lib, path) else self._look(it, True), done)
         return "?"
 
     def titleOf(self, path):
@@ -673,12 +679,16 @@ class Mal(QObject):
 
     def baseFor(self, show, path, net=False):
         """The entry a show in the folder starts from (its first season), or None. May raise NotAsked / Offline."""
+        if rename_pending(self._lib, path):
+            return None
         it = self._lib.item(path) or {}
         pick = (self._st.get("malPicks") or {}).get(f"{show}|1")
         return pick or self.matcher.find(show, it.get("year") or 0, net=net)
 
     def pick(self, path, title, mal):
         """The user says what this file's show (that season) or film is. mal 0: a film that isn't anime."""
+        if rename_pending(self._lib, path):
+            return
         it = self._lib.item(path)
         picks = dict(self._st.get("malPicks") or {})
         k = f"film|{it.get('title')}|{it.get('year') or 0}" if it["kind"] == "movie" else f"{it.get('show')}|{int(it.get('season') or 1)}"
@@ -714,7 +724,7 @@ class Mal(QObject):
     # ------------------------------------------------------------ sending
     def send(self, op, path="", mal=0, ep=0, title=""):
         """Queue one change: for a file (path), or straight for an entry's episode."""
-        if not self._active():
+        if rename_pending(self._lib, path) or not self._active():
             return
         j = {"op": op, "at": time.time()}
         j.update({"path": path} if path else {"mal": int(mal), "ep": int(ep), "title": title})
@@ -731,7 +741,8 @@ class Mal(QObject):
         """Signed out for now: films that turn out not to be anime don't have to wait for the sign-in."""
         if self._flushing:
             return
-        films = [j for j in self._queue if j.get("path") and j["item"]["kind"] == "movie"]
+        films = [j for j in self._queue if j.get("path") and not rename_pending(self._lib, j["path"]) and
+                 not rename_unclassified(self._lib, j["path"]) and j["item"]["kind"] == "movie"]
         back = [j for j in films if self.look(j["path"]) is None]
         if back:
             self._queue = [j for j in self._queue if j not in back]
@@ -744,19 +755,28 @@ class Mal(QObject):
     def flush(self):
         if self._flushing or not self._queue or not self._active():
             return
+        jobs = [j for j in self._queue if not rename_unclassified(self._lib, j.get("path"))]
+        if not jobs:
+            return
         if not self._signedIn():
             self._ranOut()
             self._returnFilms()
             return
         self._flushing = True
         self._setStatus("busy", "Updating MyAnimeList…")
-        jobs = list(self._queue)
         holes = {i: set(h) for i, h in self._holes.items()}
         acct = self._acct
         ask = "?" + urllib.parse.urlencode({"fields": FIELDS.replace("list_status", "my_list_status")})
 
         def one(j, fresh, msgs, back):
+            if rename_pending(self._lib, j.get("path")):
+                _log("simkl", "Skipped obsolete numbered-file MyAnimeList tracking change; local progress retained.", "warn")
+                msgs.append("Unidentified episode changes were kept local")
+                return                       # invalid old filename job; keep local history
             at = (j["mal"], j.get("ep", 0)) if j.get("mal") else self._look(j["item"], True)
+            if rename_pending(self._lib, j.get("path")):
+                msgs.append("Unidentified episode changes were kept local")
+                return
             if at is None:
                 it = j["item"]
                 if it["kind"] == "movie":

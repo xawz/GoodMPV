@@ -21,6 +21,7 @@ from .arprobe import probe_embedded
 from .console import log as _log
 from .subtitle_status_online import check_arabic, cached_title_url, resolve_title_url, valid_title_url
 from .subavailability_cache import AvailabilityCache, ONLINE_NEGATIVE_TTL, file_key
+from .rename_guard import rename_pending
 
 _PROVIDER = "SubSource exact Arabic v2"
 _MAX_VISIBLE = 512
@@ -308,7 +309,8 @@ class ArabicSubtitleStatus(QObject):
         # Worker threads see only their own event and the published immutable
         # My List membership snapshot; never call a Qt/model method off-thread.
         flag = target.get("cancel")
-        return (not self._stop.is_set() and (flag is None or not flag.is_set()) and
+        return (not rename_pending(self._library, target.get("source")) and
+                not self._stop.is_set() and (flag is None or not flag.is_set()) and
                 (not target.get("hourly") or self._is_current(target)))
 
     @Slot()
@@ -348,6 +350,8 @@ class ArabicSubtitleStatus(QObject):
 
     def _target(self, path, query):
         path = str(path or "")
+        if rename_pending(self._library, path):
+            return None
         info = _query(query)
         item = self._library._byPath.get(path) if path else None
         local_info = _identity(item) if item else None

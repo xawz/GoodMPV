@@ -31,6 +31,70 @@ class RenamePlanTests(unittest.TestCase):
         self.assertEqual([row.episode for row in plan.rows], [1, 2, 10])
         self.assertIn("Existing Show", plan.skipped[0])
 
+    def test_bare_26_episode_sequence_preserves_actual_numbers_and_subtitles(self):
+        media = files(*(f"{n:02d}.mkv" for n in range(26, 0, -1)))
+        sidecars = files("01.ar.srt", "10.EN.ass", "26.srt", "01.unknown.srt", "27.en.ass")
+        detected = detect_placeholders(media)
+        self.assertEqual([item.episode for item in detected], list(range(1, 27)))
+        self.assertTrue(all(item.bare and item.season is None for item in detected))
+        pending = plan_rename(media, media + sidecars, "Numbered Show", allow_bare=False)
+        self.assertTrue(pending.needs_season)
+        self.assertFalse(pending.pairs)
+        plan = plan_rename(media, media + sidecars, "Numbered Show", 4, allow_bare=False)
+        self.assertFalse(plan.errors)
+        self.assertEqual(len(plan.rows), 26)
+        self.assertEqual(len(plan.pairs), 29)
+        out = dict(leaf_pairs(plan))
+        self.assertEqual(out["01.mkv"], "Numbered Show S04E01.mkv")
+        self.assertEqual(out["10.mkv"], "Numbered Show S04E10.mkv")
+        self.assertEqual(out["26.mkv"], "Numbered Show S04E26.mkv")
+        self.assertEqual(out["01.ar.srt"], "Numbered Show S04E01.ar.srt")
+        self.assertEqual(out["10.EN.ass"], "Numbered Show S04E10.EN.ass")
+        self.assertEqual(out["26.srt"], "Numbered Show S04E26.srt")
+        self.assertNotIn("01.unknown.srt", out)
+        self.assertNotIn("27.en.ass", out)
+
+    def test_bare_manual_scope_and_duplicates(self):
+        media = files("01.mkv", "10.mp4", "26.MKV")
+        self.assertFalse(detect_placeholders(media))
+        self.assertEqual([p.episode for p in detect_placeholders(media, allow_bare=True)], [1, 10, 26])
+        self.assertFalse(plan_rename(media, media, "Show", 8, allow_bare=False).pairs)
+        self.assertEqual([r.episode for r in plan_rename(media, media, "Show", 8, allow_bare=True).rows], [1, 10, 26])
+        one = files("05.mkv")
+        self.assertFalse(detect_placeholders(one))
+        self.assertEqual(detect_placeholders(one, allow_bare=True)[0].episode, 5)
+        duplicate = files("01.mkv", "1.mp4", "02.mkv")
+        self.assertFalse(detect_placeholders(duplicate))
+        self.assertTrue(plan_rename(duplicate, duplicate, "Show", 1, allow_bare=True).errors)
+        self.assertFalse(plan_rename(duplicate, duplicate, "Show", 1, allow_bare=True).pairs)
+
+    def test_bare_auto_context_preserves_numeric_movies_and_explicit_placeholders(self):
+        for names in (("9.mkv",), ("21.mkv",), ("300.mkv",), ("1917.mkv",),
+                      ("9.mkv", "21.mkv", "300.mkv"), ("300.mkv", "301.mkv", "302.mkv"),
+                      ("01.mkv", "02.mkv"), ("01.mkv", "03.mkv", "04.mkv"),
+                      ("01.mkv", "02.mkv", "03.mkv", "1917.mkv"),
+                      ("01.mkv", "02.mkv", "03.mkv", "300.mkv"),
+                      ("01.mkv", "02.mkv", "03.mkv", "00.mkv")):
+            self.assertFalse(detect_placeholders(files(*names)), names)
+        year = files("1917.mkv")
+        self.assertFalse(detect_placeholders(year, allow_bare=True))
+        self.assertFalse(plan_rename(year, year, "Show", 1, allow_bare=True).pairs)
+        self.assertEqual(len(detect_placeholders(files("1.mkv", "2.mkv", "3.mkv"))), 3)
+        self.assertEqual(len(detect_placeholders(files("04.mkv", "05.mkv", "06.mkv"))), 3)
+        self.assertFalse(detect_placeholders(files("01.mkv") + files("02.mkv", "03.mkv", root=OTHER)))
+        self.assertFalse(detect_placeholders(files("01.mkv") + files("02.mkv", "03.mkv", root=FOLDER.swapcase())))
+        partial = files("01.mkv", "02.mkv")
+        self.assertFalse(plan_rename(partial, partial + files("03.mkv"), "Show", 1,
+                                    regular_siblings=partial).pairs)
+        mixed = files("0 (1).mkv", "300.mkv", "1917.mkv")
+        self.assertEqual(len(detect_placeholders(mixed)), 1)
+        plan = plan_rename(mixed, mixed, "Show", 1, allow_bare=False)
+        self.assertEqual(leaf_pairs(plan), [("0 (1).mkv", "Show S01E01.mkv")])
+        # An incomplete index must not hide contrary evidence from the
+        # transaction's complete directory snapshot.
+        batch = files("01.mkv", "02.mkv", "03.mkv")
+        self.assertFalse(plan_rename(batch, batch + year, "Show", 1, allow_bare=False).pairs)
+
     def test_explicit_season_and_numeric_mixture(self):
         media = files("s01 (1).mkv", "S01 (010).mkv")
         plan = plan_rename(media, media, "Show")

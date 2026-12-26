@@ -17,6 +17,7 @@ import unicodedata
 _VIDEO = frozenset(".mkv .mp4 .avi .mov .webm .m4v .ts .m2ts .wmv .flv .mpg .mpeg .ogv".split())
 _SUB = frozenset(".srt .ass .ssa .vtt .sub .idx .sup".split())
 _PLACEHOLDER = re.compile(r"(?:[sS]([0-9]{1,2})|[0-9]+) \(([0-9]+)\)")
+_BARE_NUMBER = re.compile(r"[0-9]+")
 # If the chosen title already contains an explicit episode marker, Library's
 # filename parser may read that earlier marker instead of the appended code.
 _TITLE_EPISODE = re.compile(
@@ -54,6 +55,7 @@ class Placeholder:
     path: str
     season: int | None
     episode: int
+    bare: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,10 +106,17 @@ def _path(value):
     return os.path.normpath(value)
 
 
-def _parse(path):
+def _parse(path, *, allow_bare=False):
     stem, ext = os.path.splitext(os.path.basename(path))
-    m = _PLACEHOLDER.fullmatch(stem) if ext.casefold() in _VIDEO else None
+    if ext.casefold() not in _VIDEO:
+        return None
+    m = _PLACEHOLDER.fullmatch(stem)
     if not m:
+        # Bare 1-3 digit stems are only candidates in an explicitly chosen
+        # folder or a proven same-folder sequence. Do not interpret movie
+        # titles such as 1917 as episode numbers.
+        if allow_bare and re.fullmatch(r"[0-9]{1,3}", stem) and 1 <= int(stem) <= 999:
+            return Placeholder(path, None, int(stem), True)
         return None
     # Existing Library parser supports at most three episode digits and 2
     # season digits. Never truncate or renumber an out-of-range placeholder.
@@ -117,16 +126,50 @@ def _parse(path):
     return Placeholder(path, int(m.group(1)) if m.group(1) is not None else None, int(digits))
 
 
-def detect_placeholders(media_paths):
-    """Return exact syntactically valid video-placeholder records, not a plan.
+def _proven_bare_paths(paths):
+    """Conservative context for automatically suggesting numeric episodes.
 
-    This helper is suitable for detection on indexed paths. It does not
-    infer a season from a leading numeric placeholder or from folder names.
+    A lone 9, 21, 300 or 1917 may be a movie, not an episode. Require at
+    least three unique, uninterrupted numbers in one physical folder and
+    either a zero-padded name or a sequence beginning at one. Other numeric
+    names, gaps, repeated indices, zero and year-style names invalidate that
+    folder's bare-number evidence. Explicit folder selection can override the
+    sequence requirement, not the valid episode-number range.
     """
+    groups = {}
+    for path in paths:
+        stem, ext = os.path.splitext(os.path.basename(path))
+        if ext.casefold() in _VIDEO and _BARE_NUMBER.fullmatch(stem):
+            # Exact normalized spelling avoids coalescing case-sensitive NTFS
+            # directories; the transaction separately handles collisions.
+            groups.setdefault(os.path.dirname(path), []).append((path, stem))
+    proven = set()
+    for group in groups.values():
+        if len(group) < 3:
+            continue
+        if any(len(stem) > 3 or int(stem) < 1 for _, stem in group):
+            continue
+        numbers = sorted(int(stem) for _, stem in group)
+        if (len(set(numbers)) != len(numbers) or numbers[-1] - numbers[0] + 1 != len(numbers)
+                or (numbers[0] != 1 and not any(stem.startswith("0") for _, stem in group))):
+            continue
+        proven.update(path for path, _ in group)
+    return proven
+
+
+def detect_placeholders(media_paths, *, allow_bare=False):
+    """Return exact video-placeholder records, not a plan.
+
+    By default bare numeric movie-like names qualify only with strong
+    contiguous same-folder evidence. The manual folder picker may opt into
+    isolated/gapped 1–999 numeric placeholders with allow_bare=True. Never
+    infer the selected season from a numeric stem or its parent directory.
+    """
+    paths = tuple(p for value in media_paths if (p := _path(value)) is not None)
+    proven = set() if allow_bare else _proven_bare_paths(paths)
     items = []
-    for value in media_paths:
-        path = _path(value)
-        item = _parse(path) if path else None
+    for path in paths:
+        item = _parse(path, allow_bare=allow_bare or path in proven)
         if item is not None:
             items.append(item)
     return tuple(sorted(items, key=lambda p: (_path_key(os.path.dirname(p.path)), p.episode, _path_key(p.path))))
@@ -188,7 +231,7 @@ def _companion_suffix(media, sibling):
     return None
 
 
-def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_siblings=None):
+def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_siblings=None, allow_bare=False):
     """Build an immutable, previewable plan from a single selected group.
 
     media_paths: exact selected video paths, not a recursive search
@@ -197,6 +240,8 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
         snapshot; when supplied, only these are eligible as source companions
     title: desired show name (literal, no replacement or sanitizing)
     season: optional 0..99; required explicitly for purely numeric placeholders
+    allow_bare: True accepts bare 1–999 stems after an explicit manual folder
+        selection; False (default) restricts bare candidates to proven batches
 
     A failed plan never returns actionable pairs. Rows are safe preview
     information; an execution layer must still revalidate before commit.
@@ -222,12 +267,15 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
             return RenamePlan(errors=("The selected folder changed. Rescan and preview again.",))
         regular = {_path_key(p) for p in paths}
 
+    # Use the complete snapshot to avoid hiding contrary numeric evidence
+    # simply because the caller's indexed video list was incomplete.
+    proven = set() if allow_bare else _proven_bare_paths(p for p in siblings if _path_key(p) in regular)
     items = []
     for chosen in selected:
         # Actual spelling from complete snapshot is authoritative.
         p = snapshot[_path_key(chosen)]
         stem, ext = os.path.splitext(os.path.basename(p))
-        item = _parse(p)
+        item = _parse(p, allow_bare=allow_bare or p in proven)
         if item is None:
             if ext.casefold() in _VIDEO and _PLACEHOLDER.fullmatch(stem):
                 errors.append(f"{os.path.basename(p)}: episode must be 1–999.")

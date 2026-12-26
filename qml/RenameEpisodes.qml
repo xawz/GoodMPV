@@ -55,7 +55,7 @@ Popup {
     function choose(info) {
         if (busy) return
         if (!info || info.error) { notice = info && info.error ? info.error : "That folder could not be inspected."; return }
-        if (!info.folder || !(info.count > 0)) { notice = "No supported numbered episode files were found in that folder."; return }
+        if (!info.folder || !(info.count > 0)) { notice = "No supported numbered video files were found in that folder."; return }
         clearPreview()
         selected = info
         titleEntry.text = ""
@@ -67,7 +67,7 @@ Popup {
         clearPreview()
         busy = true
         try {
-            const result = controller.previewRename(selected.folder, titleEntry.text, seasonEntry.text)
+            const result = controller.previewRename(selected.folder, titleEntry.text, seasonEntry.text, selected.manual === true)
             preview = result || ({errors:["Could not prepare the preview."]})
             token = String(preview.token || "")
             setStage("preview")
@@ -176,7 +176,7 @@ Popup {
                 Column {
                     visible: dlg.stage === "choose"
                     width: parent.width; spacing: 12
-                    BodyText { text: "Choose one folder containing numbered episodes such as 0 (1), 0 (10) or S01 (1). No filenames will be changed until you review and confirm." }
+                    BodyText { text: "Choose one folder containing numbered videos such as 01.mkv, 02.mkv, 0 (10) or S01 (1). No filenames will be changed until you review and confirm." }
                     BodyText { text: "Safe batch rename supports local Windows NTFS folders and one season folder at a time. Network shares and linked folders are not supported."; font.pixelSize: 12 }
                     Text {
                         visible: dlg.choices.length > 0
@@ -206,7 +206,7 @@ Popup {
                             }
                         }
                     }
-                    BodyText { visible: dlg.choices.length === 0; text: "No numbered episode folders are currently listed. You can check a specific folder within your Library." }
+                    BodyText { visible: dlg.choices.length === 0; text: "No obvious numbered episode groups are currently listed. You can check a specific folder within your Library." }
                     DialogButton {
                         objectName: "libraryRenameFolderButton"
                         text: "Choose folder…"
@@ -221,7 +221,7 @@ Popup {
                     visible: dlg.stage === "edit"
                     width: parent.width; spacing: 10
                     BodyText { text: "Selected folder: " + String(dlg.selected.folder || "") }
-                    BodyText { text: String(dlg.selected.count || 0) + " numbered episode files detected. Their episode numbers will not change." }
+                    BodyText { text: String(dlg.selected.count || 0) + " numbered video files detected. Their numbers will become the episode numbers." }
                     Text { text: "Exact show title"; color: "#F2F2F4"; font.pixelSize: 14; font.weight: Font.DemiBold }
                     Field {
                         id: titleEntry
@@ -243,7 +243,7 @@ Popup {
                         onAccepted: dlg.requestPreview()
                     }
                     BodyText { text: dlg.selected.season === "" ? "The season could not be inferred. Enter it explicitly; 0 means specials." : "The explicit season from the filenames is prefilled. Confirm it before continuing." }
-                    BodyText { text: "Only supported numbered videos in this folder and their matching subtitle sidecars are eligible. Other files remain untouched." }
+                    BodyText { text: "Only continue if these videos really belong to the same show and season. Some movies have numeric titles. Matching subtitle sidecars are included; other files remain untouched." }
                 }
                 Column {
                     visible: dlg.stage === "preview"
@@ -380,7 +380,7 @@ Popup {
     }
     FolderDialog {
         id: folderPicker
-        title: "Choose the numbered episodes folder inside your Library"
+        title: "Choose the numbered video folder inside your Library"
         onAccepted: {
             var folder = dlg.localPath(selectedFolder)
             if (folder === "") { dlg.notice = "Choose a local Library folder."; return }

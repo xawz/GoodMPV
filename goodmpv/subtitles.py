@@ -24,6 +24,7 @@ import zipfile
 import zlib
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
+from .rename_guard import rename_pending
 
 SS_API = os.environ.get("GOODMPV_SUBSOURCE_API", "https://api.subsource.net/api/v1")
 UA = "GoodMPV/1.0"
@@ -977,7 +978,7 @@ class Subtitles(QObject):
             return
         lang = str(st.get("subLang") or "English")
         path = p.property("path")
-        if lang == "Off" or not path or path in self._tried or not os.path.isfile(path):
+        if lang == "Off" or not path or rename_pending(self._lib, path) or path in self._tried or not os.path.isfile(path):
             return
         from .player import show_key
         from .settings import show_prefs
@@ -1000,6 +1001,9 @@ class Subtitles(QObject):
     # ------------------------------------------------------------ automatic: best match
     @Slot(str)
     def fetch(self, path):
+        if rename_pending(self._lib, path):
+            self._set("error", "Rename numbered episodes first", "SubSource needs the confirmed show and episode name.")
+            return
         key, lang = self._key(), self._langP()
         if not key:
             self._set("error", "Add your SubSource API key", "Settings → Subtitles → SubSource API key")
@@ -1009,6 +1013,8 @@ class Subtitles(QObject):
         self._set("searching", "Looking on SubSource…", f"Finding {lang} subtitles for {what}")
 
         def done(res):
+            if rename_pending(self._lib, path):
+                return
             if isinstance(res, Exception):
                 self._set("error", "No subtitles found" if "nothing" in str(res) or "No " in str(res) else "SubSource didn't work", str(res))
                 return
@@ -1035,6 +1041,8 @@ class Subtitles(QObject):
 
     def _get(self, path, r, info):
         """Download subtitle r, sync it, load it."""
+        if rename_pending(self._lib, path):
+            return
         key, lang = self._key(), self._langP()
         sync = str(self._st.get("ssSync") or "Automatic") != "Off"
         keep = self._st.get("ssSave")
@@ -1043,6 +1051,8 @@ class Subtitles(QObject):
         self._set("syncing" if sync else "searching", "Syncing to this video…" if sync else "Downloading…", name)
 
         def work():
+            if rename_pending(self._lib, path):
+                raise SubSourceError("Rename numbered episodes first")
             fname, data = download_subtitle(key, r["sid"], info)
             ext = os.path.splitext(fname)[1].lower() or ".srt"
             base = os.path.splitext(path)[0] if keep else os.path.join(cache, os.path.splitext(os.path.basename(path))[0])
@@ -1095,6 +1105,11 @@ class Subtitles(QObject):
         path = p.property("path") if p is not None else ""
         if not path:
             return
+        if rename_pending(self._lib, path):
+            self._resState, self._resText, self._results = "error", "Rename numbered episodes first, then search SubSource.", []
+            self._raw = []
+            self._emit()
+            return
         if self._resState in ("searching", "ready"):
             return
         key, lang = self._key(), self._langP()
@@ -1107,6 +1122,8 @@ class Subtitles(QObject):
         self._emit()
 
         def done(res):
+            if rename_pending(self._lib, path):
+                return
             if isinstance(res, Exception):
                 self._resState, self._resText = "error", str(res)
             else:
@@ -1120,7 +1137,7 @@ class Subtitles(QObject):
     def pick(self, index):
         p = self._player
         path = p.property("path") if p is not None else ""
-        if not path or not (0 <= index < len(self._results)):
+        if not path or rename_pending(self._lib, path) or not (0 <= index < len(self._results)):
             return
         self._get(path, self._results[index], self._info(path))
 

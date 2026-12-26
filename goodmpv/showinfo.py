@@ -24,6 +24,7 @@ from .console import log as _log
 from .anilist import NotAsked, Offline, key as _akey, season_in
 from .simkl import SimklError, _request
 from .search_identity import filter_catalog_duplicates
+from .rename_guard import rename_pending
 
 STALE = 6 * 3600                 # refetch a show's details/episodes after this long
 CAL_URL = os.environ.get("GOODMPV_SIMKL_CAL", "https://data.simkl.in/calendar/{}.json")
@@ -504,6 +505,8 @@ class ShowInfo(QObject):
 
     def _malShow(self, title, path):
         """The page of an anime in your folder: all its seasons, each from its own MyAnimeList entry."""
+        if rename_pending(self._lib, path):
+            return {}
         try:
             base = self._mal.baseFor(title, path)
         except NotAsked:
@@ -563,6 +566,8 @@ class ShowInfo(QObject):
     def _idFor(self, title, path, *, with_evidence=False):
         def result(sid, exact):
             return (sid, exact) if with_evidence else sid
+        if rename_pending(self._lib, path):
+            return result(None, False)
         picks = self._st.get("simklPicks") or {}
         p = picks.get(title)
         if p:
@@ -929,7 +934,7 @@ class ShowInfo(QObject):
         kind = {"movie": "movies", "anime": "anime", "tv": "tv"}.get(category)
         sources = self._rating_sources
         value = {"title": title, "chips": [], "imdbRatingState": "unavailable"}
-        if not kind or sources is None or not title:
+        if rename_pending(self._lib, path) or not kind or sources is None or not title:
             return value
         local = self._lib.item(path) if path else {}
         year = (local or {}).get("year") or 0
@@ -971,6 +976,8 @@ class ShowInfo(QObject):
     @Slot(str, str, str, result="QVariantMap")
     def forShow(self, title, category, path):
         self.clearRatingLinks()
+        if rename_pending(self._lib, path):
+            return {"title": title, "chips": [], "imdbRatingState": "unavailable"}
         if category == "movie" or not self._on():
             return self._local_rating(title, category, path)
         if self._tr.ownsMal(path):
