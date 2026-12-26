@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from goodmpv.rename_plan import detect_placeholders, plan_rename
+from goodmpv.rename_plan import detect_placeholders, placeholder_identity, placeholder_number, plan_rename
 
 
 FOLDER = os.path.abspath(os.path.join(os.sep, "virtual-tests", "NotRealMedia"))
@@ -94,6 +94,95 @@ class RenamePlanTests(unittest.TestCase):
         # transaction's complete directory snapshot.
         batch = files("01.mkv", "02.mkv", "03.mkv")
         self.assertFalse(plan_rename(batch, batch + year, "Show", 1, allow_bare=False).pairs)
+
+    def test_plain_and_parenthesized_numbers_share_one_context_family(self):
+        media = files("(1).mkv", "02.mp4", "(03).MKV")
+        sidecars = files("(1).ar.srt", "(03).en.ass", "03.en.ass", "(03).unknown.srt")
+        items = detect_placeholders(media)
+        self.assertEqual([(p.family, p.episode) for p in items], [("number", 1), ("number", 2), ("number", 3)])
+        self.assertTrue(all(p.bare for p in items))
+        self.assertTrue(plan_rename(media, media + sidecars, "Show").needs_season)
+        plan = plan_rename(media, media + sidecars, "Show", 5)
+        self.assertFalse(plan.errors)
+        mapped = dict(leaf_pairs(plan))
+        self.assertEqual(mapped["(1).mkv"], "Show S05E01.mkv")
+        self.assertEqual(mapped["(03).MKV"], "Show S05E03.MKV")
+        self.assertEqual(mapped["(1).ar.srt"], "Show S05E01.ar.srt")
+        self.assertEqual(mapped["(03).en.ass"], "Show S05E03.en.ass")
+        self.assertNotIn("03.en.ass", mapped)
+        one = files("(01).mkv")
+        self.assertFalse(detect_placeholders(one))
+        self.assertEqual(detect_placeholders(one, allow_bare=True)[0].episode, 1)
+
+    def test_letter_and_named_episode_prefixes_preserve_indices(self):
+        letter = files("A01.mkv", "a (2).mp4", "A-03.MKV")
+        sidecars = files("a (2).ar.srt", "A-03.en.ass", "A03.en.ass", "A01.srt")
+        self.assertEqual([p.family for p in detect_placeholders(letter)], ["letter:a"] * 3)
+        plan = plan_rename(letter, letter + sidecars, "Show", 2)
+        self.assertFalse(plan.errors)
+        mapped = dict(leaf_pairs(plan))
+        self.assertEqual(mapped["A01.mkv"], "Show S02E01.mkv")
+        self.assertEqual(mapped["a (2).ar.srt"], "Show S02E02.ar.srt")
+        self.assertEqual(mapped["A-03.en.ass"], "Show S02E03.en.ass")
+        self.assertNotIn("A03.en.ass", mapped)
+        explicit = files("E01.mkv", "Ep 02.mkv", "Episode 3.mp4")
+        self.assertEqual([p.family for p in detect_placeholders(explicit)], ["episode"] * 3)
+        self.assertEqual([p.episode for p in detect_placeholders(explicit)], [1, 2, 3])
+        self.assertEqual([p.episode for p in plan_rename(explicit, explicit, "Show", 1).rows], [1, 2, 3])
+        incomplete = files("Episode 8.mkv", "ep_10.mp4")
+        self.assertFalse(detect_placeholders(incomplete))
+        self.assertEqual([p.episode for p in plan_rename(incomplete, incomplete, "Show", 1, allow_bare=True).rows], [8, 10])
+
+    def test_mixed_prefixes_and_duplicates_never_form_ambiguous_plan(self):
+        for names in (
+            ("A01.mkv", "A02.mkv", "A03.mkv", "B04.mkv", "B05.mkv", "B06.mkv"),
+            ("A01.mkv", "B02.mkv", "C03.mkv"),
+            ("01.mkv", "A02.mkv", "A03.mkv"),
+            ("E01.mkv", "Ep 1.mp4", "Episode 2.mkv"),
+            ("01.mkv", "(1).mp4", "(02).mkv"),
+        ):
+            with self.subTest(names=names):
+                paths = files(*names)
+                self.assertFalse(detect_placeholders(paths))
+                plan = plan_rename(paths, paths, "Show", 1, allow_bare=True)
+                self.assertTrue(plan.errors)
+                self.assertFalse(plan.pairs)
+        legacy_mixed = files("0 (1).mkv", "(2).mkv")
+        self.assertTrue(plan_rename(legacy_mixed, legacy_mixed, "Show", 1, allow_bare=True).errors)
+
+    def test_letter_only_named_films_and_season_packs_are_not_inferred(self):
+        titles = files("A.mkv", "B.mkv", "C.mkv", "Rocky 1.mkv", "Star Wars 2.mkv",
+                       "Blade Runner 2049.mkv", "1917.mkv", "1917 (1).mkv", "ABC01.mkv")
+        self.assertFalse(detect_placeholders(titles))
+        self.assertFalse(detect_placeholders(titles, allow_bare=True))
+        self.assertFalse(plan_rename(titles, titles, "Show", 1, allow_bare=True).pairs)
+        self.assertFalse(detect_placeholders(files("F1.mkv")))
+        seasons_only = files("S01.mkv", "S02.mkv", "S03.mkv")
+        self.assertFalse(detect_placeholders(seasons_only))
+        self.assertEqual(len(detect_placeholders(seasons_only, allow_bare=True)), 3)
+        self.assertIsNone(placeholder_number("A"))
+        self.assertIsNone(placeholder_number("Rocky 1"))
+        self.assertIsNone(placeholder_number("1917 (1)"))
+        self.assertEqual(placeholder_identity("A01"), ("letter:a", 1))
+        self.assertEqual(placeholder_identity("F1"), ("letter:f", 1))
+        self.assertEqual(placeholder_identity("Ep 02"), ("episode", 2))
+        self.assertEqual(placeholder_identity("(03)"), ("number", 3))
+        self.assertEqual(placeholder_number("Episode 8"), 8)
+        self.assertEqual(placeholder_number("0(2)"), 2)
+        self.assertEqual(placeholder_number("S1 ( 3 )"), 3)
+        self.assertIsNone(placeholder_number("A1917"))
+
+    def test_titleless_explicit_season_episode_is_unambiguous(self):
+        media = files("S02E01.mkv", "s02_e10.MKV")
+        sidecar = files("S02E01.ar.srt")
+        items = detect_placeholders(media)
+        self.assertEqual([(p.season, p.episode, p.bare) for p in items], [(2, 1, False), (2, 10, False)])
+        plan = plan_rename(media, media + sidecar, "Show")
+        self.assertFalse(plan.errors)
+        self.assertEqual(leaf_pairs(plan), [("S02E01.mkv", "Show S02E01.mkv"),
+                                           ("S02E01.ar.srt", "Show S02E01.ar.srt"),
+                                           ("s02_e10.MKV", "Show S02E10.MKV")])
+        self.assertTrue(plan_rename(media, media, "Show", 1).errors)
 
     def test_explicit_season_and_numeric_mixture(self):
         media = files("s01 (1).mkv", "S01 (010).mkv")

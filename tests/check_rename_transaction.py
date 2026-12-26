@@ -141,6 +141,34 @@ class RenameTransactionTests(unittest.TestCase):
         self.assertIn(self.a.name, os.listdir(self.folder))
         self.assert_originals()
 
+    def test_expanded_placeholder_names_are_opaque_exact_mappings(self):
+        """The filesystem layer never infers episode numbers or source groups."""
+        families = (("(1)", "(02)", "(3)"), ("A (1)", "A (2)", "A (3)"),
+                    ("A01", "A02", "A03"), ("E01", "Ep 02", "Episode 3"),
+                    ("A", "B", "C"))
+        pairs, directories, content = [], [], {}
+        for group, names in enumerate(families):
+            folder = self.base / f"group-{group}"
+            folder.mkdir()
+            directories.append(folder)
+            for ep, stem in enumerate(names, 1):
+                for suffix in (".mkv", ".ar.srt"):
+                    source, target = folder / (stem + suffix), folder / (f"Example S01E{ep:02d}" + suffix)
+                    data = f"group={group}, episode={ep}, file={suffix}".encode()
+                    source.write_bytes(data)
+                    pairs.append((source, target))
+                    content[source] = data
+        plan = rt.prepare_rename(pairs, allowed_dirs=directories)
+        result = self.execute(plan)
+        self.assertEqual(len(result.pairs), 30)
+        for source, target in pairs:
+            self.assertFalse(source.exists())
+            self.assertEqual(target.read_bytes(), content[source])
+        rt.undo_rename(self.journal, result.transaction_id)
+        for source, target in pairs:
+            self.assertFalse(target.exists())
+            self.assertEqual(source.read_bytes(), content[source])
+
     def test_race_destination_appears_during_finalize(self):
         plan = self.plan()
         native = rt._move

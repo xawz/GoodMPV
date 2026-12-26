@@ -30,8 +30,53 @@ class GuardTests(unittest.TestCase):
         self.lib._scanned = False
         self.assertTrue(rename_unclassified(self.lib, self.pending))
         self.assertFalse(rename_unclassified(self.lib, r"X:\Elsewhere\01.mkv"))
+        self.assertFalse(rename_unclassified(self.lib, self.standalone))
+        self.assertFalse(rename_unclassified(self.lib, r"X:\Library\Movies\A.mkv"))
         self.lib._scanned = True
         self.assertFalse(rename_unclassified(self.lib, self.pending))
+        self.assertFalse(rename_pending(self.lib, r"X:\Library\Movies\21.mkv"))
+
+    def test_expanded_placeholders_defer_only_before_classification(self):
+        """Startup queue planning uses the same pure recognition as preview."""
+        shapes = ("(1).mkv", "(01).mkv", "A (1).mkv", "A01.mkv",
+                  "E01.mkv", "Ep 01.mkv", "Episode 1.mkv", "S1 (23).mkv")
+        for name in shapes:
+            with self.subTest(filename=name):
+                path = str(Path(r"X:\Library\Episodes") / name)
+                self.lib._scanned = False
+                self.assertTrue(rename_unclassified(self.lib, path))
+                self.assertFalse(rename_unclassified(self.lib, str(Path(r"X:\Elsewhere") / name)))
+                self.lib._scanned = True
+                self.assertFalse(rename_unclassified(self.lib, path))
+                self.assertFalse(rename_pending(self.lib, path))
+
+    def test_expanded_pending_paths_are_guarded_by_identity_not_pattern(self):
+        """All provider guards trust the Library's decision including retired paths."""
+        for name in ("(1).mkv", "(01).mkv", "A (1).mkv", "A01.mkv",
+                     "E01.mkv", "Ep 01.mkv", "Episode 1.mkv", "A.mkv"):
+            with self.subTest(filename=name):
+                path = str(Path(r"X:\Library\Episodes") / name)
+                self.paths.add(path)
+                sim = SimpleNamespace(_lib=self.lib, _connected=lambda: True,
+                                      _matches={path: {"movie": {"title": "bogus"}}})
+                self.assertEqual(Simkl.matchFor(sim, path), "")
+                with self.assertRaises(SimklError):
+                    Simkl._identify(sim, path, self.network)
+                mal = SimpleNamespace(_lib=self.lib, _active=lambda: True, _known={path: (8, 1)})
+                self.assertIsNone(Mal.look(mal, path))
+                tr = SimpleNamespace(_lib=self.lib, _sk=self.network, _mal=self.network)
+                self.assertFalse(Tracker.tracks(tr, path))
+                self.assertEqual(Tracker.matchFor(tr, path), "")
+                sub = SimpleNamespace(_lib=self.lib, _key=self.network, _set=Mock())
+                Subtitles.fetch(sub, path)
+                sub._set.assert_called_once()
+                info = SimpleNamespace(_lib=self.lib, clearRatingLinks=Mock())
+                self.assertEqual(ShowInfo.forShow(info, name, "movie", path)["chips"], [])
+                ar = SimpleNamespace(_library=self.lib)
+                self.assertIsNone(ArabicSubtitleStatus._target(ar, path, {}))
+                self.paths.remove(path)
+                self.assertFalse(rename_pending(self.lib, path))
+        self.network.assert_not_called()
 
     def test_simkl_direct_match_ignores_stale_and_preserves_other(self):
         sim = SimpleNamespace(_lib=self.lib, _connected=lambda: True,

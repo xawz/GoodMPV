@@ -16,8 +16,12 @@ import unicodedata
 # Match Library's video and subtitle extension sets without importing its Qt/UI.
 _VIDEO = frozenset(".mkv .mp4 .avi .mov .webm .m4v .ts .m2ts .wmv .flv .mpg .mpeg .ogv".split())
 _SUB = frozenset(".srt .ass .ssa .vtt .sub .idx .sup".split())
-_PLACEHOLDER = re.compile(r"(?:[sS]([0-9]{1,2})|[0-9]+) \(([0-9]+)\)")
+_PLACEHOLDER = re.compile(r"(?:[sS]([0-9]{1,2})|[0-9]{1,3}) *\( *([0-9]+) *\)")
+_SEASON_EPISODE = re.compile(r"s([0-9]{1,2})[ _-]?e([0-9]{1,3})", re.I | re.ASCII)
 _BARE_NUMBER = re.compile(r"[0-9]+")
+_PAREN_NUMBER = re.compile(r"\( *([0-9]+) *\)")
+_PREFIX_NUMBER = re.compile(
+    r"(episode|ep|[a-z]) *(?:[-_] *)?(?:\( *([0-9]+) *\)|([0-9]+))", re.I | re.ASCII)
 # If the chosen title already contains an explicit episode marker, Library's
 # filename parser may read that earlier marker instead of the appended code.
 _TITLE_EPISODE = re.compile(
@@ -56,6 +60,7 @@ class Placeholder:
     season: int | None
     episode: int
     bare: bool = False
+    family: str = "legacy"
 
 
 @dataclass(frozen=True)
@@ -106,52 +111,117 @@ def _path(value):
     return os.path.normpath(value)
 
 
+def _legacy_shape(stem):
+    return _PLACEHOLDER.fullmatch(stem) or _SEASON_EPISODE.fullmatch(stem)
+
+
+def _context_shape(stem):
+    """Exact context-gated syntax: (family, digits, has explicit marker)."""
+    if _BARE_NUMBER.fullmatch(stem):
+        return "number", stem, False
+    m = _PAREN_NUMBER.fullmatch(stem)
+    if m:
+        return "number", m.group(1), True
+    m = _PREFIX_NUMBER.fullmatch(stem)
+    if m:
+        prefix = m.group(1).casefold()
+        family = "episode" if prefix in {"e", "ep", "episode"} else "letter:" + prefix
+        return family, m.group(2) or m.group(3), True
+    return None
+
+
+def _episode_number(digits, *, plain=False):
+    # Existing Library parser supports at most three episode digits. A bare
+    # four-digit movie title (including a year) is never an episode; explicit
+    # markers may be zero-padded beyond three characters without changing the
+    # actual positive integer.
+    value = digits.lstrip("0") or "0"
+    if (plain and len(digits) > 3) or len(value) > 3 or int(value) < 1:
+        return None
+    return int(value)
+
+
+def placeholder_identity(stem):
+    """(family, episode) for exact placeholder syntax, without folder evidence.
+
+    Useful when deciding whether metadata merely repeats a placeholder.
+    An isolated numeric-looking title is not automatically an episode.
+    """
+    if not isinstance(stem, str):
+        return None
+    m = _legacy_shape(stem)
+    if m:
+        number = _episode_number(m.group(2))
+        return ("legacy", number) if number is not None else None
+    shape = _context_shape(stem)
+    if shape:
+        number = _episode_number(shape[1], plain=not shape[2])
+        return (shape[0], number) if number is not None else None
+    return None
+
+
+def placeholder_number(stem):
+    identity = placeholder_identity(stem)
+    return identity[1] if identity else None
+
+
 def _parse(path, *, allow_bare=False):
     stem, ext = os.path.splitext(os.path.basename(path))
     if ext.casefold() not in _VIDEO:
         return None
-    m = _PLACEHOLDER.fullmatch(stem)
-    if not m:
-        # Bare 1-3 digit stems are only candidates in an explicitly chosen
-        # folder or a proven same-folder sequence. Do not interpret movie
-        # titles such as 1917 as episode numbers.
-        if allow_bare and re.fullmatch(r"[0-9]{1,3}", stem) and 1 <= int(stem) <= 999:
-            return Placeholder(path, None, int(stem), True)
+    m = _legacy_shape(stem)
+    if m:
+        number = _episode_number(m.group(2))
+        if number is not None:
+            return Placeholder(path, int(m.group(1)) if m.group(1) is not None else None, number)
         return None
-    # Existing Library parser supports at most three episode digits and 2
-    # season digits. Never truncate or renumber an out-of-range placeholder.
-    digits = m.group(2).lstrip("0") or "0"
-    if len(digits) > 3 or int(digits) < 1:
-        return None
-    return Placeholder(path, int(m.group(1)) if m.group(1) is not None else None, int(digits))
+    shape = _context_shape(stem) if allow_bare else None
+    if shape:
+        family, digits, marked = shape
+        number = _episode_number(digits, plain=not marked)
+        if number is not None:
+            return Placeholder(path, None, number, True, family)
+    return None
 
 
 def _proven_bare_paths(paths):
-    """Conservative context for automatically suggesting numeric episodes.
+    """Conservative same-folder evidence for context-gated numbered names.
 
-    A lone 9, 21, 300 or 1917 may be a movie, not an episode. Require at
-    least three unique, uninterrupted numbers in one physical folder and
-    either a zero-padded name or a sequence beginning at one. Other numeric
-    names, gaps, repeated indices, zero and year-style names invalidate that
-    folder's bare-number evidence. Explicit folder selection can override the
-    sequence requirement, not the valid episode-number range.
+    Exactly one compatible family (number, E/Ep/Episode, or one generic
+    letter) must supply at least three unique, uninterrupted positive episode
+    indices. A bare-only numeric family also needs padding or a start at one.
+    Contrary numeric/letter evidence, gaps, mixed legacy stems or prefixes,
+    duplicates and zero/year-style numbers invalidate automatic inference.
     """
-    groups = {}
+    groups, legacy = {}, set()
     for path in paths:
         stem, ext = os.path.splitext(os.path.basename(path))
-        if ext.casefold() in _VIDEO and _BARE_NUMBER.fullmatch(stem):
-            # Exact normalized spelling avoids coalescing case-sensitive NTFS
-            # directories; the transaction separately handles collisions.
-            groups.setdefault(os.path.dirname(path), []).append((path, stem))
+        if ext.casefold() not in _VIDEO:
+            continue
+        parent = os.path.dirname(path)
+        if _legacy_shape(stem):
+            legacy.add(parent)
+        else:
+            shape = _context_shape(stem)
+            if shape:
+                # Exact normalized spelling avoids coalescing case-sensitive
+                # NTFS directories; the transaction checks collisions too.
+                groups.setdefault(parent, []).append((path, shape))
     proven = set()
-    for group in groups.values():
-        if len(group) < 3:
+    for parent, group in groups.items():
+        if parent in legacy or len(group) < 3 or len({s[0] for _, s in group}) != 1:
             continue
-        if any(len(stem) > 3 or int(stem) < 1 for _, stem in group):
+        values = [_episode_number(s[1], plain=not s[2]) for _, s in group]
+        if any(n is None for n in values):
             continue
-        numbers = sorted(int(stem) for _, stem in group)
-        if (len(set(numbers)) != len(numbers) or numbers[-1] - numbers[0] + 1 != len(numbers)
-                or (numbers[0] != 1 and not any(stem.startswith("0") for _, stem in group))):
+        numbers = sorted(values)
+        if len(set(numbers)) != len(numbers) or numbers[-1] - numbers[0] + 1 != len(numbers):
+            continue
+        if (numbers[0] != 1 and not any(s[2] or s[1].startswith("0") for _, s in group)):
+            continue
+        # S01/S02 without an episode number may label season packs. A manual
+        # selection is necessary if those names really denote episodes.
+        if any(s[0] == "letter:s" and "(" not in os.path.basename(p) for p, s in group):
             continue
         proven.update(path for path, _ in group)
     return proven
@@ -160,10 +230,11 @@ def _proven_bare_paths(paths):
 def detect_placeholders(media_paths, *, allow_bare=False):
     """Return exact video-placeholder records, not a plan.
 
-    By default bare numeric movie-like names qualify only with strong
-    contiguous same-folder evidence. The manual folder picker may opt into
-    isolated/gapped 1–999 numeric placeholders with allow_bare=True. Never
-    infer the selected season from a numeric stem or its parent directory.
+    Default auto-detection requires strong same-folder sequence evidence for
+    bare numbers, parenthesized-only numbers, and short letter/episode
+    prefixes. Manual folder selection may opt into incomplete/single
+    number-bearing names; the rename plan will still enforce one compatible
+    family and explicit season. Letter-only names never yield episode numbers.
     """
     paths = tuple(p for value in media_paths if (p := _path(value)) is not None)
     proven = set() if allow_bare else _proven_bare_paths(paths)
@@ -240,8 +311,8 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
         snapshot; when supplied, only these are eligible as source companions
     title: desired show name (literal, no replacement or sanitizing)
     season: optional 0..99; required explicitly for purely numeric placeholders
-    allow_bare: True accepts bare 1–999 stems after an explicit manual folder
-        selection; False (default) restricts bare candidates to proven batches
+    allow_bare: True accepts supported numbered stems after explicit manual
+        folder selection; False (default) requires proven contextual batches
 
     A failed plan never returns actionable pairs. Rows are safe preview
     information; an execution layer must still revalidate before commit.
@@ -277,8 +348,10 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
         stem, ext = os.path.splitext(os.path.basename(p))
         item = _parse(p, allow_bare=allow_bare or p in proven)
         if item is None:
-            if ext.casefold() in _VIDEO and _PLACEHOLDER.fullmatch(stem):
-                errors.append(f"{os.path.basename(p)}: episode must be 1–999.")
+            if ext.casefold() in _VIDEO and _legacy_shape(stem):
+                errors.append(f"{os.path.basename(p)}: episode must be 1-999.")
+            elif ext.casefold() in _VIDEO and _context_shape(stem):
+                skipped.append(f"{os.path.basename(p)}: no reliable numbered group or valid episode index.")
             else:
                 skipped.append(f"{os.path.basename(p)}: not an exact episode placeholder.")
             continue
@@ -299,7 +372,10 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
         elif _TITLE_EPISODE.search(title):
             errors.append("Enter the show title without a season or episode code.")
 
-    # A numeric placeholder base is never a season. Require user choice,
+    families = {p.family for p in items}
+    if len(families) > 1:
+        errors.append("Mixed numbered filename groups or prefixes. Select a folder with one compatible numbering style.")
+    # A numeric or letter placeholder base is never a season. Require user choice,
     # even if some other filenames in the same group have explicit seasons.
     inferred = {p.season for p in items if p.season is not None}
     if len(inferred) > 1:

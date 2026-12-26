@@ -1233,6 +1233,11 @@ class Library(QObject):
             if self._renameKey(it["path"]) in self._pendingRenamePaths:
                 if it.get("kind") == "movie":
                     pending_posters.add(self.posterFor(it))
+                elif it.get("show"):
+                    # An unidentified anime special/episode can also have
+                    # been given its own bogus generated show poster.
+                    pending_posters.add(self.posterFor({"category": it.get("category", ""),
+                                                        "title": it["show"], "year": 0}))
                 continue
             self._byPath[it["path"]] = it
             if it["kind"] in ("episode", "special"):
@@ -1737,6 +1742,31 @@ class Library(QObject):
         key = self._renameKey(path)
         return key in self._pendingRenamePaths or key in self._renamedOldPaths
 
+    def _placeholderLabel(self, label, placeholder, field):
+        """Metadata echoing the unnamed stem is not an actual media identity.
+
+        Reconcile an equivalent explicit episode label, prefix/parenthesis
+        spelling or the Library's cleaned form of that same filename. A
+        different real metadata title (even a different numeric film title)
+        remains usable and is never automatically renamed.
+        """
+        from .rename_plan import placeholder_identity
+        label = str(label or "").strip()
+        if not label:
+            return True
+        # Same family and episode are required; an embedded title "F1"
+        # in A01.mkv may be the real film name, not our file stem.
+        expected = (placeholder.family, placeholder.episode)
+        if placeholder_identity(label) == expected:
+            return True
+        # _clean strips a final ')' from parsed movie titles. Recognize that
+        # one exact lost delimiter, not arbitrary malformed/partial titles.
+        if re.fullmatch(r"[A-Za-z] *\( *[0-9]+", label) and placeholder_identity(label + ")") == expected:
+            return True
+        original = parse(placeholder.path, self.root())
+        fallback = str(original.get(field) or "").strip()
+        return bool(fallback) and label.casefold() == fallback.casefold()
+
     def _bareNeedsName(self, it, placeholder):
         if not placeholder.bare:
             return True
@@ -1764,10 +1794,10 @@ class Library(QObject):
             title = str(it.get("title") or "").strip()
             # A credible supplied actual title should continue to be honored;
             # a tag that repeats the numeric episode filename is not one.
-            return not title or (title.isdecimal() and int(title) == placeholder.episode)
+            return self._placeholderLabel(title, placeholder, "title")
         if it.get("kind") == "special" and it.get("fromMeta"):
             title = str(it.get("epTitle") or "").strip()
-            return not title or (title.isdecimal() and int(title) == placeholder.episode)
+            return self._placeholderLabel(title, placeholder, "epTitle")
         return True
 
     def _renameDetected(self, files, *, manual=False):
@@ -1792,11 +1822,16 @@ class Library(QObject):
             if detected:
                 rows.append(self._candidate(folder, detected))
                 for ph in detected:
-                    # Existing explicit parenthesized names may already have
-                    # a valid show identity. Keep their prior card behavior;
-                    # only the new proven bare-number cohorts are hidden.
-                    if ph.bare:
-                        pending.add(self._renameKey(ph.path))
+                    # Existing explicit season/episode codes may already have
+                    # a valid show from their containing folder or metadata.
+                    # A genuinely titleless S01E01 must never be sent to a
+                    # provider as a show named "Unknown".
+                    key = self._renameKey(ph.path)
+                    it = self._parsedByKey.get(key) or {}
+                    titleless = (not ph.bare and SE.fullmatch(os.path.splitext(os.path.basename(ph.path))[0])
+                                 and it.get("kind") == "episode" and it.get("show") in ("", "Unknown", None))
+                    if ph.bare or titleless:
+                        pending.add(key)
         self._pendingRenamePaths = frozenset(pending)
         self._renameCandidates = sorted(rows, key=lambda r: (r["label"].casefold(), r["folder"].casefold()))
 

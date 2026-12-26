@@ -55,7 +55,7 @@ Popup {
     function choose(info) {
         if (busy) return
         if (!info || info.error) { notice = info && info.error ? info.error : "That folder could not be inspected."; return }
-        if (!info.folder || !(info.count > 0)) { notice = "No supported numbered video files were found in that folder."; return }
+        if (!info.folder || !(info.count > 0)) { notice = "No supported numbered video files were found. For letter-only or arbitrary names, assign explicit episode numbers first; GoodMPV will not guess their order."; return }
         clearPreview()
         selected = info
         titleEntry.text = ""
@@ -176,7 +176,8 @@ Popup {
                 Column {
                     visible: dlg.stage === "choose"
                     width: parent.width; spacing: 12
-                    BodyText { text: "Choose one folder containing numbered videos such as 01.mkv, 02.mkv, 0 (10) or S01 (1). No filenames will be changed until you review and confirm." }
+                    BodyText { text: "Choose a folder containing numbered videos such as 1, 01, (1), (01), 0 (10), S01 (1), S01E01, A (1), A01, E01, Ep 01 or Episode 1. Review and confirm before any filenames change." }
+                    BodyText { text: "Automatic suggestions require a consistent numbered sequence. Names containing only letters (for example A.mkv) need explicit episode numbers first; GoodMPV does not guess their order."; font.pixelSize: 12 }
                     BodyText { text: "Safe batch rename supports local Windows NTFS folders and one season folder at a time. Network shares and linked folders are not supported."; font.pixelSize: 12 }
                     Text {
                         visible: dlg.choices.length > 0
@@ -206,7 +207,7 @@ Popup {
                             }
                         }
                     }
-                    BodyText { visible: dlg.choices.length === 0; text: "No obvious numbered episode groups are currently listed. You can check a specific folder within your Library." }
+                    BodyText { visible: dlg.choices.length === 0; text: "No consistent numbered episode groups are currently listed. Choose a specific folder to inspect incomplete sequences." }
                     DialogButton {
                         objectName: "libraryRenameFolderButton"
                         text: "Choose folder…"
@@ -243,7 +244,7 @@ Popup {
                         onAccepted: dlg.requestPreview()
                     }
                     BodyText { text: dlg.selected.season === "" ? "The season could not be inferred. Enter it explicitly; 0 means specials." : "The explicit season from the filenames is prefilled. Confirm it before continuing." }
-                    BodyText { text: "Only continue if these videos really belong to the same show and season. Some movies have numeric titles. Matching subtitle sidecars are included; other files remain untouched." }
+                    BodyText { text: "Only continue if these files belong to the same show and season. Check prefixes and episode numbers in the preview. Some movies have numeric or letter-number titles. Matching subtitle sidecars are included; other files remain untouched." }
                 }
                 Column {
                     visible: dlg.stage === "preview"
@@ -380,6 +381,7 @@ Popup {
     }
     FolderDialog {
         id: folderPicker
+        objectName: "libraryRenameFolderPicker"
         title: "Choose the numbered video folder inside your Library"
         onAccepted: {
             var folder = dlg.localPath(selectedFolder)
