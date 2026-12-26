@@ -65,12 +65,23 @@ _u.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c
 _u.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 _u.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
 
-WM_MOUSEACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK = 0x0021, 0x0201, 0x0203
+WM_SETCURSOR, WM_MOUSEMOVE, WM_MOUSEACTIVATE = 0x0020, 0x0200, 0x0021
+WM_LBUTTONDOWN, WM_LBUTTONDBLCLK = 0x0201, 0x0203
 WM_RBUTTONDOWN, WM_RBUTTONDBLCLK = 0x0204, 0x0206
 WM_MOVE, WM_SIZE, WM_ACTIVATE, WM_NCACTIVATE, WM_WINDOWPOSCHANGED = 0x0003, 0x0005, 0x0006, 0x0086, 0x0047
 WM_DISPLAYCHANGE = 0x007E
 WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SYSCOMMAND = 0x0083, 0x0084, 0x00A1, 0x0112
-HTCAPTION, HTTRANSPARENT = 2, -1
+WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_CANCELMODE, WM_CAPTURECHANGED = 0x0231, 0x0232, 0x001F, 0x0215
+HTCLIENT, HTCAPTION, HTTRANSPARENT = 1, 2, -1
+
+# Native non-client resize handles are set by Windows, not Qt Quick. Only
+# these four shared system cursors can be stale at the client handoff.
+_SIZE_CURSOR_IDS = (32642, 32643, 32644, 32645)
+_CLIENT_CURSOR_IDS = {
+    Qt.ArrowCursor: 32512, Qt.IBeamCursor: 32513, Qt.WaitCursor: 32514,
+    Qt.CrossCursor: 32515, Qt.UpArrowCursor: 32516, Qt.ForbiddenCursor: 32648,
+    Qt.PointingHandCursor: 32649, Qt.BusyCursor: 32650, Qt.WhatsThisCursor: 32651,
+}
 GWL_STYLE, GWL_EXSTYLE = -16, -20
 WS_EX_TOPMOST = 0x00000008
 WS_CAPTION, WS_THICKFRAME, WS_MINIMIZEBOX, WS_MAXIMIZEBOX, WS_SYSMENU = 0x00C00000, 0x00040000, 0x00020000, 0x00010000, 0x00080000
@@ -90,6 +101,20 @@ _u.GetWindow.restype = wintypes.HWND
 _u.FindWindowExW.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
 _u.FindWindowExW.restype = wintypes.HWND
 _u.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+_u.GetCursor.argtypes = ()
+_u.GetCursor.restype = wintypes.HANDLE
+_u.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+_u.GetCursorPos.restype = wintypes.BOOL
+_u.GetCapture.argtypes = ()
+_u.GetCapture.restype = wintypes.HWND
+_u.WindowFromPoint.argtypes = (wintypes.POINT,)
+_u.WindowFromPoint.restype = wintypes.HWND
+_u.IsChild.argtypes = (wintypes.HWND, wintypes.HWND)
+_u.IsChild.restype = wintypes.BOOL
+_u.LoadCursorW.argtypes = (wintypes.HINSTANCE, ctypes.c_void_p)
+_u.LoadCursorW.restype = wintypes.HANDLE
+_u.SetCursor.argtypes = (wintypes.HANDLE,)
+_u.SetCursor.restype = wintypes.HANDLE
 _u.IsWindow.argtypes = (wintypes.HWND,)
 _u.IsWindowVisible.argtypes = (wintypes.HWND,)
 _u.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
@@ -258,6 +283,12 @@ class Host(QRasterWindow):
         self._overlay = None
         self._ovHwnd = 0
         self._appActive = True
+        self._nativeSizing = False
+        self._systemCursorHandles = {}
+        self._cursorRepairT = QTimer(self)
+        self._cursorRepairT.setSingleShot(True)
+        self._cursorRepairT.setInterval(0)
+        self._cursorRepairT.timeout.connect(self._repairResizeCursor)
         # This is the configured Stay on top preference, not the temporary
         # fullscreen foreground priority.
         self._top = False
@@ -472,6 +503,7 @@ class Host(QRasterWindow):
         ov.show()
         self._ovHwnd = int(ov.winId())
         self._childSize = (self.width(), self.height())
+        self._queueResizeCursorRepair()
         _log("window", f"Interface window made at {self._childSize[0]}×{self._childSize[1]}")
         self._keepOnTop()
         if hadFocus and self.isActive():
@@ -543,7 +575,18 @@ class Host(QRasterWindow):
                 p.rgrc[0] = mi.rcMonitor if self._fsOn else mi.rcWork
             return True, 0
         if m == WM_NCHITTEST:
-            return True, self._hit()
+            return True, self._hit(msg.lParam)
+        if m == WM_ENTERSIZEMOVE:
+            self._nativeSizing = True
+            self._cursorRepairT.stop()
+        elif m in (WM_EXITSIZEMOVE, WM_CANCELMODE):
+            self._nativeSizing = False
+            self._queueResizeCursorRepair()
+        elif m == WM_CAPTURECHANGED:
+            self._queueResizeCursorRepair()
+        elif m == WM_SETCURSOR and (msg.lParam & 0xFFFF) == HTCLIENT:
+            if self._repairResizeCursor():
+                return True, 1                       # Win32: cursor was set
         if m == WM_DWMSENDICONICTHUMBNAIL:
             self._sendThumb(msg.hWnd, (msg.lParam >> 16) & 0xFFFF, msg.lParam & 0xFFFF)
             return True, 0
@@ -552,6 +595,8 @@ class Host(QRasterWindow):
             return True, 0
         if m in (WM_MOVE, WM_SIZE, WM_WINDOWPOSCHANGED):
             self._sync()
+            if not self._nativeSizing:
+                self._queueResizeCursorRepair()
             if m in (WM_MOVE, WM_SIZE) and not self._zOrderBusy:
                 self._queueFullscreenContextCheck()
         elif m == WM_DISPLAYCHANGE:
@@ -706,6 +751,7 @@ class Host(QRasterWindow):
     def closeEvent(self, ev):
         self.closing.emit()
         self._zClosing = True
+        self._cursorRepairT.stop()
         self._cancelFullscreenSettle()
         self._unwatchFullscreen()
         self._updateFullscreenZOrder()
@@ -727,22 +773,110 @@ class Host(QRasterWindow):
     # ------------------------------------------------------------ resizing at the edges
     EDGE = 6
 
-    def _edgeAt(self, x, y):
+    def _edgeAt(self, x, y, rect=None):
         """Win32 hit code for a screen point near our border, or 0."""
         if self._fs() or self._max():
             return 0
-        rc = wintypes.RECT()
-        _u.GetWindowRect(self._hwnd(), ctypes.byref(rc))
-        e = round(self.EDGE * self.devicePixelRatio())
+        rc = rect if rect is not None else wintypes.RECT()
+        if rect is None and not _u.GetWindowRect(self._hwnd(), ctypes.byref(rc)):
+            return 0
+        # A far-away point is never a resize edge. The Win32 message carries
+        # physical screen pixels, including negative monitor coordinates.
+        if not (rc.left <= x < rc.right and rc.top <= y < rc.bottom):
+            return 0
+        e = max(1, round(self.EDGE * self.devicePixelRatio()))
         l, r = x < rc.left + e, x >= rc.right - e
         t, b = y < rc.top + e, y >= rc.bottom - e
         return {(1, 0, 1, 0): 13, (0, 1, 1, 0): 14, (1, 0, 0, 1): 16, (0, 1, 0, 1): 17,
                 (1, 0, 0, 0): 10, (0, 1, 0, 0): 11, (0, 0, 1, 0): 12, (0, 0, 0, 1): 15}.get((l, r, t, b), 0)
 
-    def _hit(self):
-        pt = wintypes.POINT()
-        _u.GetCursorPos(ctypes.byref(pt))
-        return self._edgeAt(pt.x, pt.y) or 1          # HTCLIENT
+    @staticmethod
+    def _screenPoint(lparam):
+        return ctypes.c_short(lparam & 0xFFFF).value, ctypes.c_short((lparam >> 16) & 0xFFFF).value
+
+    def _hit(self, lparam=None):
+        if lparam is not None:
+            x, y = self._screenPoint(lparam)
+        else:
+            pt = wintypes.POINT()
+            if not _u.GetCursorPos(ctypes.byref(pt)):
+                return HTCLIENT
+            x, y = pt.x, pt.y
+        return self._edgeAt(x, y) or HTCLIENT
+
+    def _systemCursor(self, ident):
+        if ident not in self._systemCursorHandles:
+            self._systemCursorHandles[ident] = _u.LoadCursorW(None, ctypes.c_void_p(ident))
+        return self._systemCursorHandles[ident]
+
+    def _pointerWindow(self, hwnd):
+        """The Qt window over a native hit HWND, never a foreign top-level."""
+        if not hwnd or not self._myHwnd:
+            return None
+        if self._ovHwnd and self._overlay is not None and (hwnd == self._ovHwnd or _u.IsChild(self._ovHwnd, hwnd)):
+            return self._overlay
+        if hwnd == self._myHwnd or _u.IsChild(self._myHwnd, hwnd):
+            return self
+        return None
+
+    def _repairResizeCursor(self):
+        """Restore a stale native sizing handle only inside our actual client.
+
+        Qt Quick may cache its intended cursor (arrow, hand, text, etc.) while
+        the other HWND's non-client resize loop installed a system resize
+        cursor. Reapplying that exact standard Qt shape closes the ownership
+        gap without overriding hover events, custom cursors, or playback hide.
+        """
+        if (self._zClosing or not self._myHwnd or self._nativeSizing
+                or self._cursorHidden or self._min()):
+            return False
+        current = _u.GetCursor()
+        if not current or current not in {self._systemCursor(i) for i in _SIZE_CURSOR_IDS}:
+            return False
+        if _u.GetCapture():
+            return False
+        pt, outer = wintypes.POINT(), wintypes.RECT()
+        if not (_u.GetCursorPos(ctypes.byref(pt)) and
+                _u.GetWindowRect(self._myHwnd, ctypes.byref(outer))):
+            return False
+        if (not (outer.left <= pt.x < outer.right and outer.top <= pt.y < outer.bottom)
+                or self._edgeAt(pt.x, pt.y, outer)):
+            return False
+        rc, origin = wintypes.RECT(), wintypes.POINT(0, 0)
+        if not (_u.GetClientRect(self._myHwnd, ctypes.byref(rc)) and
+                _u.ClientToScreen(self._myHwnd, ctypes.byref(origin))):
+            return False
+        if not (origin.x + rc.left <= pt.x < origin.x + rc.right and
+                origin.y + rc.top <= pt.y < origin.y + rc.bottom):
+            return False
+        under = _u.WindowFromPoint(pt)
+        window = self._pointerWindow(under)
+        if window is None:
+            return False
+        cursor = QGuiApplication.overrideCursor() or window.cursor()
+        # Blank/custom and intentional Qt resize shapes aren't stale, and
+        # must remain under Qt's control. These are just ordinary client shapes.
+        wanted_id = _CLIENT_CURSOR_IDS.get(cursor.shape())
+        wanted = self._systemCursor(wanted_id) if wanted_id else None
+        if not wanted or wanted == current:
+            return False
+        # A geometry/activation callback can occur while another app is taking
+        # over; never impose our client's cursor on another HWND.
+        final = wintypes.POINT()
+        if (_u.GetCapture() or self._nativeSizing or self._cursorHidden
+                or not _u.GetCursorPos(ctypes.byref(final))
+                or (final.x, final.y) != (pt.x, pt.y)
+                or _u.WindowFromPoint(final) != under or _u.GetCursor() != current):
+            return False
+        _u.SetCursor(wanted)
+        _log("window", "Cleared leftover native resize cursor.")
+        return True
+
+    def _queueResizeCursorRepair(self):
+        """One deferred handoff after window geometry/state changes, no polling."""
+        if (self._myHwnd and not self._zClosing and not self._nativeSizing
+                and not self._cursorRepairT.isActive()):
+            self._cursorRepairT.start()
 
     def nativeEventFilter(self, eventType, message):
         """App-wide filter: lets the border of the interface window fall through to us, so
@@ -753,6 +887,14 @@ class Host(QRasterWindow):
             return False, 0
         if msg.message == WM_ACTIVATE and msg.hWnd in (self._myHwnd, self._ovHwnd):
             self._queueFullscreenZOrder()
+        if self._ovHwnd and msg.hWnd == self._ovHwnd:
+            if msg.message == WM_SETCURSOR and (msg.lParam & 0xFFFF) == HTCLIENT:
+                if self._repairResizeCursor():
+                    return True, 1                   # only the cursor message, never mouse motion
+            elif msg.message == WM_MOUSEMOVE:
+                # The handoff can have skipped a client WM_SETCURSOR when Qt
+                # already cached that shape. Let normal hover delivery follow.
+                self._repairResizeCursor()
         # Windows asks this before a click brings a window forward: remember when another app was in
         # front, so that click only focuses GoodMPV and doesn't also pause the video.
         if msg.message == WM_MOUSEACTIVATE:
@@ -762,7 +904,7 @@ class Host(QRasterWindow):
         elif msg.message in (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONDBLCLK):
             self._focusClick, self._focusPending = self._focusPending, False
         if msg.message == WM_NCHITTEST and msg.hWnd == self._ovHwnd and self._ovHwnd:
-            x, y = ctypes.c_short(msg.lParam & 0xFFFF).value, ctypes.c_short((msg.lParam >> 16) & 0xFFFF).value
+            x, y = self._screenPoint(msg.lParam)
             if self._edgeAt(x, y):
                 return True, HTTRANSPARENT
         return False, 0
@@ -876,6 +1018,7 @@ class Host(QRasterWindow):
         if self._waitOk >= 4 or self._waitN >= 40:        # ~4 frames drawn at the new size, at most 0.65 s
             self._waitT.stop()
             self._curtain.lift()
+            self._queueResizeCursorRepair()
             # The independent transition curtain must stay above the player
             # until it lifts. Now it is safe to raise the real fullscreen.
             self._updateFullscreenZOrder(force=True)
@@ -934,6 +1077,7 @@ class Host(QRasterWindow):
             _log("window", f"Window {st} · {self.width()}×{self.height()}")
         self.stateChanged.emit()
         self._sync()
+        self._queueResizeCursorRepair()
         if self._fsOn and not self._min():
             self._watchFullscreen()
         else:

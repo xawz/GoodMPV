@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.10", "date": "2026-12-27", "items": [
+  "Fixed a Windows resize cursor sometimes remaining visible over the Library or playback controls after leaving the window edge or restoring the window."
+ ]},
  {"version": "1.2.9", "date": "2026-12-27", "items": [
   "Fixed manual Simkl matching for same-name movies, TV shows and anime. The selected exact provider identity updates the Library category, year, title details and artwork, survives a rescan or restart, and leaves your configured watch-tracking provider unchanged. The title picker can be searched again without losing the selected local media."
  ]},
