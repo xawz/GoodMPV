@@ -795,6 +795,37 @@ class Mal(QObject):
         self.changed.emit()
         self.flush()
 
+    def sendManualEpisodes(self, targets):
+        """One user-approved batch of exact entry/relative-episode jobs.
+        No title search or file matching; queue once, then the usual numeric
+        MAL progress/holes and provider retry logic owns the outcome."""
+        if not self._active() or not self._signedIn() or self._holdActionBusy:
+            return 0
+        targets = list(targets)
+        if not targets or len(set(targets)) != len(targets):
+            return 0
+        for i, n in targets:
+            if (isinstance(i, bool) or not isinstance(i, int) or i <= 0
+                    or isinstance(n, bool) or not isinstance(n, int) or n <= 0
+                    or n in self.watchedOf(i)):
+                return 0
+            row = self.entries.get(i) or {}
+            if row.get("total") and n > row["total"]:
+                return 0
+        stamp = time.time()
+        jobs = [{"op": "watched", "at": stamp, "mal": i, "ep": n, "title": self.nameOf(i), "manual": True}
+                for i, n in targets]
+        self._queue.extend(jobs)
+        try:
+            self._write("mal_queue.json", self._queue)
+        except Exception:
+            self._queue = [j for j in self._queue if j not in jobs]
+            return 0
+        self._overlay()
+        self.changed.emit()
+        self.flush()
+        return len(jobs)
+
     def _returnFilms(self):
         """Signed out for now: films that turn out not to be anime don't have to wait for the sign-in."""
         if self._flushing:
@@ -850,6 +881,8 @@ class Mal(QObject):
             new, h, send = step(e, holes.get(i, ()), j["op"], n)
             if send:
                 got = self._call("PUT", f"/anime/{i}/my_list_status", send)
+                if j.get("manual") and "num_watched_episodes" in send and (not isinstance(got, dict) or got.get("num_episodes_watched") != new["count"]):
+                    raise MalError("MyAnimeList did not confirm the watched count")
                 if isinstance(got, dict) and got.get("updated_at"):
                     new["at"] = got["updated_at"]
             fresh[i], holes[i] = new, h

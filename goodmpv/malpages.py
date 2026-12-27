@@ -70,7 +70,8 @@ def episodes(groups, ani, lengths):
                     out = True
                 name, pic = names.get(e, ("", ""))
                 eps.append({"type": "episode", "season": g["n"], "episode": offset + e, "title": name, "img": pic,
-                            "aired": out, "date": iso(dates[e]) if dates.get(e) else "", "mal": i, "malEp": e})
+                            "aired": out, "airKnown": bool(out and (nxt.get("episode") or st == "FINISHED" or (dates.get(e) and dates[e] <= time.time()))),
+                            "date": iso(dates[e]) if dates.get(e) else "", "mal": i, "malEp": e})
             offset += n
         whole += offset
     return eps

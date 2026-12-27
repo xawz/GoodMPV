@@ -53,10 +53,12 @@ Rectangle {
         // Leave the search query/open state intact, but release its typing focus.
         if (page !== "home" && searchHasFocus) releaseSearchFocus()
         if (page !== "show" && typeof matchPop !== "undefined") matchPop.close()
+        if (page !== "show" && typeof watchPrompt !== "undefined") watchPrompt.close()
         if (page !== "show" && typeof showInfo !== "undefined" && typeof showInfo.clearRatingLinks === "function") showInfo.clearRatingLinks()
     }
     property var cur: ({})
     property string curId: ""
+    onCurIdChanged: if (typeof watchPrompt !== "undefined" && watchPrompt.visible) watchPrompt.close()
     property bool myListDetail: false    // episode badges only on details opened from My list
     property string rematchAnchor: ""
     property int seasonIdx: 0
@@ -81,7 +83,7 @@ Rectangle {
     property string searchScope: "all"   // All combines the local Library and debounced Simkl catalogue search.
     property string searchKind: "all"
     readonly property bool searchHasFocus: searchOpen && searchField.activeFocus
-    readonly property bool keyboardPopupOpen: confirmPop.visible || matchPop.visible || libDlg.visible
+    readonly property bool keyboardPopupOpen: confirmPop.visible || matchPop.visible || libDlg.visible || watchPrompt.visible
     property int searchSession: 0
     readonly property string onlineQuery: query.trim().replace(/\s+/g, " ")
     readonly property bool globalSearchActive: searchOpen && searchScope === "all" && page === "home" && hub.visible
@@ -2056,7 +2058,8 @@ Rectangle {
                         Component.onCompleted: cancelWatchedLookup()
                         opacity: sk && modelData.future && !modelData.soon ? 0.6 : 1
                         // not on your drive, already out, not watched yet: pointing at it offers "Mark as watched"
-                        readonly property bool canMark: sk && hub.si.remoteWatchEnabled !== false && !modelData.watched && modelData.future !== true && ((hub.si.sid || 0) > 0 ? simkl.connected : (hub.si.sid || 0) < 0)
+                        readonly property bool canMark: !showFlick.isMovie && !modelData.watched && modelData.future !== true && (modelData.season || 0) > 0 && (modelData.episode || 0) > 0 &&
+                            (sk ? (hub.si.remoteWatchEnabled !== false && ((hub.si.sid || 0) > 0 ? simkl.connected : (hub.si.sid || 0) < 0)) : !!modelData.path)
                         MouseArea { id: rowM; anchors.fill: parent; hoverEnabled: true; cursorShape: parent.sk ? Qt.ArrowCursor : Qt.PointingHandCursor
                             onClicked: if (!parent.sk) hub.play(modelData.path, showFlick.isMovie ? [modelData.path] : hub.cur.paths) }
                         Rectangle {
@@ -2135,7 +2138,7 @@ Rectangle {
                                     }
                                 }
                                 Row {
-                                    visible: modelData.partial === true && !modelData.watched
+                                    visible: modelData.partial === true && !modelData.watched && !markBtn.visible
                                     anchors { right: parent.right; verticalCenter: parent.verticalCenter }
                                     spacing: 8
                                     Rectangle { width: 90; height: 4; radius: 2; color: "#2A2A32"; anchors.verticalCenter: parent.verticalCenter
@@ -2144,6 +2147,7 @@ Rectangle {
                                 }
                                 Rectangle {
                                     id: markBtn
+                                    objectName: "libraryMarkWatchedButton"
                                     readonly property bool hov: rowM.containsMouse || mwM.containsMouse
                                     visible: parent.parent.parent.canMark && hov
                                     anchors { right: parent.right; verticalCenter: parent.verticalCenter }
@@ -2155,13 +2159,9 @@ Rectangle {
                                         Text { text: "Mark as watched"; color: mwM.containsMouse ? "#7FE3B2" : "#E8E8EC"; font.pixelSize: 13; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
                                     }
                                     MouseArea {
-                                        id: mwM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        enabled: hub.si.remoteWatchEnabled !== false
-                                        onClicked: {
-                                            if (hub.si.remoteWatchEnabled === false) return
-                                            showInfo.watchEpisode(hub.si.sid || 0, modelData.skSeason !== undefined ? modelData.skSeason : modelData.season, modelData.episode)
-                                            hub.toast((hub.cur.title || "") + " · " + (modelData.code || "") + " marked as watched")
-                                        }
+                                        id: mwM; objectName: "libraryMarkWatchedAction"; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                        enabled: episodeBody.canMark
+                                        onClicked: hub.openManualWatch(modelData)
                                     }
                                 }
                                 Rectangle {
@@ -2272,6 +2272,95 @@ Rectangle {
                         } else hub.toast("Couldn't move " + t + " to the Recycle Bin")
                     }
                 }
+            }
+        }
+    }
+
+    // Only this Library episode interaction requests catch-up choices.
+    // The player and automatic progress continue to use their original paths.
+    function openManualWatch(row) {
+        if (page !== "show" || !row || row.watched === true || typeof showInfo.manualWatchPlan !== "function") return
+        var localGroup = showFlick.remote ? "" : hub.curId
+        var sid = Number(hub.si.sid || hub.cur.sid || 0)
+        var kind = showFlick.remote ? String(hub.cur.skKind || "") : (hub.si.anime === true ? "anime" : String(hub.cur.category || ""))
+        var result = showInfo.manualWatchPlan(localGroup, sid, kind, row.simkl === true ? "" : String(row.path || ""),
+                                              Number(row.season || 0), Number(row.episode || 0)) || ({})
+        if (result.error) { hub.toast(String(result.error)); return }
+        if (!result.token || !result.options || !result.options.length) return
+        watchPrompt.plan = result
+        watchPrompt.token = String(result.token)
+        watchPrompt.detailId = hub.curId
+        watchPrompt.open()
+    }
+    function applyWatchChoice(tok, choice) {
+        watchPrompt.token = ""
+        showInfo.applyManualWatch(tok, choice)
+        watchPrompt.close()
+    }
+    Connections {
+        target: showInfo
+        ignoreUnknownSignals: true
+        function onManualWatchResult(message) { hub.toast(String(message)) }
+    }
+    Popup {
+        id: watchPrompt
+        objectName: "libraryManualWatchPopup"
+        parent: hub
+        width: Math.min(460, Math.max(260, hub.width - 30))
+        x: Math.max(0, (hub.width - width) / 2)
+        y: Math.max(0, (hub.height - height) / 2)
+        padding: 18
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        property var plan: ({})
+        property string token: ""
+        property string detailId: ""
+        onClosed: {
+            if (token && typeof showInfo.cancelManualWatch === "function") showInfo.cancelManualWatch(token)
+            token = ""; plan = ({}); detailId = ""
+        }
+        background: Rectangle { color: "#1E1E24"; radius: 14; border.color: "#34343C" }
+        contentItem: Column {
+            spacing: 10
+            Text { width: parent.width; wrapMode: Text.WordWrap; color: hub.text1; font.pixelSize: 19; font.weight: Font.DemiBold
+                text: "Mark " + String(watchPrompt.plan.code || "") + " as watched?" }
+            Text { width: parent.width; wrapMode: Text.WordWrap; color: hub.text2; font.pixelSize: 13
+                text: "Earlier episodes are still unwatched. Choose exactly which known episodes to mark. Unreleased or unverified episodes are excluded." }
+            Text { visible: watchPrompt.plan.mal === true; width: parent.width; wrapMode: Text.WordWrap; color: "#FFC27A"; font.pixelSize: 12
+                text: "MyAnimeList stores a watched episode count. GoodMPV remembers any unselected earlier gaps locally." }
+            Text { visible: watchPrompt.plan.hasLocalOnly === true; width: parent.width; wrapMode: Text.WordWrap; color: hub.text2; font.pixelSize: 12
+                text: watchPrompt.plan.localOnly === true ? "Only known episodes in your library can be marked here." : "Some known episodes have no exact provider match and can only be marked locally." }
+            Repeater {
+                model: watchPrompt.plan.options || []
+                Button {
+                    id: watchChoice
+                    objectName: "manualWatchChoice_" + String(modelData.id)
+                    width: parent.width; height: Math.max(44, choiceText.implicitHeight + 16)
+                    leftPadding: 12; rightPadding: 12
+                    background: Rectangle { radius: 9; color: watchChoice.hovered ? "#26392F" : "#27272F"; border.color: watchChoice.hovered ? "#5BD69A" : "#373741" }
+                    contentItem: Row {
+                        spacing: 10
+                        Text { id: choiceText; width: Math.max(140, watchChoice.width - 96); wrapMode: Text.WordWrap; color: hub.text1; font.pixelSize: 14
+                            text: String(modelData.label || "") }
+                        Text { color: "#9BE6BA"; font.pixelSize: 13; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter
+                            text: String(modelData.count || 0) + (modelData.count === 1 ? " ep" : " eps") }
+                    }
+                    onClicked: {
+                        var tok = watchPrompt.token
+                        var choice = String(modelData.id)
+                        if (hub.page !== "show" || hub.curId !== watchPrompt.detailId || !tok) { watchPrompt.close(); return }
+                        hub.applyWatchChoice(tok, choice)
+                    }
+                }
+            }
+            Button {
+                id: cancelWatchChoice
+                objectName: "manualWatchCancel"
+                anchors.right: parent.right; height: 34; text: "Cancel"
+                contentItem: Text { text: cancelWatchChoice.text; color: hub.text1; font.pixelSize: 13; verticalAlignment: Text.AlignVCenter }
+                background: Rectangle { radius: 8; color: cancelWatchChoice.hovered ? "#363640" : "#26262C"; border.color: "#3A3A42" }
+                onClicked: watchPrompt.close()
             }
         }
     }

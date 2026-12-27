@@ -392,10 +392,13 @@ def _release(mv):
 class ShowInfo(QObject):
     changed = Signal()
     _done = Signal(object, object)
+    manualWatchResult = Signal(str)
 
     def __init__(self, settings, library, simkl, mal, tracker, parent=None):
         super().__init__(parent)
         self._st, self._lib, self._sk, self._mal, self._tr = settings, library, simkl, mal, tracker
+        from .manual_watch import ManualWatch
+        self._manual_watch = ManualWatch(self)
         self._air, self._airAt, self._airBusy = {}, 0, False      # MyAnimeList entries still coming out -> dates
         self._where = {}                                          # (page id, season, episode) -> (MyAnimeList id, episode there)
         self._malAsked = {}
@@ -2498,6 +2501,19 @@ class ShowInfo(QObject):
             fallback.append(x["id"])
         matches = exact or direct or fallback
         return matches[0] if matches and len(set(matches)) == 1 else ""
+
+    # Explicit Library actions only; playback tracking remains unchanged.
+    @Slot(str, int, str, str, int, int, result="QVariantMap")
+    def manualWatchPlan(self, group, sid, kind, path, season, episode):
+        return self._manual_watch.request(group, sid, kind, path, season, episode)
+
+    @Slot(str, str, result=bool)
+    def applyManualWatch(self, token, option):
+        return self._manual_watch.apply(token, option)
+
+    @Slot(str)
+    def cancelManualWatch(self, token):
+        self._manual_watch.cancel(token)
 
     # ------------------------------------------------------------ mark an episode as not watched
     def _dropSeen(self, sid, season, episode):
