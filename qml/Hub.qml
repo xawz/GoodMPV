@@ -1609,14 +1609,15 @@ Rectangle {
                             id: ratingChip
                             objectName: ratingProvider ? "libraryRatingChip-" + provider : "libraryInfoChip"
                             readonly property string provider: String(modelData.provider || "")
-                            readonly property bool ratingProvider: provider === "simkl" || provider === "imdb"
+                            readonly property bool ratingProvider: provider === "simkl" || provider === "imdb" || provider === "mal"
                             readonly property string linkUrl: ratingProvider ? String(modelData.url || "") : ""
                             readonly property bool clickable: ratingProvider && linkUrl !== ""
                             readonly property string label: String(modelData.text || "")
-                            readonly property string providerName: provider === "simkl" ? "Simkl" : "IMDb"
+                            readonly property string providerName: provider === "simkl" ? "Simkl" : provider === "imdb" ? "IMDb" : "MyAnimeList"
                             readonly property string titleName: String(hub.si.title || "")
-                            readonly property string tip: !ratingProvider ? "" : clickable ? "Open " + titleName + " on " + providerName :
-                                                                                           "Exact " + providerName + " page unavailable"
+                            readonly property string tip: !ratingProvider ? "" : clickable ?
+                                ((modelData.unscored === true ? "Rating unavailable. " : "") + "Open " + titleName + " on " + providerName) :
+                                "Exact " + providerName + " page unavailable"
                             readonly property bool legacyStar: !ratingProvider && modelData.star === true
                             readonly property real adornmentWidth: (ratingProvider ? 23 : legacyStar ? starLabel.implicitWidth + 5 : 0) + (clickable ? 16 : 0)
                             readonly property bool noWindowDrag: clickable
@@ -1791,14 +1792,27 @@ Rectangle {
                         spacing: 10
                         readonly property bool anime: !showFlick.remote && hub.cur.category ? hub.cur.category === "anime" : (hub.siOk ? hub.si.anime === true : hub.curId.indexOf("anime:") === 0)
                         readonly property int season: { var s = listCol.season; return s && s.eps && s.eps.length ? (s.eps[0].season || 0) : 0 }
-                        // names on the MyAnimeList button only when they fit
+                        // Keep a genuinely different season page, but don't duplicate the exact MAL rating link.
                         readonly property bool wide: parent.width >= (anime ? 470 : 320)
+                        readonly property string selectedMalUrl: String((hub.si.malUrls || {})[String(season)] || hub.si.malUrl || "")
+                        readonly property string malChipUrl: {
+                            var chips = hub.si.chips || []
+                            for (var i = 0; i < chips.length; ++i)
+                                if (chips[i].provider === "mal") return String(chips[i].url || "")
+                            return ""
+                        }
+                        readonly property bool distinctMalSeason: anime && /^https:\/\/myanimelist\.net\/anime\/[1-9][0-9]{0,18}$/.test(selectedMalUrl)
+                            && selectedMalUrl !== malChipUrl
                         Repeater {
                             model: siteBtns.visible ? showInfo.seasonLinks(hub.siOk ? hub.si.title : (hub.cur.title || ""), hub.siOk ? (hub.si.altTitle || "") : "", siteBtns.season, siteBtns.anime) : []
                             SiteButton { logo: modelData.icon; label: modelData.code; tip: modelData.tip; onClicked: showInfo.openUrl(modelData.url) }
                         }
-                        SiteButton { visible: hub.siOk && (hub.si.malUrl || "") !== ""; logo: "mal_logo.png"; label: siteBtns.wide ? "Open on MyAnimeList" : ""; tip: "Open on MyAnimeList"
-                            onClicked: showInfo.openUrl((hub.si.malUrls || {})[String(siteBtns.season)] || hub.si.malUrl) }
+                        SiteButton {
+                            objectName: "libraryMalSeasonLink"
+                            visible: hub.siOk && siteBtns.distinctMalSeason
+                            logo: "mal_logo.png"; label: siteBtns.wide ? "Season on MyAnimeList" : ""; tip: "Open this season on MyAnimeList"
+                            onClicked: showInfo.openUrl(siteBtns.selectedMalUrl)
+                        }
                     }
                     Button {
                         id: holdBtn

@@ -46,6 +46,7 @@ def _ar_title_key(title):
 _SIMKL_TITLE_URL = re.compile(r"https://simkl\.com/(?:tv|anime|movies)/[1-9][0-9]{0,18}")
 _IMDB_TITLE_ID = re.compile(r"tt[0-9]{7,12}")
 _IMDB_TITLE_URL = re.compile(r"https://www\.imdb\.com/title/tt[0-9]{7,12}/")
+_MAL_TITLE_URL = re.compile(r"https://myanimelist\.net/anime/[1-9][0-9]{0,18}")
 
 
 def _simkl_id(value):
@@ -155,7 +156,65 @@ def _rating_score(ratings, provider):
     return n if math.isfinite(n) and 0 < n <= 10 else None
 
 
-def rating_chips(sid, kind, metadata, account=None, *, allow_links=True):
+def _mal_id(ids):
+    """Canonical positive MAL ID from the provider's structured ID field."""
+    return _simkl_id(ids.get("mal")) if isinstance(ids, dict) else ""
+
+
+def _mal_present(ids):
+    return isinstance(ids, dict) and ids.get("mal") not in (None, "")
+
+
+def _mal_identity(sid, kind, metadata, account=None, *, allow_links=True):
+    """Exact anime-to-MAL mapping; never search by name or mix catalog identities.
+
+    A MAL page is keyed by its negative synthetic SID and must explicitly
+    carry that same MAL ID. A Simkl anime may use the matched detail or a
+    same-ID typed account record. Conflicts/malformed IDs are not links.
+    """
+    if (not allow_links or kind != "anime" or not isinstance(metadata, dict) or
+            metadata.get("_malMappingConflict") or
+            (metadata.get("type") and _catalog_kind(metadata["type"]) != "anime")):
+        return ""
+    ids = _provider_ids(metadata)
+    direct = _mal_id(ids)
+    if isinstance(sid, int) and not isinstance(sid, bool) and sid < 0:
+        exact = _simkl_id(-sid)
+        return exact if direct == exact else ""
+    sk = _simkl_id(sid)
+    if not sk or not _ids_match(ids, sk):
+        return ""
+    metadata_exact = _ids_match(ids, sk, require=True)
+    if _mal_present(ids) and (not direct or not metadata_exact):
+        return ""
+    account_ids = _provider_ids(account)
+    account_exact = (isinstance(account, dict) and _ids_match(account_ids, sk, require=True)
+                     and _catalog_kind(account.get("kind") or account.get("type")) == "anime")
+    fallback = _mal_id(account_ids) if account_exact else ""
+    if account_exact and _mal_present(account_ids) and not fallback:
+        return ""
+    if direct and fallback and direct != fallback:
+        return ""
+    return direct or fallback
+
+
+def _mal_direct_score(metadata, ident):
+    """Use a supplied community score only if it is paired with that exact ID."""
+    if not ident or _mal_id(_provider_ids(metadata)) != ident:
+        return None
+    return _rating_score(metadata.get("ratings"), "mal")
+
+
+def _verified_mal_doc(doc, ident):
+    """Reject a stale/mis-keyed MAL cache before associating ratings or links."""
+    if not isinstance(doc, dict) or doc.get("kind") != "anime" or not isinstance(doc.get("eps"), list):
+        return None
+    show = doc.get("show")
+    exact = _simkl_id(ident)
+    return doc if exact and isinstance(show, dict) and _mal_id(_provider_ids(show)) == exact else None
+
+
+def rating_chips(sid, kind, metadata, account=None, *, allow_links=True, mal_score=None, allow_mal=True):
     """Existing provider ratings with canonical links from the already matched record."""
     ids = _provider_ids(metadata)
     sk_id = _simkl_id(sid)
@@ -178,6 +237,14 @@ def rating_chips(sid, kind, metadata, account=None, *, allow_links=True):
         if score is not None:
             chips.append({"text": f"{score:.1f} {label}", "star": provider == "simkl",
                           "provider": provider, "url": url})
+    mal = _mal_identity(sid, kind, metadata, account, allow_links=allow_links) if allow_mal else ""
+    if mal:
+        score = _mal_direct_score(metadata, mal)
+        if score is None:
+            score = _rating_score({"mal": {"rating": mal_score}}, "mal")
+        chips.append({"text": f"{score:.2f} MAL" if score is not None else "MAL",
+                      "star": False, "provider": "mal", "unscored": score is None,
+                      "url": f"https://myanimelist.net/anime/{mal}"})
     return chips, simkl_url
 
 
@@ -332,6 +399,8 @@ class ShowInfo(QObject):
         self._air, self._airAt, self._airBusy = {}, 0, False      # MyAnimeList entries still coming out -> dates
         self._where = {}                                          # (page id, season, episode) -> (MyAnimeList id, episode there)
         self._malAsked = {}
+        self._mal_rating_cache = OrderedDict()
+        self._mal_rating_pending = set()
         self._dir = os.path.join(settings.folder, "simkl_info")
         self._mem = {}            # simkl id -> {"at", "kind", "show", "eps"}
         self._busy = set()
@@ -506,8 +575,8 @@ class ShowInfo(QObject):
 
         def work():
             node = self._mal.details(main)
-            if not isinstance(node, dict) or not node.get("id"):
-                raise SimklError("MyAnimeList has no details for this anime")
+            if not _simkl_id(main) or not isinstance(node, dict) or _simkl_id(node.get("id")) != _simkl_id(main):
+                raise SimklError("MyAnimeList did not return this exact anime")
             t, en = "", ""
             if whole:
                 groups = self._malSeasons(title, main)
@@ -545,7 +614,7 @@ class ShowInfo(QObject):
         self._bg(work, done)
 
     def _malDoc(self, name, main, title, whole):
-        d = self._load(name)
+        d = _verified_mal_doc(self._load(name), main)
         if d is not None and whole and d.get("picks") != {str(k): p["mal"] for k, p in self._malPicks(title).items()}:
             d = None
         if d is None or time.time() - d.get("at", 0) > STALE:
@@ -602,11 +671,12 @@ class ShowInfo(QObject):
             self._where[(sid, int(e["season"]), int(e["episode"]))] = (e["mal"], e["malEp"])
         out = self._build(sid, d, True, None, mine)
         out["progress"]["have"] = bool(on)
-        url = lambda i: f"https://myanimelist.net/anime/{i}"
         first = {}
         for e in d["eps"]:
-            first.setdefault(str(e["season"]), url(e["mal"]))
-        out.update(service="MyAnimeList", simklUrl="", malUrl=url(main), malUrls=first)
+            ident = _simkl_id(e.get("mal"))
+            if ident:
+                first.setdefault(str(e["season"]), f"https://myanimelist.net/anime/{ident}")
+        out.update(service="MyAnimeList", simklUrl="", malUrls=first)
         out["info"]["network"] = ", ".join(d["show"].get("studios") or []) or "—"
         out["info"]["networkLabel"] = "Studio"
         return out
@@ -771,6 +841,8 @@ class ShowInfo(QObject):
         self._catalog_mem.clear()
         self._catalog_hints.clear()
         self._catalog_retry.clear()
+        self._mal_rating_cache.clear()
+        self._mal_rating_pending.clear()
 
     @staticmethod
     def _catalog_valid(doc, sid, kind):
@@ -794,10 +866,12 @@ class ShowInfo(QObject):
         if not sid or kind not in ("tv", "anime", "movies") or card.get("source") != "simkl" or not _ids_match(ids, sid, require=True):
             return
         ratings = card.get("ratings") or {}
-        actual = {provider: {"rating": score} for provider in ("simkl", "imdb", "mal")
+        mal = _mal_id(ids) if kind == "anime" else ""
+        providers = ("simkl", "imdb", "mal") if mal else ("simkl", "imdb")
+        actual = {provider: {"rating": score} for provider in providers
                   if (score := _rating_score(ratings, provider)) is not None}
         key = (int(sid), kind)
-        self._catalog_hints[key] = (_imdb_id(ids.get("imdb")), actual)
+        self._catalog_hints[key] = (_imdb_id(ids.get("imdb")), mal, actual)
         self._catalog_hints.move_to_end(key)
         while len(self._catalog_hints) > 48:
             self._catalog_hints.popitem(last=False)
@@ -808,18 +882,28 @@ class ShowInfo(QObject):
             return doc
         show = doc["show"]
         ids = dict(_provider_ids(show))
-        known, ratings = hint
+        known, known_mal, ratings = hint
         direct = _imdb_id(ids.get("imdb"))
         conflict = bool(known and direct and known != direct)
         if known and not direct:
             ids["imdb"] = known
         combined = dict(show.get("ratings")) if isinstance(show.get("ratings"), dict) else {}
+        direct_mal = _mal_id(ids)
+        mal_conflict = bool(known_mal and _mal_present(ids) and direct_mal != known_mal)
+        if known_mal and not _mal_present(ids):
+            ids["mal"] = known_mal
+            # A detail score without an accompanying MAL ID is not proof
+            # that it belongs to the exact MAL entry named by the hint.
+            combined.pop("mal", None)
         for provider, row in ratings.items():
             if provider == "imdb" and conflict:
                 continue
+            if provider == "mal" and (mal_conflict or not known_mal):
+                continue
             if _rating_score(combined, provider) is None:
                 combined[provider] = row
-        return dict(doc, show=dict(show, ids=ids, ratings=combined))
+        return dict(doc, show=dict(show, ids=ids, ratings=combined,
+                                   _malMappingConflict=mal_conflict))
 
     def _catalog_file(self, sid, kind):
         return os.path.join(self._catalog_dir, f"{kind}-{sid}.json")
@@ -999,6 +1083,51 @@ class ShowInfo(QObject):
             state["imdbAttribution"] = IMDB_ATTRIBUTION
         return value, state
 
+    def _malRating(self, sid, kind, metadata, account=None, *, allow_links=True):
+        """Community score for an exact MAL entry, without a new title match."""
+        ident = _mal_identity(sid, kind, metadata, account, allow_links=allow_links)
+        if not ident:
+            return None
+        direct = _mal_direct_score(metadata, ident)
+        if direct is not None:
+            return direct
+        entry = self._mal.entries.get(int(ident)) if self._malOn() else None
+        if isinstance(entry, dict) and _simkl_id(entry.get("mal")) == ident:
+            # mean is the community rating; score is the user's personal one.
+            score = _rating_score({"mal": {"rating": entry.get("mean")}}, "mal")
+            if score is not None:
+                return score
+        cached = self._mal_rating_cache.get(ident)
+        if cached:
+            self._mal_rating_cache.move_to_end(ident)
+            if time.monotonic() < cached[0]:
+                return cached[1]
+        if (self._catalog_closed or not self._mal.property("connected") or
+                ident in self._mal_rating_pending or len(self._mal_rating_pending) >= 4):
+            return None
+        self._mal_rating_pending.add(ident)
+
+        def work():
+            # Read the exact ID using the user's existing MAL connection.
+            # Retain no account fields, token, full metadata or guessed title.
+            node = self._mal.details(int(ident))
+            if not isinstance(node, dict) or _simkl_id(node.get("id")) != ident:
+                return None
+            return _rating_score({"mal": {"rating": node.get("mean")}}, "mal")
+
+        def done(res):
+            self._mal_rating_pending.discard(ident)
+            if self._catalog_closed:
+                return
+            score = _rating_score({"mal": {"rating": res}}, "mal")
+            self._mal_rating_cache[ident] = (time.monotonic() + (STALE if score is not None else 900), score)
+            self._mal_rating_cache.move_to_end(ident)
+            while len(self._mal_rating_cache) > 96:
+                self._mal_rating_cache.popitem(last=False)
+            self._bump()
+        self._bg(work, done)
+        return None
+
     def _local_rating(self, title, category, path):
         # Ratings-only results leave local playback, seasons and tracking UI intact.
         kind = {"movie": "movies", "anime": "anime", "tv": "tv"}.get(category)
@@ -1015,7 +1144,8 @@ class ShowInfo(QObject):
             metadata = doc["show"]
             account = (self._movies if actual_kind == "movies" else self._remote).get(sid) or {}
             enriched, state = self._imdb_enrich(metadata, sid, actual_kind, account)
-            chips, _ = rating_chips(sid, actual_kind, enriched, account)
+            mal_score = self._malRating(sid, actual_kind, enriched, account)
+            chips, _ = rating_chips(sid, actual_kind, enriched, account, mal_score=mal_score)
             self._rememberRatingLinks(title, chips)
             return dict(value, **state, chips=chips)
         if sources is None:
@@ -1048,7 +1178,8 @@ class ShowInfo(QObject):
         enriched, state = self._imdb_enrich(metadata, sid, actual_kind, account)
         if value["imdbRatingState"] == "checking" and state["imdbRatingState"] == "unavailable":
             state["imdbRatingState"] = "checking"
-        chips, _ = rating_chips(sid, actual_kind, enriched, account)
+        mal_score = self._malRating(sid, actual_kind, enriched, account)
+        chips, _ = rating_chips(sid, actual_kind, enriched, account, mal_score=mal_score)
         self._rememberRatingLinks(title, chips)
         value.update(state, chips=chips)
         return value
@@ -1178,11 +1309,10 @@ class ShowInfo(QObject):
         rating_kind = _rating_kind(d.get("kind"), mine, sid, ("tv", "anime"))
         allowed = allow_rating_links and d.get("kind") != "movies"
         rated_show, imdb_state = self._imdb_enrich(show, sid, rating_kind, mine, allow_links=allowed)
-        chips, simkl_url = rating_chips(sid, rating_kind, rated_show, mine, allow_links=allowed)
+        mal_score = self._malRating(sid, rating_kind, rated_show, mine, allow_links=allowed) if anime and rating_kind == "anime" else None
+        chips, simkl_url = rating_chips(sid, rating_kind, rated_show, mine, allow_links=allowed,
+                                       mal_score=mal_score, allow_mal=anime)
         self._rememberRatingLinks(name, chips)
-        score = _rating_score(show.get("ratings"), "mal")
-        if score is not None:
-            chips.append({"text": f"{score:.2f} MAL", "star": sid < 0})
         if sid < 0 and show.get("rank"):
             chips.append({"text": f"#{show['rank']} on MyAnimeList", "star": False})
         if show.get("certification"):
@@ -1247,14 +1377,13 @@ class ShowInfo(QObject):
                 "alt": alt_episode(name, show.get("en_title"), r["season"], r["episode"], anime) if ext else {},
                 "when": ("aired " + _date(r["when"], False)) if r["aired"] and r["when"] else (_date(r["when"]) + " · " + _rel(r["when"]) if r["when"] else ("" if r["aired"] else "Date not announced")),
                 "soon": bool(r["when"]) and not r["aired"] and _days(r["when"]) <= 7})
-        mal = str((show.get("ids") or {}).get("mal") or "")
+        mal_url = next((chip["url"] for chip in chips if chip.get("provider") == "mal"), "")
         return {**imdb_state, "ok": True, "title": name, "altTitle": show.get("en_title") or "", "anime": anime,
                 "animeType": "movie" if ShowInfo._holdFilm(show) or ShowInfo._holdFilm(mine) else "",
                 "watching": mine.get("status") == "watching",
                 "wide": (show["fanart"] if show["fanart"].startswith("https://") else f"{IMG_HOST}/fanart/{show['fanart']}_w.jpg") if show.get("fanart") else poster_url(show.get("poster")),
                 "service": "Simkl",
-                "malUrl": ("https://myanimelist.net/anime/" + mal if mal.isdigit() else
-                           "https://myanimelist.net/anime.php?cat=anime&q=" + urllib.parse.quote(name)) if anime else "",
+                "malUrl": mal_url,
                 "badge": label, "badgeGreen": status == "airing", "line": " · ".join(bits),
                 "simklUrl": simkl_url, "sid": sid,
                 "poster": poster_url(show.get("poster")),
@@ -1350,7 +1479,7 @@ class ShowInfo(QObject):
                  "icon": "ext_logo.png", "tip": f"Find {code} on ext.to, biggest first", "code": code}, dict(second, code=code)]
 
     def _rememberRatingLinks(self, title, chips):
-        # At most two URLs: those actually issued for the current detail model.
+        # Only provider URLs actually issued for the current detail model.
         self._rating_links = frozenset((c["provider"], c["url"], str(title)) for c in chips if c.get("url"))
 
     @Slot()
@@ -1361,11 +1490,11 @@ class ShowInfo(QObject):
     def openRatingLink(self, provider, url, title):
         if not all(isinstance(v, str) for v in (provider, url, title)):
             return False
-        pattern = {"simkl": _SIMKL_TITLE_URL, "imdb": _IMDB_TITLE_URL}.get(provider)
+        pattern = {"simkl": _SIMKL_TITLE_URL, "imdb": _IMDB_TITLE_URL, "mal": _MAL_TITLE_URL}.get(provider)
         if (not pattern or not pattern.fullmatch(url) or
                 (provider, url, title) not in self._rating_links):
             return False
-        label = "Simkl" if provider == "simkl" else "IMDb"
+        label = {"simkl": "Simkl", "imdb": "IMDb", "mal": "MyAnimeList"}[provider]
         safe_title = " ".join("".join(c for c in title if c.isprintable()).split())[:160]
         _log("library", f"Opening {label} rating for {safe_title}")
         self.openUrl(url)

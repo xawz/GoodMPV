@@ -13,7 +13,10 @@ import wave
 from check_ar_status_integration import walk, variant
 
 
+# Offscreen uses a software Qt Quick scene and installed local fonts.
 def run(args, base):
+    os.environ.update(GOODMPV_QUICKAPI="software", QT_QUICK_CONTROLS_STYLE="Basic")
+    os.environ.setdefault("QT_QPA_FONTDIR", str(Path(os.environ["WINDIR"]) / "Fonts"))
     from PySide6.QtCore import QPointF, QTimer, Qt
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtQml import QQmlExpression, qmlContext
@@ -31,6 +34,9 @@ def run(args, base):
     with wave.open(str(path), "wb") as f:
         f.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
         f.writeframes(b"\0\0" * 800)
+    anime_path = media / "Anime" / "Synthetic Anime" / "Synthetic.Anime.S01E01.mkv"
+    anime_path.parent.mkdir(parents=True)
+    anime_path.write_bytes(path.read_bytes())
     (base / "settings.json").write_text(json.dumps(dict(
         libPath=str(media), autoScan=False, autoUpdate=False, firstRun=False,
         posters=False, ssKey="", ssAuto=False, ssSync="Off", ssSave=False,
@@ -47,7 +53,8 @@ def run(args, base):
     if args.lib_dir:
         paths.LIB = str(Path(args.lib_dir).resolve())
     library.Library._startThumbs = lambda self: None
-    parsed = [library.parse(str(path), str(media))]
+    parsed = [library.parse(str(path), str(media)), library.parse(str(anime_path), str(media))]
+    assert parsed[1]["category"] == "anime", parsed[1]
     (base / "library.json").write_text(json.dumps(dict(root=str(media), items=parsed, art={})), encoding="utf-8")
 
     import urllib.request
@@ -92,19 +99,35 @@ def run(args, base):
                                          dict(simkl=8.4, imdb=7.9, mal=8.1)),
                            eps=[dict(type="episode", season=1, episode=1,
                                      title="Episode 1", aired=True)])
+        anime, anime_title, mal_id = 333, "Synthetic Anime", 444
+        anime_doc = dict(at=time.time(), kind="anime",
+                         show=dict(metadata(anime_title, anime, "tt3333333", "PG",
+                                            dict(simkl=7.3, imdb=8.4, mal=9.17)),
+                                   type="anime"),
+                         eps=[dict(type="episode", season=1, episode=1,
+                                   title="Episode 1", aired=True)])
+        anime_doc["show"]["ids"]["mal"] = mal_id
+        si._mem[anime] = anime_doc
         si._mem[movie] = dict(at=time.time(), kind="movies",
                               show=metadata(movie_title, movie, "tt7654321", "PG-13",
                                             dict(simkl=7.1, imdb=8.2)),
                               eps=[])
+        # A MAL-shaped field on a non-anime must never produce a MAL chip.
+        si._mem[movie]["show"]["ids"]["mal"] = 888
+        si._mem[movie]["show"]["ratings"]["mal"] = {"rating":7.9}
         # Account rows hold matched IDs only. IMDb must come from the precise
         # detail metadata, not a guessed title search.
         simkl.remote = [
             dict(ids={"simkl": tv}, title=tv_title, kind="shows", year=2020,
                  poster="", status="completed", total=1, count=1, notAired=0,
                  rating=9, watched=[[1, 1]], last="S01E01", lastAt=now.isoformat()),
+            dict(ids={"simkl": anime, "mal": mal_id}, title=anime_title, kind="anime", year=2020,
+                 poster="", status="completed", total=1, count=1, notAired=0,
+                 rating=7, watched=[[1, 1]], last="S01E01", lastAt=now.isoformat()),
             dict(ids={"simkl": movie}, title=movie_title, kind="movies", year=2020,
                  poster="", status="completed", lastAt=(now-dt.timedelta(days=1)).isoformat())]
         simkl.changed.emit()
+        lib.setProviderIdentity(str(anime_path), "anime", anime, anime_title, 2020)
 
         def named(parent, name):
             return [i for i in walk(parent) if i.objectName() == name] if parent is not None else []
@@ -142,6 +165,14 @@ def run(args, base):
 
         def open_detail(title):
             card = recent_card(title)
+            if card is None:
+                # Offscreen renderer may not instantiate a below-the-fold
+                # shelf delegate. Open via the real account-card bound route.
+                sid = {tv_title: tv, movie_title: movie, anime_title: anime}[title]
+                k = "movies" if sid == movie else ("anime" if sid == anime else "tv")
+                assert evaluate(hub, "openSimkl(" + json.dumps(dict(sid=sid, kind=k, title=title, poster="")) + ", false)")
+                assert hub.property("page") == "show"
+                return
             assert card is not None
             click(card, None)
             if hub.property("page") == "home":
@@ -199,8 +230,7 @@ def run(args, base):
 
         def checks():
             assert host.oneWindow == args.one_window, "requested overlay mode not active"
-            yield from wait(lambda: recent_card(tv_title) is not None and recent_card(movie_title) is not None,
-                            "synthetic recent cards")
+            yield from wait(lambda: hub.property("page") == "home", "library home")
             open_detail(tv_title)
             yield from wait(lambda: chip("simkl") is not None and chip("imdb") is not None,
                             "local TV ratings")
@@ -212,15 +242,16 @@ def run(args, base):
             verify_icon("imdb", "7.9", tv_urls[1])
             require(not opened, "local ratings show actual original logos left of numbers, without auto-opening")
             text = info_chip_texts()
-            require("TV-MA" in text and any("MAL" in t for t in text)
-                    and any("Your rating" in t for t in text), "TV-MA and other non-link chips unchanged")
+            require("TV-MA" in text and not any("MAL" in t for t in text)
+                    and chip("mal") is None and any("Your rating" in t for t in text),
+                    "TV-MA and personal rating unchanged; MAL is anime-only")
             require(no_simkl_action(), "no separate Open on Simkl action on TV detail")
             verify_click("simkl", tv_urls[0])
             verify_click("imdb", tv_urls[1])
             require(opened == list(tv_urls), "actual TV chips open exact canonical matched provider title URLs")
 
             root.setProperty("selftestCmd", "home")
-            yield from wait(lambda: hub.property("page") == "home" and recent_card(movie_title) is not None,
+            yield from wait(lambda: hub.property("page") == "home",
                             "return Home")
             assert not si.openRatingLink("simkl", tv_urls[0], tv_title)
             open_detail(movie_title)
@@ -270,6 +301,94 @@ def run(args, base):
             require(relevant_logs == [f"Opening {p} rating for {title}" for title in (tv_title, movie_title) for p in ("Simkl", "IMDb")],
                     "console emits exactly one safe title/provider entry per actual valid click")
             require(len(opened) == 4 and not unexpected, "conflicting IDs preserve both rating chips but no opens; generic links refused, zero network")
+            require(chip("mal") is None, "movie detail (even if MAL-like fields are present) excludes MAL")
+
+            # Open the actual local anime detail through the same recent shelf
+            # route as TV, but with an exact manually selected anime identity.
+            root.setProperty("selftestCmd", "home")
+            yield from wait(lambda: hub.property("page") == "home",
+                            "local anime recent card")
+            open_detail(anime_title)
+            yield from wait(lambda: chip("mal") is not None and chip("mal").isVisible(),
+                            "local matched anime rating")
+            require(not variant(hub.property("cur")).get("remote"), "actual local anime detail")
+            mal_url = "https://myanimelist.net/anime/444"
+            verify_icon("mal", "9.17", mal_url)
+            require(not find("libraryMalSeasonLink").isVisible(), "duplicate MAL action hidden on local anime")
+            verify_click("mal", mal_url)
+            require(opened[-1] == mal_url, "local anime original MAL logo left of community rating opens exact ID")
+            require(not si.openRatingLink("mal", "https://myanimelist.net/anime/445", anime_title)
+                    and not si.openRatingLink("mal", mal_url, "Unrelated"), "forged ID/unrelated-title refused")
+
+            # On the exact same anime without a score retain a usable pill.
+            anime_doc["show"]["ratings"].pop("mal")
+            si._bump()
+            yield from wait(lambda: chip("mal") is not None and
+                            any(str(i.property("text") or "") == "MAL" for i in walk(chip("mal"))
+                                if i.metaObject().indexOfProperty("text") >= 0), "local anime missing score")
+            verify_icon("mal", "MAL", mal_url)
+            verify_click("mal", mal_url)
+            require(opened[-1] == mal_url and not find("libraryMalSeasonLink").isVisible(),
+                    "unscored exact MAL pill clickable without redundant action")
+
+            # An actual catalog-result detail goes through rememberCatalogResult,
+            # exact typed public page, and ratings delegate, not direct mock UI.
+            remote_sid, remote_mal, remote_title = 555, 666, "Synthetic Catalog Anime"
+            remote_doc = dict(at=time.time(), kind="anime",
+                              show=dict(title=remote_title, year=2021, status="ended",
+                                        ids={"simkl": remote_sid}, type="anime",
+                                        ratings={"simkl": {"rating": 8.1}}),
+                              eps=[dict(type="episode", season=1, episode=1, title="Episode", aired=True)])
+            si._catalog_mem[(remote_sid, "anime")] = remote_doc
+            card = dict(source="simkl", sid=remote_sid, kind="anime", title=remote_title,
+                        year=2021, ids={"simkl": remote_sid, "mal": remote_mal},
+                        ratings={"mal":{"rating":8.73}})
+            root.setProperty("selftestCmd", "home")
+            yield from wait(lambda: hub.property("page") == "home", "home before catalog anime")
+            require(bool(evaluate(hub, "openCatalogResult(" + json.dumps(card) + ")")),
+                    "actual catalog result opens exact anime detail")
+            yield from wait(lambda: chip("mal") is not None and chip("mal").isVisible(), "catalog anime MAL rating")
+            remote_url = "https://myanimelist.net/anime/666"
+            verify_icon("mal", "8.73", remote_url)
+            verify_click("mal", remote_url)
+            require(opened[-1] == remote_url and variant(hub.property("cur")).get("catalog"),
+                    "exact remote catalog card community rating and ID carried into actual QML detail")
+            require(not find("libraryMalSeasonLink").isVisible(), "remote anime no duplicate MAL action")
+            remote_doc["show"]["ids"]["mal"] = 667
+            si._bump()
+            yield from wait(lambda: chip("mal") is None or not chip("mal").isVisible(), "conflicting MAL identity suppressed")
+            require(not si.openRatingLink("mal", remote_url, remote_title) and
+                    not si.openRatingLink("mal", "https://myanimelist.net/anime/667", remote_title),
+                    "conflicting catalog detail MAL ID neither links nor score; stale issued URL refused")
+            # A primary MAL-backed page uses its native negative SID, not a
+            # fuzzy Simkl match. Keep deliberately distinct season page links.
+            root.setProperty("selftestCmd", "home")
+            yield from wait(lambda: hub.property("page") == "home", "home before MAL-backed anime")
+            si._malOn = lambda: True
+            native_title = "Native MAL Fixture"
+            native_doc = dict(at=time.time(), kind="anime",
+                              show=dict(title=native_title, ids={"mal":777}, year=2022,
+                                        status="ended", ratings={"mal":{"rating":8.32}}),
+                              eps=[dict(type="episode",season=1,episode=1,mal=777,malEp=1, title="First",aired=True),
+                                   dict(type="episode",season=2,episode=1,mal=778,malEp=1, title="Second",aired=True)])
+            si._mem["-777"] = native_doc
+            require(bool(evaluate(hub,"openRemoteDetail(" + json.dumps(dict(sid=-777,kind="anime",title=native_title)) + ", false)")),
+                    "actual MAL-backed anime detail via exact negative SID")
+            yield from wait(lambda: chip("mal") is not None and chip("mal").isVisible(), "native MAL exact rating")
+            verify_icon("mal", "8.32", "https://myanimelist.net/anime/777")
+            require(not find("libraryMalSeasonLink").isVisible(), "native MAL first season action duplicate hidden")
+            verify_click("mal", "https://myanimelist.net/anime/777")
+            yield from wait(lambda: len(variant(hub.property("seasonsAll"))) == 2, "native MAL seasons")
+            hub.setProperty("seasonLabel", variant(hub.property("seasonsAll"))[1]["label"])
+            hub.setProperty("seasonIdx", 1)
+            yield from wait(lambda: find("libraryMalSeasonLink").isVisible(), "distinct season MAL link")
+            require(find("libraryMalSeasonLink").isVisible(), "distinct verified second-season MAL link preserved")
+            native_doc["show"]["ids"]["mal"] = 779
+            si._bump()
+            yield from wait(lambda: chip("mal") is None or not chip("mal").isVisible(), "wrong MAL cache ID discarded")
+            require(not si.openRatingLink("mal", "https://myanimelist.net/anime/777", native_title),
+                    "mis-keyed native MAL cache cannot leave stale link")
+            require(not unexpected, "MAL UI fixture performed no external network/account action")
 
         seq = checks()
         def step():
