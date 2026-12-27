@@ -81,6 +81,7 @@ Rectangle {
     property string searchScope: "all"   // All combines the local Library and debounced Simkl catalogue search.
     property string searchKind: "all"
     readonly property bool searchHasFocus: searchOpen && searchField.activeFocus
+    readonly property bool keyboardPopupOpen: confirmPop.visible || matchPop.visible || libDlg.visible
     property int searchSession: 0
     readonly property string onlineQuery: query.trim().replace(/\s+/g, " ")
     readonly property bool globalSearchActive: searchOpen && searchScope === "all" && page === "home" && hub.visible

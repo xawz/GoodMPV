@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.13", "date": "2026-12-27", "items": [
+  "Fixed the configured debug console shortcut sometimes failing when GoodMPV was focused but a different Library control had keyboard focus. The shortcut remains within GoodMPV and respects typing, shortcut capture and modal dialogs."
+ ]},
  {"version": "1.2.12", "date": "2026-12-27", "items": [
   "Rescan & Rename shows numbered folder groups first and lets you ignore individual videos that are not movies, TV shows or anime. Restore ignored files anytime in Settings. Nothing is deleted or moved by ignoring a file, and a replacement file is not automatically ignored.",
   "Put TV shows and anime On hold or Resume them from their detail page. The new On hold shelf appears below Plan to watch and preserves watch progress. Simkl shows and MyAnimeList series use supported account status where possible; unsupported or offline shows use a clearly labelled local hold. Movies remain unchanged."

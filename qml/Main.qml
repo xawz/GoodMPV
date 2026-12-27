@@ -153,6 +153,37 @@ ApplicationWindow {
         }
         return m
     }
+    // Only the console needs an app-local fallback: normal Keys handling is
+    // on a sibling of Library controls, and the separate native Host can also
+    // briefly own keyboard focus. Limit it to our two windows, never move
+    // focus or register a system-wide shortcut, and keep binding precedence.
+    readonly property var consoleKeySequences: {
+        var out = [], names = cfg.kConsole || []
+        for (var i = 0; i < names.length; ++i) {
+            var n = String(names[i])
+            if (keymap[n] === "kConsole" && n.indexOf("Mouse") < 0 && n.indexOf("Wheel") < 0 && out.indexOf(n) < 0) out.push(n)
+        }
+        return out
+    }
+    function textHasKeyboardFocus() {
+        var item = win.activeFocusItem
+        while (item) {
+            if ((item instanceof TextInput || item instanceof TextEdit) && item.visible && item.enabled) return true
+            item = item.parent
+        }
+        return false
+    }
+    readonly property bool consoleKeyboardContext: !settingsOpen && !keyCapture &&
+        !wizardLoader.active && !updatePanel.visible && !renameDialog.visible &&
+        !fileDialog.visible && openMenu === "" && (!hub.visible || !hub.keyboardPopupOpen)
+    readonly property bool consoleShortcutAllowed: (win.active || host.active) && !consoleOpen &&
+        consoleKeyboardContext && !textHasKeyboardFocus()
+    // While the native Host owns the keyboard, the interface's command field
+    // may have logical focus but cannot receive the second toggle press.
+    readonly property bool consoleHostCloseAllowed: consoleOpen && host.active && !win.active && consoleKeyboardContext
+    function consoleKeyMatches(key, modifiers) {
+        return win.keymap[settings.keyName(key, modifiers)] === "kConsole"
+    }
     property int zKey: 0
     readonly property bool keyCapture: settingsLoader.item ? settingsLoader.item.capturing !== "" : false
     function keyTip(a) { var l = win.cfg[a] || []; return l.length ? " (" + settings.keyLabel(l[0]) + ")" : "" }
@@ -1636,6 +1667,14 @@ ApplicationWindow {
     }
 
     // ------------------------------------------------------------ keyboard
+    Shortcut {
+        objectName: "consoleKeyboardShortcut"
+        sequences: win.consoleKeySequences
+        context: Qt.ApplicationShortcut
+        autoRepeat: false
+        enabled: (win.consoleShortcutAllowed && (!keys.activeFocus || !win.active)) || win.consoleHostCloseAllowed
+        onActivated: if (win.consoleShortcutAllowed || win.consoleHostCloseAllowed) win.doAction("kConsole")
+    }
     Item {
         id: keys
         anchors.fill: parent
@@ -1644,6 +1683,10 @@ ApplicationWindow {
         Keys.onPressed: (e) => {
             var a = win.keymap[settings.keyName(e.key, e.modifiers)]
             if (!a) { e.accepted = false; return }
+            if (a === "kConsole") {
+                if (e.isAutoRepeat) { e.accepted = true; return }
+                if (!win.consoleOpen && !win.consoleShortcutAllowed) { e.accepted = false; return }
+            }
             e.accepted = true
             if (e.isAutoRepeat && win.isAnime4KAction(a)) return   // one toggle/mode per key press
             if (a === "kZoom") {
@@ -1688,6 +1731,7 @@ ApplicationWindow {
         active: win.consoleOpen
         z: 90
         source: "Console.qml"
+        onLoaded: item.closeKeyMatches = (key, modifiers) => win.consoleKeyMatches(key, modifiers)
         Connections { target: consoleLoader.item; function onClosed() { win.consoleOpen = false; keys.forceActiveFocus() }
                       function onNote(m) { win.toast(m) } }
     }

@@ -10,6 +10,10 @@ Item {
     property real slide: 0
     property bool paused: false
     property int histPos: 0
+    property var closeKeyMatches: null
+    function isCloseKey(e) {
+        return e.key === Qt.Key_Escape || (closeKeyMatches && closeKeyMatches(e.key, e.modifiers))
+    }
     readonly property var groups: [["", "All"], ["player", "Player"], ["mpv", "mpv"], ["library", "Library"], ["simkl", "Accounts"],
                                    ["subtitles", "Subtitles"], ["together", "Together"], ["window", "Window"], ["app", "App"]]
     readonly property var srcColors: ({ player: "#7FB8FF", mpv: "#9FE1CB", library: "#97C459", simkl: "#F0997B", subtitles: "#C8A2FF",
@@ -88,14 +92,14 @@ Item {
                     leftPadding: 8; topPadding: 0; bottomPadding: 0
                     background: Rectangle { radius: 6; color: "#1F1F26"; border.color: search.activeFocus ? "#F59A23" : "transparent" }
                     onTextChanged: logs.setSearch(text)
-                    Keys.onPressed: (e) => { if (e.key === Qt.Key_Escape || e.key === Qt.Key_QuoteLeft) { e.accepted = true; root.close() } }
+                    Keys.onPressed: (e) => { if (root.isCloseKey(e)) { e.accepted = true; if (!e.isAutoRepeat) root.close() } }
                 }
                 Btn { label: root.paused ? "Resume" : "Pause"; on: root.paused; tip: "Stop the log from scrolling so you can read it"
                       onClicked: { root.paused = !root.paused; if (!root.paused) list.positionViewAtEnd() } }
                 Btn { label: "Copy"; tip: "Copy the lines shown to the clipboard"; onClicked: root.note(logs.copyShown() + " lines copied") }
                 Btn { label: "Save"; tip: "Save the lines shown to a text file"; onClicked: { var p = logs.save(); root.note("Saved to " + p) } }
                 Btn { label: "Clear"; tip: "Empty the log"; onClicked: logs.clear() }
-                Btn { label: "✕"; tip: "Close (` or Esc)"; onClicked: root.close() }
+                Btn { label: "✕"; tip: "Close (console shortcut or Esc)"; onClicked: root.close() }
             }
         }
         Rectangle { id: headLine; anchors { left: parent.left; right: parent.right; top: head.bottom } height: 1; color: "#26262E" }
@@ -194,7 +198,7 @@ Item {
                 background: Item {}
                 onAccepted: { logs.run(text); text = ""; root.histPos = 0; root.paused = false; list.follow = true }
                 Keys.onPressed: (e) => {
-                    if (e.key === Qt.Key_Escape || e.key === Qt.Key_QuoteLeft) { e.accepted = true; root.close() }
+                    if (root.isCloseKey(e)) { e.accepted = true; if (!e.isAutoRepeat) root.close() }
                     else if (e.key === Qt.Key_Up) { var h = logs.history(root.histPos + 1); if (h !== "") { root.histPos++; text = h } e.accepted = true }
                     else if (e.key === Qt.Key_Down) { root.histPos = Math.max(0, root.histPos - 1); text = root.histPos ? logs.history(root.histPos) : ""; e.accepted = true }
                 }
