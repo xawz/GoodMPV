@@ -97,16 +97,16 @@ Rectangle {
         if (["home","library","added","plan","coming","hold","dropped","completed","upnext","recent","continuing","local"].indexOf(route)<0 || route===layoutRoute) return false
         saveAltScroll();navigationMotion.cancel()
         if(record!==false){var h=layoutHistory.slice(0,layoutCursor+1);h.push(route);layoutHistory=h;layoutCursor=h.length-1;layoutNavigated()}
-        restoringLayoutScroll=true;var serial=++layoutNavSerial;layoutRoute=route;restoreAltScroll()
-        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home") navigationMotion.reveal(alternateLoader.item,null,null,!!reverse)})
+        restoringLayoutScroll=true;++layoutNavSerial;layoutRoute=route;restoreAltScroll()
+        if(alternateLoader.item&&hub.page==="home")navigationMotion.reveal(alternateLoader.item,null,null,!!reverse)
         return true
     }
     function layoutBack() { if(!alternateHome || page!=="home" || layoutCursor<=0)return false;--layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false,true) }
     function layoutForward() { if(!alternateHome || page!=="home" || layoutCursor>=layoutHistory.length-1)return false;++layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false,false) }
     function changeLayoutFilter(filter) {
         if(["All","Anime","Movies","TV Shows"].indexOf(filter)<0 || filter===layoutFilter)return
-        saveAltScroll();restoringLayoutScroll=true;var serial=++layoutNavSerial;layoutFilter=filter;restoreAltScroll()
-        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home")navigationMotion.reveal(alternateLoader.item,null,null,false,"filter")})
+        saveAltScroll();restoringLayoutScroll=true;++layoutNavSerial;layoutFilter=filter;restoreAltScroll()
+        if(alternateLoader.item&&hub.page==="home")navigationMotion.reveal(alternateLoader.item,null,null,false,"filter")
     }
     // The chosen layout may be constructed underneath Settings. Reveal it
     // only when the covering panel is gone, so the user sees the transition.
@@ -131,7 +131,7 @@ Rectangle {
     }
     onMotionCoveredChanged: {
         if (motionCovered && navigationMotion) navigationMotion.cancel()
-        else Qt.callLater(revealChangedLayout)
+        else revealChangedLayout()
     }
     onVisibleChanged: { if(!visible && navigationMotion) navigationMotion.cancel(); else if(visible) Qt.callLater(revealChangedLayout) }
     property rect requestedPlayRect: Qt.rect(0,0,0,0)
@@ -148,29 +148,88 @@ Rectangle {
     property var pendingDetailOrigin: null
     property var lastDetailAnchor: null
     property string lastDetailIdentity: ""
+    function motionKind(value) {
+        var k=String(value||"").toLowerCase()
+        return ["tv","shows","show","tv shows"].indexOf(k)>=0?"tv":(["movies","movie"].indexOf(k)>=0?"movies":k==="anime"?"anime":"")
+    }
     function prepareDetail(card, origin, key) {
-        saveAltScroll();pendingDetailOrigin=navigationMotion.capture(origin,cardArt(card),key||String((card||{}).id||(card||{}).sid||""));if(pendingDetailOrigin)pendingDetailOrigin.layoutKey=scrollKey();navigationMotion.cancel()
+        saveAltScroll()
+        var actual=origin && typeof origin.artUrl!=="undefined" && origin.artUrl ? String(origin.artUrl) : cardArt(card)
+        pendingDetailOrigin=navigationMotion.capture(origin,actual,key||String((card||{}).id||(card||{}).sid||""))
+        if(pendingDetailOrigin) {
+            var raw=(card||{}).raw||({})
+            pendingDetailOrigin.layoutKey=scrollKey()
+            pendingDetailOrigin.expectedLocal=String((card||{}).source==="local"?((card||{}).localId||(card||{}).id||""):((card||{}).id||""))
+            pendingDetailOrigin.expectedSid=Number((card||{}).sid||raw.sid||0)
+            pendingDetailOrigin.expectedKind=motionKind(raw.kind||(card||{}).kind)
+        }
+        navigationMotion.cancel()
     }
     function detailIdentity(route) {
         if(!route)return ""
         return route.type==="local" ? "local:"+String(route.id||"") : "provider:"+String(route.kind||"")+":"+String(route.sid||"")
     }
+    // Different URI representations of a displayed poster are safe to bridge
+    // only for the same exact selected local group / typed provider identity.
+    // In particular do not use the provider's title-only compatibility path.
+    function verifiedMotionIdentity(source,route) {
+        if(!source||!route)return ""
+        var identity=detailIdentity(route)
+        if(source.identity===identity)return identity
+        if(route.type==="local") {
+            if(source.expectedLocal && source.expectedLocal===String(route.id))return identity
+            var chosen=cur.providerIdentity||({})
+            if(source.expectedSid && Number(chosen.id)===Number(source.expectedSid) &&
+               source.expectedKind && motionKind(chosen.kind)===source.expectedKind)return identity
+        } else if(source.expectedSid && Number(source.expectedSid)===Number(route.sid) &&
+                  source.expectedKind && source.expectedKind===motionKind(route.kind))return identity
+        return ""
+    }
     function homePageItem() { return hub.alternateHome && alternateLoader.item ? alternateLoader.item : homeFlick }
     function returnTarget(anchor,keepItem) {
         if(!anchor)return null
+        var current=null
         if(alternateLoader.item && typeof alternateLoader.item.artForKey==="function") {
             var item=alternateLoader.item.artForKey(anchor.key)
-            var current=navigationMotion.capture(item,anchor.art,anchor.key,!!keepItem)
-            if(current){current.layoutKey=scrollKey();return current}
+            var actual=item && typeof item.artUrl!=="undefined" ? String(item.artUrl||"") : ""
+            if(actual && (actual===anchor.art || anchor.identity))
+                current=navigationMotion.capture(item,actual,anchor.key,!!keepItem)
+        } else current=navigationMotion.findLiveClassic(homeFlick,anchor,!!keepItem)
+        if(current) {
+            current.layoutKey=scrollKey()
+            current.identity=anchor.identity||""
+            current.expectedLocal=anchor.expectedLocal||""
+            current.expectedSid=anchor.expectedSid||0
+            current.expectedKind=anchor.expectedKind||""
         }
-        if(anchor.layoutKey===scrollKey() && anchor.viewport && Math.abs(anchor.viewport.width-hub.width)<1 && Math.abs(anchor.viewport.height-hub.height)<1)return anchor
-        return null
+        return current
+    }
+    property var pendingHomeMotion:null
+    function revealHomeMotion() {
+        if(!pendingHomeMotion||page!=="home")return
+        if(alternateHome && !alternateLoader.item)return
+        var request=pendingHomeMotion;pendingHomeMotion=null
+        if(alternateLoader.item && alternateHome) {
+            var key=scrollKey()
+            restoringLayoutScroll=true;activeLayoutScrollKey=key
+            if(typeof alternateLoader.item.contentY!=="undefined")
+                alternateLoader.item.contentY=Number(layoutScroll[key]||0)
+            restoringLayoutScroll=false
+        } else homeCol.forceLayout()
+        navigationMotion.reveal(homePageItem(),request.source,returnTarget(request.anchor,true),true)
     }
     function goHome() {
         if(page!=="show")return false
-        var anchor=lastDetailAnchor,source=navigationMotion.capture(bandArt,cardArt(bandArt.card),anchor?anchor.key:"")
-        navigationMotion.cancel();page="home"
-        Qt.callLater(function(){if(page!=="home")return;restoreAltScroll();Qt.callLater(function(){if(page==="home")navigationMotion.reveal(homePageItem(),source,returnTarget(anchor,true),true)})})
+        var anchor=lastDetailAnchor,identity=detailIdentity(detailRoute())
+        var source=navigationMotion.capture(bandArt,cardArt(bandArt.card),anchor?anchor.key:"")
+        if(source && anchor && anchor.identity===identity)source.identity=identity
+        navigationMotion.cancel();pendingHomeMotion={source:source,anchor:anchor}
+        page="home"
+        if(alternateHome && motionMode==="full") {
+            // Lazy native delegates need a polish turn. Keep the outgoing
+            // detail visible until the exact new poster has real geometry.
+            Qt.callLater(function(){Qt.callLater(revealHomeMotion)})
+        } else revealHomeMotion()
         return true
     }
     function fromAltMyList(card) { return layoutRoute==="upnext" || (layoutRoute==="home" && (libraryLayout==="sidebar" || libraryLayout==="dashboard") && (card.bucket==="upNext" || !!card.arCard)) }
@@ -201,6 +260,7 @@ Rectangle {
     onPageChanged: {
         // Result selection can change pages before a passive tap completes.
         // Leave the search query/open state intact, but release its typing focus.
+        if(page!=="home" && pendingHomeMotion)pendingHomeMotion=null
         if (page !== "home" && searchHasFocus) releaseSearchFocus()
         if (page !== "show" && typeof matchPop !== "undefined") matchPop.close()
         if (page !== "show" && typeof watchPrompt !== "undefined") watchPrompt.close()
@@ -293,10 +353,12 @@ Rectangle {
     }
     onGlobalSearchActiveChanged: syncGlobalSearch()
     onOnlineQueryChanged: {
+        if(navigationMotion && navigationMotion.active)navigationMotion.cancel()
         if (page === "home" && homeFlick) homeFlick.contentY = 0
         syncGlobalSearch()
     }
     onSearchKindChanged: {
+        if(navigationMotion && navigationMotion.active)navigationMotion.cancel()
         if (page === "home" && homeFlick) homeFlick.contentY = 0
         syncGlobalSearch()
     }
@@ -378,10 +440,23 @@ Rectangle {
         saveAltScroll(); navigationMotion.cancel()
         confirmPop.close(); matchPop.close(); detailSerial++
         page = "show"; showFlick.contentY = 0
-        lastDetailAnchor=source; lastDetailIdentity=detailIdentity(detailRoute())
-        var serial=detailSerial
+        var route=detailRoute()
+        lastDetailIdentity=detailIdentity(route)
+        if(source)source.identity=verifiedMotionIdentity(source,route)
+        lastDetailAnchor=source
         detailOpened()
-        Qt.callLater(function(){if(page==="show" && detailSerial===serial)navigationMotion.reveal(showFlick,source,navigationMotion.capture(bandArt,cardArt(bandArt.card),source?source.key:"",true),false)})
+        // Initialize the real title/control layers in this same event turn.
+        // A delayed reveal paints the fully-settled destination for a frame,
+        // then visibly rewinds it; force the affected positioners first.
+        ratingsFlow.forceLayout()
+        bandActions.forceLayout()
+        imdbInfo.forceLayout()
+        bandCol.forceLayout()
+        listCol.forceLayout()
+        if(typeof sideCol.forceLayout==="function")sideCol.forceLayout()
+        var target=navigationMotion.capture(bandArt,cardArt(bandArt.card),source?source.key:"",true)
+        if(target && source && source.identity)target.identity=source.identity
+        navigationMotion.reveal(showFlick,source,target,false,"navigation",bandCol)
         return true
     }
 
@@ -1046,6 +1121,7 @@ Rectangle {
 
     component Poster: Item {
         id: po
+        objectName: "libraryPosterCard"
         property var card
         signal open()
         width: 180; height: art.height + 10 + meta.implicitHeight
@@ -1216,14 +1292,20 @@ Rectangle {
     property real viewH: 0
     Timer { id: viewTick; interval: 120; onTriggered: { hub.viewY = homeFlick.contentY; hub.viewH = homeFlick.height } }
     Connections { target: homeFlick
-        function onContentYChanged() { if (!viewTick.running) viewTick.start() }
+        function onContentYChanged() {
+            if(hub.page==="home" && navigationMotion.active)navigationMotion.cancel()
+            if (!viewTick.running) viewTick.start()
+        }
         function onHeightChanged() { viewTick.restart() } }
     // the same for the show page's episode list
     property real sViewY: 0
     property real sViewH: 0
     Timer { id: sViewTick; interval: 120; onTriggered: { hub.sViewY = showFlick.contentY; hub.sViewH = showFlick.height } }
     Connections { target: showFlick
-        function onContentYChanged() { if (!sViewTick.running) sViewTick.start() }
+        function onContentYChanged() {
+            if(hub.page==="show" && navigationMotion.active)navigationMotion.cancel()
+            if (!sViewTick.running) sViewTick.start()
+        }
         function onHeightChanged() { sViewTick.restart() }
         function onVisibleChanged() { sViewTick.restart() } }
     function inShowView(item) {
@@ -1333,6 +1415,7 @@ Rectangle {
         id: alternateLoader
         transform: Translate { x: (navigationMotion.pageItem === alternateLoader.item) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === alternateLoader.item) ? navigationMotion.offsetY : 0 }
         objectName: "libraryAlternateLayoutLoader"
+        opacity: hub.layoutRevealPending && !hub.motionCovered && hub.motionMode==="full" ? .12 : 1
         active: hub.visible && hub.page === "home" && hub.alternateHome
         visible: active
         x: 0; y: top.height
@@ -1347,14 +1430,23 @@ Rectangle {
             item.motion=Qt.binding(function(){return hub.motionMode})
             item.sidebarCollapsed=Qt.binding(function(){return settings.values.librarySidebarCollapsed===true})
             item.arBadgeFactory=alternateArBadge
-            restoreAltScroll()
+            if(hub.pendingHomeMotion && hub.motionMode==="full") {
+                restoreAltScroll()
+                Qt.callLater(function(){Qt.callLater(hub.revealHomeMotion)})
+            } else if(hub.pendingHomeMotion)hub.revealHomeMotion()
+            else restoreAltScroll()
             Qt.callLater(revealChangedLayout)
         }
     }
     Connections {
         target: alternateLoader.item
         ignoreUnknownSignals: true
-        function onContentYChanged() { if(alternateLoader.active)hub.saveAltScroll() }
+        function onContentYChanged() {
+            if(alternateLoader.active) {
+                if(!hub.restoringLayoutScroll && navigationMotion.active)navigationMotion.cancel()
+                hub.saveAltScroll()
+            }
+        }
         function onRouteRequested(route) { hub.changeLayoutRoute(route,true) }
         function onFilterRequested(filter) { hub.changeLayoutFilter(filter) }
         function onOpenRequested(card,origin) { hub.openLayoutCard(card,origin) }
@@ -1367,6 +1459,7 @@ Rectangle {
         id: homeFlick
         transform: Translate { x: (navigationMotion.pageItem === homeFlick) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === homeFlick) ? navigationMotion.offsetY : 0 }
         objectName: "libraryHomePage"
+        opacity: hub.layoutRevealPending && !hub.motionCovered && hub.motionMode==="full" ? .12 : 1
         visible: hub.page === "home" && hub.classicActive
         x: 0; y: top.height
         width: hub.width / hub.zoom; height: (hub.height - top.height) / hub.zoom
@@ -1459,6 +1552,7 @@ Rectangle {
                 width: parent.width; spacing: 14; bottomPadding: 34
                 Text { text: "Continue watching"; color: hub.text1; font.pixelSize: hub.skHome ? 19 : 18; font.weight: hub.skHome ? Font.Bold : Font.DemiBold }
                 Rectangle {
+                    objectName: "libraryContinueCard"
                     readonly property var c: hub.classicActive ? library.continueItem : ({})
                     width: Math.min(460, parent.width); height: 110; radius: 12; color: cwM.containsMouse ? "#1C1C22" : "#17171C"; border.color: "#24242C"
                     Rectangle {
@@ -1759,7 +1853,8 @@ Rectangle {
         id: showFlick
         transform: Translate { x: (navigationMotion.pageItem === showFlick) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === showFlick) ? navigationMotion.offsetY : 0 }
         objectName: "libraryShowPage"
-        visible: hub.page === "show"
+        visible: hub.page === "show" || (hub.pendingHomeMotion!==null && hub.alternateHome && hub.motionMode==="full")
+        enabled: hub.page === "show"
         x: 0; y: top.height
         width: hub.width / hub.zoom; height: (hub.height - top.height) / hub.zoom
         scale: hub.zoom; transformOrigin: Item.TopLeft
@@ -1861,7 +1956,12 @@ Rectangle {
                 : 28 + Math.max(bandArt.height, bandCol.implicitHeight, nextCard.visible && !stackNext ? nextCard.height : 0)
             width: parent.width
             height: mainBottom + (stackNext ? 20 + nextCard.height : 0) + 28
-            color: Qt.darker(hub.cur.bg || "#222", 1.25)
+            color: "transparent"
+            Rectangle {
+                objectName: "libraryMotionBandBackground"
+                anchors.fill: parent; z: -1
+                color: Qt.darker(hub.cur.bg || "#222", 1.25)
+            }
             Rectangle { anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 1; color: "#1E1E24" }
             Art {
                 id: bandArt
@@ -1877,6 +1977,7 @@ Rectangle {
                 width: band.width - x - (nextCard.visible && !band.stackNext ? 32 + nextCard.width + 28 : 32)
                 spacing: 10
                 Flow {
+                    objectName: "libraryMotionEyebrow"
                     width: parent.width; spacing: 10
                     Text { objectName: "libraryShowKind"; text: (hub.cur.kindLabel || "").toUpperCase(); color: "#BFFFFFFF"; font.pixelSize: 12; font.weight: Font.DemiBold; font.letterSpacing: 1 }
                     Rectangle {

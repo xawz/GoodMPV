@@ -37,14 +37,17 @@ Plan to Watch changes an exact supported title's connected provider list status
 only after you choose it; completed/watched movies and uncertain matches are
 not silently reset. Existing watch history and local files are preserved.
 
-Choose Full, Reduced or Off motion in Settings > Library. Full follows Windows'
+Choose Full, Reduced or Off motion in Settings > Library. Full uses the slower
+Shared element poster-to-detail and first-play entrance; the mini handoff keeps
+its separate faster timing. Full follows Windows'
 reduced-animation preference when system animations are disabled. While a video
 is playing, Back to Library keeps playback in a floating mini-player. Drag its
 picture or title area to position it and drag an edge or corner to resize it;
 hover or focus the mini-player to see its controls and resize affordances;
 the mini-player stays within the window and saves its size and location. Its
 Expand button restores the full player at the same position; Close stops the
-video. The mini-player uses the existing video decoder, not a second player.
+video. Selecting another video while the mini-player is active expands that
+same player into the main view and preserves the previous viewing progress. The mini-player uses the existing video decoder, not a second player.
 The floating video requires the native Windows video target and GPU Qt rendering;
 without them, Back to Library retains the normal stop-and-return behavior.
 

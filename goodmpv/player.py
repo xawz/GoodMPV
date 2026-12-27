@@ -51,7 +51,10 @@ _SUB_LOOK_OPTIONS = frozenset({
 
 class MpvItem(QObject):
     _propChanged = Signal(str, object)
-    _fileLoaded = Signal()
+    _fileLoaded = Signal(object)
+    _fileEnded = Signal(object, int)
+    fileStateChanged = Signal()
+    loadFailed = Signal(str)    # exact local request, not logged
 
     # Separate notify signals, so the clock ticking (every frame) only refreshes the clock,
     # not the track lists, chapter marks and menus.
@@ -98,8 +101,14 @@ class MpvItem(QObject):
         self._alive = True
         self._settings = None
         self._extra = {}
+        self._loadedPath = ""
+        self._pendingSelection = None
+        self._eventEntryId = 0
         self._fileLoaded.connect(self._fitLoadedVideo, Qt.QueuedConnection)
+        self._fileEnded.connect(self._selectionEnded, Qt.QueuedConnection)
+        self.mpv.event_callback("start-file")(self._onStartFile)
         self.mpv.event_callback("file-loaded")(self._onFileLoaded)
+        self.mpv.event_callback("end-file")(self._onEndFile)
         self._volSave = QTimer(self)
         self._volSave.setSingleShot(True)
         self._volSave.setInterval(800)
@@ -285,37 +294,156 @@ class MpvItem(QObject):
             except RuntimeError:  # item already destroyed during shutdown
                 self._alive = False
 
+    @staticmethod
+    def _mediaKey(path):
+        value = str(path or "")
+        if not value or "://" in value:
+            return value
+        return os.path.normcase(os.path.abspath(value))
+
+    def _onStartFile(self, event):
+        # Event callbacks share mpv's ordered event thread. Carry the entry
+        # identity with file-loaded; a delayed callback cannot certify a
+        # different explicit load which happens to be playing by then.
+        try:
+            self._eventEntryId = int(event.data.playlist_entry_id)
+        except Exception:
+            self._eventEntryId = 0
+
     def _onFileLoaded(self, _event):
         if self._alive:
             try:
-                self._fileLoaded.emit()
+                self._fileLoaded.emit(self._eventEntryId)
             except RuntimeError:
                 self._alive = False
 
-    @Slot()
-    def _fitLoadedVideo(self):
-        # New files can have identical display dimensions. Inspect the current
-        # native file on the GUI thread rather than fitting stale mirrored data.
-        if not self._alive:
+    def _onEndFile(self, event):
+        if self._alive:
+            try:
+                self._fileEnded.emit(int(event.data.playlist_entry_id), int(event.data.reason))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+
+    def _entryId(self):
+        try:
+            playlist = self.mpv._get_property("playlist") or []
+            index = int(self.mpv._get_property("playlist-pos"))
+            return int(playlist[index]["id"]) if 0 <= index < len(playlist) else 0
+        except Exception:
+            return 0
+
+    def _finishSelection(self, selected):
+        # The selected file was loaded in isolation. Only now add its queue,
+        # and move earlier items before the currently playing entry without
+        # seeking/restarting it. A broken selected file cannot auto-play a
+        # different episode while waiting for the real file-loaded event.
+        files, start = selected["files"], selected["start"]
+        for i, f in enumerate(files):
+            if i == start:
+                continue
+            try:
+                self.mpv.command("loadfile", f, "append", "-1", self._fileOpts(f))
+                if i < start:
+                    self.mpv.command("playlist-move", str(i + 1), str(i))
+            except Exception:
+                _log("player", "Selected media opened, but its playlist could not be completed")
+                break
+
+    @Slot(object)
+    def _fitLoadedVideo(self, entry):
+        # The queued callback must still be about the native current entry,
+        # including rapid A -> B -> A with different playlist entry ids.
+        if not self._alive or not entry or self._entryId() != entry:
             return
         try:
-            if not self.mpv["path"] or self.mpv["idle-active"]:
+            path = str(self.mpv._get_property("path") or "")
+            if not path or self.mpv._get_property("idle-active"):
                 return
-            w, h = self._displaySize(self.mpv["video-params"])
         except Exception:
             return
+        try:
+            w, h = self._displaySize(self.mpv._get_property("video-params"))
+        except Exception:
+            w, h = 0, 0
+        selected = self._pendingSelection
+        if selected is not None:
+            if selected["entry"] != entry or self._mediaKey(path) != self._mediaKey(selected["path"]):
+                return
+            self._finishSelection(selected)
+            self._pendingSelection = None
+            if self._entryId() != entry:
+                self.fileStateChanged.emit()
+                return
+        self._loadedPath = path
+        self.fileStateChanged.emit()
         if w > 0 and h > 0:
             self.videoFitRequested.emit(w, h)
+
+    @Slot(object, int)
+    def _selectionEnded(self, entry, reason):
+        pending = self._pendingSelection
+        if pending is None or pending["entry"] != entry:
+            return
+        # ERROR (or an unexpected end before file-loaded) for this exact
+        # selected entry. Replacement/stop from a newer request is fenced.
+        if reason in (0, 4):
+            self._pendingSelection = None
+            self._loadedPath = ""
+            self.fileStateChanged.emit()
+            self.loadFailed.emit(pending["path"])
+            self.message.emit("Couldn't open the selected video")
+            self._releaseRendererIfIdle()
+
+    loadingPath = Property(str, lambda self: self._pendingSelection["path"] if self._pendingSelection else "",
+                           notify=fileStateChanged)
+    loadedPath = Property(str, lambda self: self._loadedPath, notify=fileStateChanged)
+
+    @Slot(str, result=bool)
+    def localPathAvailable(self, path):
+        # Library selections are local files. Do not replace an active
+        # player with a known missing file.
+        return bool(path and os.path.isfile(path))
+
+    @staticmethod
+    def _inputPath(value):
+        # QML drag/drop and FileDialog may supply QUrl objects instead of
+        # already serialized strings. Normalize both the selection and load.
+        if isinstance(value, QUrl):
+            return value.toLocalFile() if value.isLocalFile() else value.toString()
+        path = str(value)
+        return QUrl(path).toLocalFile() if path.startswith("file:") else path
+
+    @Slot(list, result=str)
+    def externalFirstPath(self, paths):
+        return self._inputPath(paths[0]) if paths else ""
+
+    @Slot(result="QVariantMap")
+    def progressSnapshot(self):
+        """One authoritative path/entry/clock snapshot at explicit boundaries."""
+        if self._pendingSelection is not None or not self._loadedPath:
+            return {}
+        try:
+            entry = self._entryId()
+            path = str(self.mpv._get_property("path") or "")
+            if not entry or self.mpv._get_property("idle-active") or self._mediaKey(path) != self._mediaKey(self._loadedPath):
+                return {}
+            pos, dur = float(self.mpv._get_property("time-pos")), float(self.mpv._get_property("duration"))
+            if (not math.isfinite(pos) or not math.isfinite(dur) or pos < 0 or dur <= 0
+                    or self._entryId() != entry or self._mediaKey(self.mpv._get_property("path")) != self._mediaKey(path)):
+                return {}
+            return {"path": path, "position": pos, "duration": dur}
+        except Exception:
+            return {}
 
     def _load(self, files, start=0):
         if not self._ready:
             self._pending = list(files)
             self._pendingStart = start
-            return
+            return True
         files = [f for f in files if f]
         if not files:
-            return
-        self._syncDisruption()
+            return False
+        start = max(0, min(start, len(files) - 1))
         if len(files) == 1 and os.path.isfile(files[0]):
             # one file: queue the whole folder so next/previous and auto-next work
             folder, name = os.path.split(os.path.abspath(files[0]))
@@ -327,16 +455,39 @@ class MpvItem(QObject):
             if name in sib:
                 files = [os.path.join(folder, n) for n in sib]
                 start = sib.index(name)
-        if not self._idle() and self._settings is not None and self._settings.get("resume"):
+        target = files[start]
+        self._syncDisruption()
+        if self._settings is not None and self._settings.get("resume") and self.progressSnapshot():
             self.mpv.command("write-watch-later-config")
         self._keepRenderer(True)
-        self.mpv.command("playlist-clear")
-        if not self._idle():
-            self.mpv.command("playlist-remove", "current")
-        for f in files:
-            self.mpv.command("loadfile", f, "append", "-1", self._fileOpts(f))
-        self.mpv.playlist_pos = start
-        self.mpv.pause = False
+        pending = {"path": target, "files": files, "start": start, "entry": 0}
+        self._pendingSelection = pending
+        self.fileStateChanged.emit()
+        try:
+            # Replacing with the exact selected item prevents mpv's idle
+            # append behavior from playing the first, unselected episode.
+            self.mpv.command("loadfile", target, "replace", "-1", self._fileOpts(target))
+            playlist = self.mpv._get_property("playlist") or []
+            pending["entry"] = int(playlist[0]["id"])
+            self.mpv.pause = False
+            return True
+        except Exception:
+            if self._pendingSelection is pending:
+                self._pendingSelection = None
+                self.fileStateChanged.emit()
+                self.loadFailed.emit(target)
+                self.message.emit("Couldn't open the selected video")
+            self._releaseRendererIfIdle()
+            return False
+
+    def _releaseRendererIfIdle(self):
+        # No extra idle notification is guaranteed when a pending first
+        # load is canceled before mpv ever left idle.
+        try:
+            if self._pendingSelection is None and self.mpv._get_property("idle-active"):
+                self._keepRenderer(False)
+        except Exception:
+            pass
 
     def _keepRenderer(self, on):
         """Keep mpv's video renderer only while playing. Back in the library it closes, which hands
@@ -366,6 +517,22 @@ class MpvItem(QObject):
     # -------- mpv -> Qt
     @Slot(str, object)
     def _applyProp(self, name, value):
+        # A delayed old idle notification must not turn off the renderer
+        # under a new explicit load.
+        if name == "idle-active" and value:
+            try:
+                if not self.mpv._get_property("idle-active"):
+                    return
+            except Exception:
+                pass
+        if name == "eof-reached" and value:
+            if self._pendingSelection is not None:
+                return
+            try:
+                if not self.mpv._get_property("eof-reached"):
+                    return
+            except Exception:
+                pass
         prev = self._v.get(name)
         if prev == value and name != "eof-reached":
             return
@@ -401,9 +568,12 @@ class MpvItem(QObject):
             return
         if name == "volume" and value is not None and prev is not None and self._settings is not None:
             self._volSave.start()
-        if name == "idle-active" and value:
+        if name == "idle-active" and value and self._pendingSelection is None:
             self._keepRenderer(False)
-        if name == "eof-reached" and value and not prev:
+            if self._loadedPath:
+                self._loadedPath = ""
+                self.fileStateChanged.emit()
+        if name == "eof-reached" and value and not prev and self._pendingSelection is None:
             last = int(self._g("playlist-pos", 0)) >= int(self._g("playlist-count", 1)) - 1
             if last and self._settings is not None and self._settings.get("endAction") == "Close the player" \
                     and self._settings.get("loop") == "Off":
@@ -526,16 +696,15 @@ class MpvItem(QObject):
 
     @Slot(list)
     def openMany(self, paths):
-        files = [QUrl(p).toLocalFile() if str(p).startswith("file:") else str(p) for p in paths]
+        files = [self._inputPath(p) for p in paths]
         if files:
             self._load(files)
 
-    @Slot(list, int)
+    @Slot(list, int, result=bool)
     def playList(self, paths, start):
-        """Play `paths` as the playlist, starting at index `start` (used by the library)."""
+        """Play the exact selected entry, then restore the ordered queue."""
         files = [str(p) for p in paths]
-        if files:
-            self._load(files, max(0, min(start, len(files) - 1)))
+        return self._load(files, max(0, min(start, len(files) - 1))) if files else False
 
     @Slot(result="QVariantList")
     def playlistPaths(self):
@@ -549,11 +718,20 @@ class MpvItem(QObject):
     def stop(self):
         """Back to the library: remember the position, then unload."""
         self._syncDisruption()
-        if self._idle():
-            return
-        if self._settings is not None and self._settings.get("resume"):
+        pending = self._pendingSelection is not None
+        if self._settings is not None and self._settings.get("resume") and self.progressSnapshot():
             self.mpv.command("write-watch-later-config")
-        self.mpv.command("stop")
+        self._pendingSelection = None
+        if self._loadedPath or pending:
+            self._loadedPath = ""
+            self.fileStateChanged.emit()
+        try:
+            native_idle = bool(self.mpv._get_property("idle-active"))
+        except Exception:
+            native_idle = self._idle()
+        if pending or not native_idle:
+            self.mpv.command("stop")
+        self._releaseRendererIfIdle()
 
     @Slot()
     def removeCurrent(self):
@@ -939,7 +1117,7 @@ class MpvItem(QObject):
         try:
             if self._settings is not None:
                 self._saveVolume()
-                if self._settings.get("resume") and not self._idle():
+                if self._settings.get("resume") and self.progressSnapshot():
                     self.mpv.command("write-watch-later-config")
         except Exception:
             pass

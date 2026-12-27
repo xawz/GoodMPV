@@ -47,6 +47,8 @@ ApplicationWindow {
     property bool stageFirstOpen: false
     property bool stageBatch: false
     property real stageProgress: 1
+    property real stageTime: 1
+    property bool openingHasArtwork: false
     property rect stageFrom: Qt.rect(0,0,1,1)
     property real stageFromRadius: 0
     property real stageChrome: 1
@@ -66,10 +68,12 @@ ApplicationWindow {
     readonly property real stageCorner: stageAnimating && chosenMotion === "full"
                                        ? Math.max(0,stageFromRadius+((miniMode?12:0)-stageFromRadius)*stageProgress)
                                        : (miniMode?12:0)
-    readonly property bool hubShown: wantHub && (video.idle || miniMode || stageAnimating || stageOpening)
+    readonly property bool hubShown: wantHub && (video.idle || (!video.loadedPath && !video.loadingPath) ||
+                                              miniMode || stageAnimating || stageOpening)
     readonly property bool stageMaskActive: nativeMiniAvailable && hubShown && (miniMode || stageAnimating || stageOpening)
-    readonly property bool openingReady: stageOpening && !video.idle &&
-                                        (openingPath === "" || sameMedia(video.path,openingPath))
+    readonly property bool openingReady: stageOpening && !video.idle && !video.loadingPath &&
+                                        !!video.loadedPath && sameMedia(video.path,video.loadedPath) &&
+                                        (openingPath === "" || sameMedia(video.loadedPath,openingPath))
     onStageRectChanged: if (!stageBatch) applyVideoRegion()
     onNativeMiniAvailableChanged: {
         if (!nativeMiniAvailable && (miniMode || stageAnimating || stageOpening)) resetPresentation()
@@ -90,8 +94,10 @@ ApplicationWindow {
         }
     }
     onNowPlayingChanged: {
-        if (nowPlaying) playedSinceLibrary = true
-        else if (!stageOpening) {
+        if (nowPlaying) {
+            playedSinceLibrary = true
+            if (!stageOpening) revealFullChrome()
+        } else if (!stageOpening) {
             if (miniMode || stageAnimating) resetPresentation()
             refreshIdleLibrary(); Qt.callLater(maybeReviewUnresolved)
         }
@@ -312,8 +318,8 @@ ApplicationWindow {
         if (settingsOpen) { settingsOpen = false; keys.forceActiveFocus(); return }
         if (openMenu !== "") { openMenu = ""; return }
         var s = fwdStack.slice()
-        if (!video.idle && (!hubShown || (stageAnimating && !miniMode))) {
-            s.push({ kind: "player", path: video.path, list: video.playlistPaths() })
+        if ((!video.idle || !!video.loadingPath) && (!hubShown || ((stageAnimating || stageOpening) && !miniMode))) {
+            s.push({ kind: "player", path: video.loadingPath || video.loadedPath || video.path, list: video.playlistPaths() })
             backToLibrary(false)
         } else if (!wantHub) {                    // the "open a file" screen
             wantHub = true; return
@@ -368,7 +374,15 @@ ApplicationWindow {
         if (!videoOn && playbackCloseDialog.opened) playbackCloseDialog.close()
     }
 
-    function sameMedia(a,b) { return String(a||"").replace(/\\/g,"/") === String(b||"").replace(/\\/g,"/") }
+    function sameMedia(a,b) {
+        var x=String(a||"").replace(/\\/g,"/"), y=String(b||"").replace(/\\/g,"/")
+        // Precise Windows file identity is insensitive to path case; stream
+        // URLs are not. No title or basename comparisons.
+        if (Qt.platform.os === "windows" && x.indexOf("://")<0 && y.indexOf("://")<0) {
+            x=x.toLowerCase(); y=y.toLowerCase()
+        }
+        return x===y
+    }
     function applyVideoRegion() {
         if (!host.videoRegionAvailable) return
         var r=stageRect
@@ -387,11 +401,11 @@ ApplicationWindow {
         }
     }
     function clearOpening() {
-        stageOpening=false; openingPath=""; openingArt=""; openingDeadline.stop()
+        stageOpening=false; openingHasArtwork=false; openingPath=""; openingArt=""; openingDeadline.stop()
     }
     function resetPresentation() {
-        stageBatch=true; stageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
-        miniMode=false; stageAnimating=false; stageFirstOpen=false; stageProgress=1; stageChrome=1
+        stageBatch=true; stageMotion.stop(); firstStageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
+        miniMode=false; stageAnimating=false; stageFirstOpen=false; stageProgress=1; stageTime=1; stageChrome=1
         clearOpening(); pendingStartFullscreen=false; pendingVideoFit=null
         stageBatch=false; applyVideoRegion()
     }
@@ -408,14 +422,22 @@ ApplicationWindow {
                  cfg.winSize === "Fit the video" && !fullscreen && !host.maximized) win.fitVideo(f[0],f[1]) })
         }
     }
+    function revealFullChrome() {
+        if (stageAnimating || miniMode || video.idle || stageChrome>=.999 || chromeArrival.running) return
+        uiShown=true; poke()
+        if (chosenMotion==="full") chromeArrival.restart(); else stageChrome=1
+    }
     function completeOpening() {
         clearOpening()
+        // A slow decoder can settle after geometry. Reveal controls then,
+        // rather than leaving stageChrome at zero after a late ready frame.
+        revealFullChrome()
         afterPresentation()
     }
     function finishPresentation() {
         if (!stageAnimating) return
-        stageBatch=true; stageMotion.stop(); reducedStageMotion.stop()
-        stageProgress=1; stageAnimating=false; stageFirstOpen=false
+        stageBatch=true; stageMotion.stop(); firstStageMotion.stop(); reducedStageMotion.stop()
+        stageProgress=1; stageTime=1; stageAnimating=false; stageFirstOpen=false
         stageBatch=false; applyVideoRegion()
         if (!miniMode && !video.idle) {
             uiShown=true; poke()
@@ -424,7 +446,7 @@ ApplicationWindow {
         if (openingReady) completeOpening()
         else afterPresentation()
     }
-    function beginPresentation(toMini, origin, art, first, path) {
+    function beginPresentation(toMini, origin, art, first, path, waitForFile) {
         if (!nativeMiniAvailable) return false
         var from, radius=stageCorner
         if (first) {
@@ -433,74 +455,131 @@ ApplicationWindow {
             else { from=Qt.rect(width*.14,height*.14,width*.72,height*.72); radius=20 }
         } else from=stageRect
         stageBatch=true
-        stageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
+        stageMotion.stop(); firstStageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
         openMenu=""; hideTimer.stop(); overBar=false; uiShown=true; zHeld=false
         stageFrom=from; stageFromRadius=radius; miniMode=toMini; stageFirstOpen=first
-        stageAnimating=chosenMotion!=="off"; stageProgress=stageAnimating?0:1
+        stageAnimating=chosenMotion!=="off"; stageProgress=stageAnimating?0:1; stageTime=stageAnimating?0:1
         stageChrome=toMini||chosenMotion!=="full"?1:0
-        if (first && stageAnimating) {
-            openingPath=String(path||""); openingArt=art||""; stageOpening=true; openingDeadline.restart()
+        if ((first && stageAnimating) || waitForFile) {
+            openingPath=String(path||""); openingArt=first&&stageAnimating?(art||""):""
+            openingHasArtwork=first&&stageAnimating; stageOpening=true; openingDeadline.restart()
         } else { clearOpening() }
         if (toMini) { pendingStartFullscreen=false; pendingVideoFit=null }
         stageBatch=false; applyVideoRegion()
         if (stageAnimating) {
-            if (chosenMotion==="full") stageMotion.start()
-            else reducedStageMotion.start()
+            if (chosenMotion==="full") {
+                if (first) firstStageMotion.start(); else stageMotion.start()
+            } else reducedStageMotion.start()
         } else { stageChrome=1; if (!toMini) { poke(); afterPresentation() } }
         return true
     }
+    function miniHandoffActive() {
+        return nativeMiniAvailable && (miniMode || (stageAnimating && !stageFirstOpen)) &&
+               (!video.idle || !!video.loadingPath || stageOpening)
+    }
     function playFrom(path, list, origin, art) {
         if (!path) return
-        if (!video.idle && sameMedia(video.path,path)) { if (miniMode || stageAnimating) expandMini(); keys.forceActiveFocus(); return }
+        // Pending exact load wins over any old mirrored path. Selecting that
+        // same request again doesn't restart; selecting another replaces it.
+        if (video.loadingPath && sameMedia(video.loadingPath,path)) {
+            if (miniMode) expandMini()
+            keys.forceActiveFocus(); return
+        }
+        if (!video.loadingPath && video.loadedPath && sameMedia(video.loadedPath,path)) {
+            if (miniMode || stageAnimating) expandMini()
+            keys.forceActiveFocus(); return
+        }
+        if (!video.localPathAvailable(path)) { toast("Couldn't open the selected video"); return }
         if (!navigating) fwdStack=[]
         var i = list.indexOf(path)
         if (i < 0) { list = [path]; i = 0 }
-        if (hubShown && nativeMiniAvailable) {
+        saveProgress(true); library.saveHistory()
+        var handoff=miniHandoffActive()
+        pendingVideoFit=null
+        if (handoff || (hubShown && nativeMiniAvailable)) {
             wantHub=true
-            beginPresentation(false,origin,art,true,path)
+            // Keep the one real native stage at its current mini rectangle.
+            // Unlike an idle first start, no unrelated poster takes its place.
+            beginPresentation(false,origin,art,!handoff,path,true)
         } else resetPresentation()
         video.playList(list, i)
         keys.forceActiveFocus()
     }
     function openExternal(files) {
         if (!files || files.length===0) return
-        if (hubShown && nativeMiniAvailable) beginPresentation(false,null,"",true,"")
+        var path=video.externalFirstPath(files)
+        if (files.length===1 && path &&
+            (video.loadingPath ? sameMedia(video.loadingPath,path) :
+                                 (!!video.loadedPath && sameMedia(video.loadedPath,path)))) {
+            if (miniMode || stageAnimating) expandMini()
+            keys.forceActiveFocus(); return
+        }
+        saveProgress(true); library.saveHistory()
+        var handoff=miniHandoffActive()
+        pendingVideoFit=null
+        if (handoff || (hubShown && nativeMiniAvailable))
+            beginPresentation(false,null,"",!handoff,path,true)
         else resetPresentation()
         video.openMany(files); keys.forceActiveFocus()
     }
-    function saveProgress() { if (!video.idle && video.duration > 0) library.progress(video.path, video.position, video.duration) }
+    function saveProgress(finalBoundary) {
+        var snapshot=video.progressSnapshot()
+        if (!snapshot.path || !(snapshot.duration > 0)) return
+        library.progress(snapshot.path,snapshot.position,snapshot.duration)
+        // The boundary snapshot is the final save for the old file; don't
+        // overwrite it again with a later stale mirrored path or clock.
+        if (sameMedia(snapshot.path,video.lastPath)) {
+            video.lastPos=snapshot.position; video.lastDur=snapshot.duration
+            video.savedAtBoundary=finalBoundary===true
+        }
+    }
     function stopPlaybackAndLibrary() {
-        saveProgress(); library.saveHistory(); openMenu=""; wantHub=true
+        saveProgress(true); library.saveHistory(); openMenu=""; wantHub=true
         fwdStack=fwdStack.filter(function(e){return e.kind!=="player"})
         resetPresentation(); video.stop()
     }
     function backToLibrary(remember) {
         saveProgress(); library.saveHistory(); openMenu=""; wantHub=true
-        if (video.idle) return
+        if (video.idle && !video.loadingPath) return
         if (!nativeMiniAvailable) { stopPlaybackAndLibrary(); return }
-        if (miniMode && !stageOpening) return
+        if (miniMode) return
         if (remember!==false) {
             var s=fwdStack.slice()
-            if (!s.length || s[s.length-1].kind!=="player" || !sameMedia(s[s.length-1].path,video.path))
-                s.push({kind:"player",path:video.path,list:video.playlistPaths()})
+            var current=video.loadingPath||video.loadedPath||video.path
+            if (!s.length || s[s.length-1].kind!=="player" || !sameMedia(s[s.length-1].path,current))
+                s.push({kind:"player",path:current,list:video.playlistPaths()})
             fwdStack=s
         }
         if (fullscreen) host.leaveFullscreenForLibrary()
-        beginPresentation(true,null,"",false,"")
+        beginPresentation(true,null,"",false,video.loadingPath,!!video.loadingPath)
         keys.forceActiveFocus()
     }
     function expandMini() {
-        if (video.idle || (!miniMode && !stageAnimating)) return
+        if ((video.idle && !video.loadingPath) || (!miniMode && !stageAnimating)) return
         if (!miniMode && stageAnimating) return
-        beginPresentation(false,null,"",false,"")
+        beginPresentation(false,null,"",false,video.loadingPath,!!video.loadingPath)
         keys.forceActiveFocus()
     }
     function closeMini() { stopPlaybackAndLibrary(); keys.forceActiveFocus() }
 
     SequentialAnimation {
         id: stageMotion
-        NumberAnimation { target: win; property: "stageProgress"; to: 1.01; duration: win.stageFirstOpen ? 445 : 365; easing.type: Easing.InOutCubic }
+        NumberAnimation { target: win; property: "stageProgress"; to: 1.01; duration: 365; easing.type: Easing.InOutCubic }
         NumberAnimation { target: win; property: "stageProgress"; to: 1; duration: 75; easing.type: Easing.OutCubic }
+        onFinished: win.finishPresentation()
+    }
+    // Shared Element at 0.8x: V6's 580ms entrance / .8 = 725ms.
+    // The separate clock is linear so artwork fades at the chosen time,
+    // independently of the spring/eased native geometry. Mini stays 440ms.
+    ParallelAnimation {
+        id: firstStageMotion
+        SequentialAnimation {
+            NumberAnimation { target: win; property: "stageProgress"; to: 1.01; duration: 602
+                easing.type: Easing.BezierSpline; easing.bezierCurve: [0.28,0.13,0.2,1,1,1] }
+            NumberAnimation { target: win; property: "stageProgress"; to: 1; duration: 123
+                easing.type: Easing.BezierSpline; easing.bezierCurve: [0.25,0.75,0.36,1,1,1] }
+        }
+        NumberAnimation { target: win; property: "stageTime"; from: 0; to: 1; duration: 725; easing.type: Easing.Linear }
         onFinished: win.finishPresentation()
     }
     NumberAnimation {
@@ -515,7 +594,7 @@ ApplicationWindow {
         id: openingDeadline; interval: 5500
         onTriggered: {
             if (!win.stageOpening) return
-            win.clearOpening(); win.afterPresentation(); win.refreshIdleLibrary()
+            win.clearOpening(); win.revealFullChrome(); win.afterPresentation(); win.refreshIdleLibrary()
         }
     }
     // Only the playback title-bar X asks. Library exit, the OS close event,
@@ -540,7 +619,7 @@ ApplicationWindow {
     function deleteCurrent(mode) {
         var p = video.path, t = video.title
         openMenu = ""
-        saveProgress(); library.saveHistory()
+        saveProgress(true); library.saveHistory()
         if (mode === "next") video.removeCurrent()      // mpv moves on (or stops) and lets go of the file
         else { if (mode === "library") wantHub = true; video.stop() }
         pendingDelete.paths = [p]; pendingDelete.label = t; pendingDelete.tries = 0; pendingDelete.closeAfter = mode === "close"
@@ -594,13 +673,24 @@ ApplicationWindow {
         property string lastPath: ""
         property real lastPos: 0
         property real lastDur: 0
-        onPositionChanged: if (path === lastPath && duration > 0 && position > 0) { lastPos = position; lastDur = duration }
-        onPathChanged: {
-            // fires on any state change: act only when the file really changed
-            if (path === lastPath) return
-            if (lastPath !== "") { library.progress(lastPath, lastPos, lastDur); library.saveHistory() }
-            lastPath = path; lastPos = 0; lastDur = 0
-            tracker.watch(path)
+        property bool savedAtBoundary: false
+        onPositionChanged: if (!loadingPath && win.sameMedia(path,lastPath) && win.sameMedia(loadedPath,lastPath) &&
+                               duration > 0 && position > 0) {
+            lastPos = position; lastDur = duration; savedAtBoundary = false
+        }
+        onFileStateChanged: {
+            // Native file-loaded carries the exact playlist entry id. Old
+            // queued path/duration notifications never identify a new show.
+            if (loadingPath || win.sameMedia(loadedPath,lastPath)) return
+            if (lastPath !== "" && !savedAtBoundary) { library.progress(lastPath,lastPos,lastDur); library.saveHistory() }
+            lastPath = loadedPath; lastPos = 0; lastDur = 0; savedAtBoundary=false
+            tracker.watch(loadedPath)
+        }
+        onLoadFailed: failedPath => {
+            if ((win.stageOpening && (win.openingPath === "" || win.sameMedia(win.openingPath,failedPath))) ||
+                    (idle && !loadingPath)) {
+                win.resetPresentation(); win.wantHub=true; win.refreshIdleLibrary()
+            }
         }
         property bool wasIdle: true
         onIdleChanged: {
@@ -646,7 +736,7 @@ ApplicationWindow {
     Connections {
         target: host
         function onClosing() {
-            win.saveProgress()
+            win.saveProgress(true)
             win.st.set("lastScreen", host.currentScreen())
             if (!host.fullscreen && !host.maximized) { win.st.set("winW", host.width); win.st.set("winH", host.height); win.st.set("winX", host.x); win.st.set("winY", host.y) }
         }
@@ -869,9 +959,10 @@ ApplicationWindow {
         x: win.stageRect.x; y: win.stageRect.y; width: win.stageRect.width; height: win.stageRect.height
         radius: win.stageCorner
         color: "#0B0C10"
-        opacity: win.stageOpening ? (win.openingReady ?
-                    Math.max(0,1-Math.max(0,win.stageProgress-.42)/.52) : 1) : 0
-        visible: win.stageOpening && opacity>0
+        readonly property real fadeTime: win.chosenMotion==="full" ? win.stageTime : win.stageProgress
+        opacity: win.stageOpening && win.openingHasArtwork ? (win.openingReady ?
+                    Math.max(0,1-Math.max(0,fadeTime-.30)/.58) : 1) : 0
+        visible: win.stageOpening && win.openingHasArtwork && opacity>0
         clip: true
         Image { anchors.fill: parent; source: win.openingArt; fillMode: Image.PreserveAspectCrop; asynchronous: true; cache: true }
     }
