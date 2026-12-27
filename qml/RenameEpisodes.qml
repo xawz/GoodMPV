@@ -29,6 +29,10 @@ Popup {
     property string searchKind: "all"
     property bool searchStarted: false
     property int filePage: 0
+    property int groupPage: 0
+    property int ignoredPage: 0
+    property var ignoredTarget: ({})
+    property bool noticeSuccess: false
     property int draftPage: 0
     property int previewPage: 0
     readonly property int pageSize: 40
@@ -39,6 +43,20 @@ Popup {
     readonly property bool canApply: !busy && !scanning && token !== "" && (preview.errors || []).length === 0 &&
                                      (preview.videos || 0) > 0 && (preview.rows || []).length > 0
     readonly property var unresolved: controller && typeof controller.unresolvedVideos !== "undefined" ? controller.unresolvedVideos : []
+    readonly property var ignored: controller && typeof controller.ignoredVideos !== "undefined" ? controller.ignoredVideos : []
+    readonly property var displayedGroups: {
+        var q = fileFilter.text.trim().toLowerCase()
+        if (!q) return choices
+        return choices.filter(g => {
+            if ((String(g.label || "") + " " + String(g.folder || "")).toLowerCase().indexOf(q) >= 0) return true
+            var files = g.files || []
+            return files.some(r => rowName(r).toLowerCase().indexOf(q) >= 0)
+        })
+    }
+    readonly property var displayedIgnored: {
+        var q = ignoredFilter.text.trim().toLowerCase()
+        return ignored.filter(r => !q || (rowName(r) + " " + String(r.folder || "")).toLowerCase().indexOf(q) >= 0)
+    }
     readonly property var displayedFiles: {
         var seen = {}, rows = [], all = []
         for (var j=0; j<unresolved.length; ++j) all.push(unresolved[j])
@@ -86,10 +104,10 @@ Popup {
             try { var files = controller.renameFiles(manualFolder); manualFiles = files && files.length !== undefined ? files : [] }
             catch(e) { manualFiles = [] }
         }
-        filePage = 0
+        filePage = 0; groupPage = 0; ignoredPage = 0
     }
     function setStage(next) {
-        stage = next; body.contentY = 0; notice = ""
+        stage = next; body.contentY = 0; notice = ""; noticeSuccess = false
         if (next === "identify") Qt.callLater(() => { if (dlg.opened && dlg.stage === "identify") queryEntry.forceActiveFocus() })
     }
     function showChoices(folders, firstReview) {
@@ -98,7 +116,8 @@ Popup {
         selectedRows = []; selectedGroup = ({}); selectedChoice = ({})
         choices = folders || (controller ? controller.renameCandidates : []) || []
         manualFiles = []; manualFolder = ""; outcome = ({}); initialReview = firstReview === true
-        queryEntry.text = ""; fileFilter.text = ""; filePage = 0; setStage("choose"); open()
+        ignoredTarget = ({}); ignoredFilter.text = ""
+        queryEntry.text = ""; fileFilter.text = ""; filePage = 0; groupPage = 0; ignoredPage = 0; setStage("choose"); open()
     }
     function browseFolder(folder) {
         if (busy || scanning || !folder) return
@@ -122,6 +141,38 @@ Popup {
             notice = info && info.error ? String(info.error) : "This group is unavailable. Rescan or choose an individual file."; return
         }
         selectFiles(info.files, info)
+    }
+    function startIgnore(row) {
+        if (busy || scanning || !eligible(row) || !controller || typeof controller.ignoreRenameFile !== "function") return
+        if (catalog) catalog.cancel()
+        ignoredTarget = row
+        setStage("ignore")
+    }
+    function startRestore(row) {
+        if (busy || scanning || !row || !row.path || !row.stamp || !controller || typeof controller.unignoreRenameFile !== "function") return
+        ignoredTarget = row
+        setStage("restore")
+    }
+    function changeIgnored(restore) {
+        if (busy || scanning || stage !== (restore ? "restore" : "ignore") || !ignoredTarget.path || !ignoredTarget.stamp) return
+        busy = true; var result; var path = String(ignoredTarget.path), stamp = ignoredTarget.stamp
+        try { result = restore ? controller.unignoreRenameFile(path, stamp) : controller.ignoreRenameFile(path, stamp) }
+        catch(e) { result = {ok:false,error:restore ? "Could not restore this file to the Library." : "Could not ignore this file."} }
+        finally { busy = false }
+        if (!result || result.ok !== true) {
+            noticeSuccess = false; notice = String(result && result.error || "The change did not complete. Rescan or try again."); return
+        }
+        if (!restore) {
+            var next = drafts.filter(d => String(d.path).toLowerCase() !== path.toLowerCase())
+            if (next.length !== drafts.length) { clearPreview(); drafts = next; draftPage = 0 }
+        }
+        selectedRows = []; selectedGroup = ({}); selectedChoice = ({}); ignoredTarget = ({})
+        refreshChoices(); operationAttempted(); setStage(restore ? "ignored" : "choose")
+        noticeSuccess = true; notice = restore ? "Ignore preference removed." : "File ignored. The original file is unchanged."
+    }
+    function viewIgnored() {
+        if (busy || scanning) return
+        ignoredTarget = ({}); ignoredFilter.text = ""; ignoredPage = 0; setStage("ignored")
     }
     function runSearch() {
         if (stage !== "identify" || !catalog || queryEntry.text.trim().length < 2) return
@@ -203,12 +254,13 @@ Popup {
     Connections {
         target: dlg.controller; ignoreUnknownSignals: true
         function onScanningChanged() { if (dlg.opened && !dlg.scanning) dlg.refreshChoices() }
-        function onChanged() { if (dlg.opened && !dlg.scanning && dlg.stage === "choose") dlg.choices = dlg.controller.renameCandidates || [] }
+        function onChanged() { if (dlg.opened && !dlg.scanning && (dlg.stage === "choose" || dlg.stage === "ignored")) dlg.choices = dlg.controller.renameCandidates || [] }
+        function onRenameIgnoreChanged() { if (dlg.opened && !dlg.busy && !dlg.scanning) dlg.refreshChoices() }
     }
     onClosed: {
         clearDrafts(); if (catalog) catalog.cancel()
         stage = "choose"; choices = []; manualFiles = []; manualFolder = ""
-        selectedRows = []; selectedGroup = ({}); selectedChoice = ({}); outcome = ({}); notice = ""
+        selectedRows = []; selectedGroup = ({}); selectedChoice = ({}); ignoredTarget = ({}); outcome = ({}); notice = ""; noticeSuccess = false
     }
 
     component DialogButton: Button {
@@ -256,51 +308,64 @@ Popup {
                     visible: dlg.stage === "choose"; width: parent.width; spacing: 10
                     BodyText { color: "#F2F2F4"; text: dlg.initialReview ? "GoodMPV found videos it couldn't identify on the first scan. Select the correct Simkl titles, then review the proposed names. Nothing changes until you confirm." : "Identify unresolved videos with exact Simkl titles, or inspect a specific folder. Review proposed filenames before confirming changes." }
                     BodyText { visible: dlg.scanning; text: "Scanning the Library. The list will refresh when the scan finishes."; color: "#FFD19A" }
-                    RowLayout {
+                    Flow {
                         width: parent.width; spacing: 8
                         DialogButton { objectName: "libraryRenameRescan"; text: "Rescan library"; enabled: !dlg.busy && !dlg.scanning && !dlg.drafts.length && dlg.libraryRoot !== ""; onClicked: dlg.controller.rescan() }
                         DialogButton { objectName: "libraryRenameFolderButton"; text: "Choose folder…"; enabled: !dlg.busy && !dlg.scanning && dlg.libraryRoot !== ""; onClicked: { folderPicker.currentFolder = dlg.folderUrl(dlg.libraryRoot); folderPicker.open() } }
-                        Item { Layout.fillWidth: true }
+                        DialogButton { objectName: "libraryRenameIgnoredFiles"; text: "Ignored (" + dlg.ignored.length + ")"; enabled: !dlg.busy && !dlg.scanning && dlg.libraryRoot !== ""; onClicked: dlg.viewIgnored() }
                         DialogButton { objectName: "libraryRenameClearDrafts"; visible: dlg.drafts.length > 0; text: "Clear selections"; onClicked: dlg.clearDrafts() }
                     }
-                    Heading { text: "Unidentified files (" + dlg.unresolved.length + ")" }
                     BodyText { visible: dlg.manualFolder !== ""; text: "Also reviewing: " + dlg.manualFolder; font.pixelSize: 12 }
-                    Field { id: fileFilter; objectName: "libraryRenameFileFilter"; visible: dlg.unresolved.length + dlg.manualFiles.length > 0; width: parent.width; placeholderText: "Filter filenames or folders"; onTextChanged: dlg.filePage = 0 }
-                    BodyText { visible: dlg.displayedFiles.length === 0; text: dlg.scanning ? "Waiting for the scan…" : fileFilter.text !== "" ? "No files match the filter." : "No unidentified files are listed. Choose a folder to review videos manually." }
+                    Field { id: fileFilter; objectName: "libraryRenameFileFilter"; visible: dlg.choices.length + dlg.unresolved.length + dlg.manualFiles.length > 0; width: parent.width; placeholderText: "Filter filenames or folders"; onTextChanged: { dlg.filePage = 0; dlg.groupPage = 0 } }
+                    Heading { visible: dlg.displayedGroups.length > 0; text: "Numbered groups (" + dlg.displayedGroups.length + ")" }
+                    BodyText { visible: dlg.displayedGroups.length > 0; text: "Select one Simkl title and confirm the season for a group. Existing episode numbers will be preserved. Each card selects the full group." }
+                    PageNav { page: dlg.groupPage; count: dlg.displayedGroups.length; onSwitchPage: v => dlg.groupPage = v }
+                    Column {
+                        objectName: "libraryRenameCandidates"; width: parent.width; spacing: 6
+                        Repeater {
+                            model: dlg.stage === "choose" ? dlg.displayedGroups.slice(dlg.groupPage*dlg.pageSize,(dlg.groupPage+1)*dlg.pageSize) : []
+                            delegate: Button {
+                                id: groupBtn; required property var modelData; required property int index
+                                objectName: "libraryRenameCandidate-" + (dlg.groupPage*dlg.pageSize+index); enabled: !dlg.scanning; width: parent.width; padding: 10
+                                background: Rectangle { radius: 8; color: groupBtn.hovered ? "#303039" : "#25252D"; border.color: "#393943" }
+                                contentItem: Column { spacing: 3; Heading { text: String(groupBtn.modelData.label || "Folder") + " · " + Number(groupBtn.modelData.count || 0) + " numbered videos"; font.pixelSize: 13 } BodyText { text: String(groupBtn.modelData.folder || ""); font.pixelSize: 11 } }
+                                onClicked: dlg.choose(modelData)
+                            }
+                        }
+                    }
+                    Heading { text: "Unidentified files (" + dlg.unresolved.length + ")" }
+                    BodyText { visible: dlg.displayedFiles.length > 0; text: "Use an individual file's Ignore button for videos that do not belong in your Library. This never deletes the file." }
+                    BodyText { visible: dlg.displayedFiles.length === 0; text: dlg.scanning ? "Waiting for the scan." : fileFilter.text !== "" ? "No files match the filter." : "No unidentified files are listed. Choose a folder to review videos manually." }
                     PageNav { page: dlg.filePage; count: dlg.displayedFiles.length; onSwitchPage: v => dlg.filePage = v }
                     Column {
                         objectName: "libraryRenameUnresolved"; width: parent.width; spacing: 6
                         Repeater {
                             model: dlg.stage === "choose" ? dlg.displayedFiles.slice(dlg.filePage*dlg.pageSize,(dlg.filePage+1)*dlg.pageSize) : []
-                            delegate: Button {
-                                id: fileBtn
+                            delegate: RowLayout {
+                                id: fileRow
                                 required property var modelData; required property int index
-                                readonly property var draft: dlg.inDraft(String(modelData.path))
-                                objectName: "libraryRenameFile-" + (dlg.filePage*dlg.pageSize+index)
-                                width: parent.width; padding: 10; enabled: !dlg.scanning && dlg.eligible(modelData)
-                                background: Rectangle { radius: 8; color: fileBtn.hovered ? "#303039" : "#24242B"; border.color: fileBtn.draft ? "#536B54" : "#373740" }
-                                contentItem: Column {
-                                    spacing: 3
-                                    Heading { text: dlg.rowName(fileBtn.modelData); font.pixelSize: 13; color: fileBtn.enabled ? "#F2F2F4" : "#92929C" }
-                                    BodyText { text: String(fileBtn.modelData.folder || ""); font.pixelSize: 11 }
-                                    BodyText { visible: !!fileBtn.draft || !!fileBtn.modelData.reason || !fileBtn.enabled; color: fileBtn.draft ? "#91DDA7" : "#B9B9C5"; font.pixelSize: 12; text: fileBtn.draft ? "Selected: " + dlg.chosenLabel(fileBtn.draft) + " · " + dlg.kindLabel(fileBtn.draft.kind) + (fileBtn.draft.kind !== "movies" ? " · S" + fileBtn.draft.season + " E" + fileBtn.draft.episode : "") : !fileBtn.enabled ? "Unavailable for rename" : String(fileBtn.modelData.reason || "") }
+                                width: parent.width; spacing: 8
+                                Button {
+                                    id: fileBtn
+                                    readonly property var modelData: fileRow.modelData
+                                    readonly property int index: fileRow.index
+                                    readonly property var draft: dlg.inDraft(String(modelData.path))
+                                    objectName: "libraryRenameFile-" + (dlg.filePage*dlg.pageSize+index)
+                                    Layout.fillWidth: true; padding: 10; enabled: !dlg.scanning && !dlg.busy && dlg.eligible(modelData)
+                                    background: Rectangle { radius: 8; color: fileBtn.hovered ? "#303039" : "#24242B"; border.color: fileBtn.draft ? "#536B54" : "#373740" }
+                                    contentItem: Column {
+                                        spacing: 3
+                                        Heading { text: dlg.rowName(fileBtn.modelData); font.pixelSize: 13; color: fileBtn.enabled ? "#F2F2F4" : "#92929C" }
+                                        BodyText { text: String(fileBtn.modelData.folder || ""); font.pixelSize: 11 }
+                                        BodyText { visible: !!fileBtn.draft || !!fileBtn.modelData.reason || !fileBtn.enabled; color: fileBtn.draft ? "#91DDA7" : "#B9B9C5"; font.pixelSize: 12; text: fileBtn.draft ? "Selected: " + dlg.chosenLabel(fileBtn.draft) + " · " + dlg.kindLabel(fileBtn.draft.kind) + (fileBtn.draft.kind !== "movies" ? " · S" + fileBtn.draft.season + " E" + fileBtn.draft.episode : "") : !fileBtn.enabled ? "Unavailable for rename" : String(fileBtn.modelData.reason || "") }
+                                    }
+                                    onClicked: dlg.selectFiles([modelData], ({}))
                                 }
-                                onClicked: dlg.selectFiles([modelData], ({}))
-                            }
-                        }
-                    }
-                    Heading { visible: dlg.choices.length > 0; text: "Numbered groups" }
-                    BodyText { visible: dlg.choices.length > 0; text: "Select one Simkl title and confirm the season for a group. Existing episode numbers will be preserved." }
-                    Column {
-                        objectName: "libraryRenameCandidates"; width: parent.width; spacing: 6
-                        Repeater {
-                            model: dlg.stage === "choose" ? dlg.choices : []
-                            delegate: Button {
-                                id: groupBtn; required property var modelData; required property int index
-                                objectName: "libraryRenameCandidate-" + index; enabled: !dlg.scanning; width: parent.width; padding: 10
-                                background: Rectangle { radius: 8; color: groupBtn.hovered ? "#303039" : "#25252D"; border.color: "#393943" }
-                                contentItem: Column { spacing: 3; Heading { text: String(groupBtn.modelData.label || "Folder") + " · " + Number(groupBtn.modelData.count || 0) + " numbered videos"; font.pixelSize: 13 } BodyText { text: String(groupBtn.modelData.folder || ""); font.pixelSize: 11 } }
-                                onClicked: dlg.choose(modelData)
+                                DialogButton {
+                                    objectName: "libraryRenameIgnoreFile-" + (dlg.filePage*dlg.pageSize+fileRow.index)
+                                    text: "Ignore"; enabled: !dlg.scanning && !dlg.busy && dlg.eligible(fileRow.modelData) && typeof dlg.controller.ignoreRenameFile === "function"
+                                    onClicked: dlg.startIgnore(fileRow.modelData)
+                                }
                             }
                         }
                     }
@@ -317,6 +382,52 @@ Popup {
                             }
                         }
                     }
+                }
+                Column {
+                    visible: dlg.stage === "ignored"; width: parent.width; spacing: 10
+                    Heading { text: "Ignored videos (" + dlg.ignored.length + ")" }
+                    BodyText { text: "Ignored-file preferences are saved here. Active ignored files are excluded from the Library and matching, never deleted or renamed. Restore a file to remove its ignore preference." }
+                    Field { id: ignoredFilter; objectName: "libraryRenameIgnoredFilter"; visible: dlg.ignored.length > 0; width: parent.width; placeholderText: "Filter ignored filenames or folders"; onTextChanged: dlg.ignoredPage = 0 }
+                    BodyText { visible: dlg.displayedIgnored.length === 0; text: ignoredFilter.text !== "" ? "No ignored videos match the filter." : "No ignored videos." }
+                    PageNav { page: dlg.ignoredPage; count: dlg.displayedIgnored.length; onSwitchPage: v => dlg.ignoredPage = v }
+                    Column {
+                        objectName: "libraryRenameIgnoredRows"; width: parent.width; spacing: 6
+                        Repeater {
+                            model: dlg.stage === "ignored" ? dlg.displayedIgnored.slice(dlg.ignoredPage*dlg.pageSize,(dlg.ignoredPage+1)*dlg.pageSize) : []
+                            delegate: Rectangle {
+                                id: ignoredCard; required property var modelData; required property int index
+                                width: parent.width; height: ignoredRow.implicitHeight+20; radius: 8; color: "#24242B"; border.color: "#373740"
+                                RowLayout {
+                                    id: ignoredRow; x: 10; y: 10; width: parent.width-20; spacing: 10
+                                    Column {
+                                        Layout.fillWidth: true; spacing: 3
+                                        Heading { text: dlg.rowName(ignoredCard.modelData); font.pixelSize: 13 }
+                                        BodyText { text: String(ignoredCard.modelData.folder || ""); font.pixelSize: 11 }
+                                        BodyText { visible: !!ignoredCard.modelData.reason; text: String(ignoredCard.modelData.reason || ""); color: ignoredCard.modelData.active === true ? "#B9B9C5" : "#FFD19A"; font.pixelSize: 12 }
+                                    }
+                                    DialogButton {
+                                        objectName: "libraryRenameRestoreFile-" + (dlg.ignoredPage*dlg.pageSize+ignoredCard.index)
+                                        text: "Restore"; enabled: !dlg.busy && !dlg.scanning && !!ignoredCard.modelData.path && !!ignoredCard.modelData.stamp
+                                        onClicked: dlg.startRestore(ignoredCard.modelData)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Column {
+                    visible: dlg.stage === "ignore" || dlg.stage === "restore"; width: parent.width; spacing: 10
+                    Heading { text: dlg.stage === "restore" ? "Restore this file?" : "Ignore this file?" }
+                    Rectangle {
+                        width: parent.width; height: ignoredInfo.implicitHeight+20; radius: 8; color: "#24242B"; border.color: "#373740"
+                        Column {
+                            id: ignoredInfo; x: 10; y: 10; width: parent.width-20; spacing: 4
+                            Heading { text: dlg.rowName(dlg.ignoredTarget) }
+                            BodyText { text: String(dlg.ignoredTarget.folder || ""); font.pixelSize: 12 }
+                        }
+                    }
+                    BodyText { text: dlg.stage === "restore" ? "GoodMPV will remove this exact saved ignore preference. If the original file is still in your Library, it can appear in scans again. Nothing is renamed or deleted." : "GoodMPV will exclude only this exact file from Library scans and matching. It will not be deleted or renamed. You can restore it anytime from Ignored in this review."; color: "#F2F2F4" }
+                    BodyText { visible: dlg.stage === "ignore" && !!dlg.inDraft(String(dlg.ignoredTarget.path || "")); text: "This file will also be removed from the pending rename selection."; color: "#FFD19A" }
                 }
                 Column {
                     visible: dlg.stage === "identify"; width: parent.width; spacing: 10
@@ -412,7 +523,7 @@ Popup {
                     BodyText { visible: !!dlg.outcome.warning; text: String(dlg.outcome.warning || ""); color: "#FFD19A" }
                     BodyText { visible: dlg.outcome.ok !== true && String(dlg.outcome.error || "").indexOf("Recovery transaction:") >= 0; color: "#FFD19A"; text: "Do not rename or delete temporary files. Keep the rename journal and contact the maintainer with the recovery transaction ID." }
                 }
-                BodyText { visible: dlg.notice !== ""; text: dlg.notice; color: "#FFAAAA" }
+                BodyText { visible: dlg.notice !== ""; text: dlg.notice; color: dlg.noticeSuccess ? "#86D9AD" : "#FFAAAA" }
             }
         }
         Rectangle { Layout.fillWidth: true; height: 1; color: "#35353E" }
@@ -422,10 +533,19 @@ Popup {
             DialogButton {
                 objectName: "libraryRenameBack"; text: dlg.stage === "result" || dlg.stage === "undoResult" ? "Review more" : "Back"
                 visible: dlg.stage !== "choose"; enabled: !dlg.busy && !(dlg.scanning && (dlg.stage === "result" || dlg.stage === "undoResult"))
-                onClicked: { if (dlg.stage === "mapping") { dlg.setStage("identify"); return }; if (dlg.stage === "identify" && dlg.catalog) dlg.catalog.cancel(); dlg.clearPreview(); dlg.refreshChoices(); dlg.setStage("choose") }
+                onClicked: {
+                    if (dlg.stage === "mapping") { dlg.setStage("identify"); return }
+                    if (dlg.stage === "restore") { dlg.ignoredTarget = ({}); dlg.setStage("ignored"); return }
+                    if (dlg.stage === "ignore") dlg.ignoredTarget = ({})
+                    if (dlg.stage === "identify" && dlg.catalog) dlg.catalog.cancel()
+                    dlg.clearPreview(); dlg.refreshChoices(); dlg.setStage("choose")
+                }
             }
             Item { Layout.fillWidth: true }
             DialogButton { objectName: "libraryRenameUndo"; text: dlg.stage === "undo" ? "Confirm undo" : "Undo last rename"; visible: dlg.canUndo && !dlg.drafts.length && (dlg.stage === "choose" || dlg.stage === "result" || dlg.stage === "undo"); primary: dlg.stage === "undo"; enabled: !dlg.busy && !dlg.scanning; onClicked: dlg.stage === "undo" ? dlg.undo() : dlg.setStage("undo") }
+            DialogButton { objectName: "libraryRenameIgnoreSelected"; text: "Ignore file"; visible: dlg.stage === "identify" && !dlg.isBulk && dlg.selectedRows.length === 1; enabled: !dlg.busy && !dlg.scanning && dlg.selectedRows.length === 1 && dlg.eligible(dlg.selectedRows[0]); onClicked: dlg.startIgnore(dlg.selectedRows[0]) }
+            DialogButton { objectName: "libraryRenameConfirmIgnore"; text: "Confirm ignore"; visible: dlg.stage === "ignore"; primary: true; enabled: !dlg.busy && !dlg.scanning && !!dlg.ignoredTarget.path && !!dlg.ignoredTarget.stamp; onClicked: dlg.changeIgnored(false) }
+            DialogButton { objectName: "libraryRenameConfirmRestore"; text: "Confirm restore"; visible: dlg.stage === "restore"; primary: true; enabled: !dlg.busy && !dlg.scanning && !!dlg.ignoredTarget.path && !!dlg.ignoredTarget.stamp; onClicked: dlg.changeIgnored(true) }
             DialogButton { objectName: "libraryRenameAddFile"; text: dlg.isBulk ? "Add episodes" : "Add file"; visible: dlg.stage === "mapping"; primary: true; enabled: dlg.mappingReady(); onClicked: dlg.addSelection() }
             DialogButton { objectName: "libraryRenamePreview"; text: "Preview " + dlg.drafts.length + (dlg.drafts.length === 1 ? " file" : " files"); visible: dlg.stage === "choose" && dlg.drafts.length > 0; primary: true; enabled: !dlg.busy && !dlg.scanning; onClicked: dlg.requestPreview() }
             DialogButton { objectName: "libraryRenameApply"; text: "Rename " + Number(dlg.preview.videos || 0) + (Number(dlg.preview.videos || 0) === 1 ? " video" : " videos"); visible: dlg.stage === "preview"; primary: true; enabled: dlg.canApply; onClicked: dlg.apply() }

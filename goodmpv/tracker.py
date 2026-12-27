@@ -13,10 +13,12 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 
 from .anilist import Matcher
 from .rename_guard import rename_pending
+from .hold_state import HoldState
 
 
 class Tracker(QObject):
     curChanged = Signal()
+    holdChanged = Signal()
     _done = Signal(object, object)
 
     def __init__(self, settings, library, simkl, mal, parent=None):
@@ -27,6 +29,7 @@ class Tracker(QObject):
         self._results, self._searching, self._err, self._ask = [], False, "", 0
         self._owned = None           # did MyAnimeList have the playing file when we last looked?
         self._rev = 0
+        self._hold = HoldState(self)
         self._done.connect(lambda cb, res: cb(res))
         simkl.elsewhere = self._notSimkl
         simkl.foundAnime = self._isSimklAnime
@@ -38,6 +41,18 @@ class Tracker(QObject):
         simkl.changed.connect(self._route)
         library.watchedNow.connect(self.markWatched)
         library.changed.connect(self._bump)
+
+    @Slot(str, int, str, result="QVariantMap")
+    def holdInfo(self, path, sid, kind):
+        return self._hold.info(path, sid, kind)
+
+    @Slot(str, int, str, result=bool)
+    @Slot(str, int, str, str, int, result=bool)
+    def toggleHold(self, path, sid, kind, title="", year=0):
+        return self._hold.toggle(path, sid, kind, title, year)
+
+    def localHoldEntries(self):
+        return self._hold.localEntries()
 
     # ------------------------------------------------------------ who has this file?
     def _isSimklAnime(self, sid):

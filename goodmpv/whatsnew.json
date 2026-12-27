@@ -1,4 +1,8 @@
 [
+ {"version": "1.2.12", "date": "2026-12-27", "items": [
+  "Rescan & Rename shows numbered folder groups first and lets you ignore individual videos that are not movies, TV shows or anime. Restore ignored files anytime in Settings. Nothing is deleted or moved by ignoring a file, and a replacement file is not automatically ignored.",
+  "Put TV shows and anime On hold or Resume them from their detail page. The new On hold shelf appears below Plan to watch and preserves watch progress. Simkl shows and MyAnimeList series use supported account status where possible; unsupported or offline shows use a clearly labelled local hold. Movies remain unchanged."
+ ]},
  {"version": "1.2.11", "date": "2026-12-27", "items": [
   "Rescan & Rename is now in Settings. Select individual files or numbered episode groups, search Simkl for the exact movie, TV show or anime, and confirm a preview before any filenames or matching subtitle files are changed.",
   "On new Library setup, GoodMPV offers to review clearly unidentified files after the first successful scan; existing libraries can open the review manually. Exact selections are remembered for the same local file, with the previous watch history and playback position preserved. Undo the latest confirmed rename in the current session."

@@ -264,6 +264,98 @@ class Simkl(QObject):
         return self._animeSet
     _animeSet = frozenset()
 
+    _holdActionBusy = False
+    _holdEpoch = 0
+
+    @staticmethod
+    def holdKind(kind):
+        return "tv" if kind in ("tv", "shows") else kind
+
+    def holdEntry(self, sid, kind):
+        """Exact current-account entry, never a title match."""
+        sid = _catalog_int(sid)
+        if not sid:
+            return None
+        matches = []
+        for row in self.remote or []:
+            ids = row.get("ids") or {}
+            stable = [_catalog_int(ids[k]) for k in ("simkl", "simkl_id") if ids.get(k)]
+            if stable and stable[0] == sid and all(v == sid for v in stable) and self.holdKind(row.get("kind")) == kind:
+                matches.append(row)
+        return matches[0] if len(matches) == 1 else None
+
+    def setHoldListStatus(self, sid, kind, before, after, callback):
+        """Explicit status-only write for an existing exact TV/anime ID.
+
+        See api.simkl.org/conventions/list-statuses: movies do not have hold
+        or watching. No history/playback endpoint is called here.
+        """
+        sid = _catalog_int(sid)
+        row = self.holdEntry(sid, kind)
+        allowed = {"watching", "plantowatch", "hold", "dropped"}
+        if (kind not in ("tv", "anime") or not row or row.get("status") != before or
+                before not in allowed or after not in allowed or not self._connected() or
+                not self._cid() or not self._user() or self._holdActionBusy or self._flushing or self._queue):
+            return False
+        identity = self._readIdentity()
+        cid, _, token = identity
+        self._holdActionBusy = True
+
+        def work():
+            answer = _request("POST", "/sync/add-to-list", cid, token,
+                              {"shows": [{"ids": {"simkl": sid}, "to": after}]})
+            # Simkl returns 201 even when an item was not found or the
+            # requested status was rewritten. Require exact ID + status.
+            if not isinstance(answer, dict) or not isinstance(answer.get("added"), dict):
+                raise SimklError("Simkl didn't confirm the list change")
+            added = answer["added"].get("shows") or []
+            if not isinstance(added, list):
+                raise SimklError("Simkl didn't confirm the list change")
+            matches = []
+            for item in added:
+                if not isinstance(item, dict) or not isinstance(item.get("ids"), dict):
+                    continue
+                ids = item["ids"]
+                stable = [_catalog_int(ids[k]) for k in ("simkl", "simkl_id") if ids.get(k)]
+                if stable and all(v == sid for v in stable) and item.get("to") == after:
+                    matches.append(item)
+            if len(matches) != 1:
+                raise SimklError("Simkl didn't confirm the requested status")
+            return True
+
+        def done(result):
+            self._holdActionBusy = False
+            if identity != self._readIdentity():
+                callback(False, "Account changed before the list update could be confirmed.")
+                return
+            if isinstance(result, Exception):
+                _log("simkl", "On Hold status change was not confirmed.", "warn")
+                callback(False, "Simkl could not confirm the status change. Refresh and try again.")
+            else:
+                current = self.holdEntry(sid, kind)
+                if current is None:
+                    callback(False, "The account list changed. Refresh and try again.")
+                else:
+                    # Preserve every counter and watch-history field. Fence
+                    # in-flight reads and refresh on the next normal activity check.
+                    self._holdEpoch += 1
+                    self.remote = [dict(r, status=after) if r is current else r for r in self.remote or []]
+                    self._seen = ""
+                    try:
+                        with open(self.listPath + ".tmp", "w", encoding="utf-8") as f:
+                            json.dump({"user": identity[1], "activity": "", "at": self._syncAt, "items": self.remote}, f)
+                        os.replace(self.listPath + ".tmp", self.listPath)
+                    except OSError:
+                        pass
+                    self.changed.emit()
+                    _log("simkl", "Confirmed exact On Hold list status change.")
+                    callback(True, "")
+            if self._queue:
+                self.flush()
+
+        self._bg(work, done)
+        return True
+
     def queue(self, op, path, at=None):
         if not self._connected() or not path or rename_pending(self._lib, path):
             return
@@ -1044,6 +1136,7 @@ class Simkl(QObject):
         self._pulling = True
         self._readGate.begin()
         identity = self._readIdentity()
+        hold_epoch = self._holdEpoch
         cid, _, tok = identity
 
         last, have_cache = self._seen, self.remote is not None
@@ -1084,6 +1177,11 @@ class Simkl(QObject):
             try:
                 if identity != self._readIdentity():
                     return             # never publish a previous account's response
+                if hold_epoch != self._holdEpoch:
+                    # This read started before a confirmed status-only write.
+                    # Do not restore its old list state.
+                    QTimer.singleShot(1500, self.pullWatched)
+                    return
                 if isinstance(res, Exception):
                     reason = self._readGate.failed(res)
                     self._readError = f"{reason} · will retry"
@@ -1197,7 +1295,7 @@ class Simkl(QObject):
 
     @Slot()
     def flush(self):
-        if self._flushing or not self._queue or not self._connected() or not self._cid():
+        if self._flushing or self._holdActionBusy or not self._queue or not self._connected() or not self._cid():
             return
         jobs = [j for j in self._queue if not rename_unclassified(self._lib, j.get("path"))]
         if not jobs:

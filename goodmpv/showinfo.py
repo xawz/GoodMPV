@@ -359,9 +359,15 @@ class ShowInfo(QObject):
         mal.changed.connect(self._onSimkl)
         mal.matched.connect(self._bump)
         library.scanningChanged.connect(self._arLocalChanged)
+        # Offline/unmatched show holds are a separate app-owned overlay.
+        # Rebuild when the exact status or local item changes.
+        if hasattr(tracker, "holdChanged"):
+            tracker.holdChanged.connect(self._onHoldChanged)
+        library.changed.connect(self._holdLocalChanged)
         self._calTimer = QTimer(self, interval=3 * 3600 * 1000)
         self._calTimer.timeout.connect(self.refreshCalendar)
         self._calTimer.start()
+        self._holdLocalChanged()
 
     # ------------------------------------------------------------ plumbing
     def _bump(self):
@@ -1235,6 +1241,7 @@ class ShowInfo(QObject):
                 "soon": bool(r["when"]) and not r["aired"] and _days(r["when"]) <= 7})
         mal = str((show.get("ids") or {}).get("mal") or "")
         return {**imdb_state, "ok": True, "title": name, "altTitle": show.get("en_title") or "", "anime": anime,
+                "animeType": "movie" if ShowInfo._holdFilm(show) or ShowInfo._holdFilm(mine) else "",
                 "watching": mine.get("status") == "watching",
                 "wide": (show["fanart"] if show["fanart"].startswith("https://") else f"{IMG_HOST}/fanart/{show['fanart']}_w.jpg") if show.get("fanart") else poster_url(show.get("poster")),
                 "service": "Simkl",
@@ -1854,12 +1861,157 @@ class ShowInfo(QObject):
                           arPath=path, arWatched=self.isArabicWatched(path, query),
                           arTarget=_code(query["season"], query["episode"]) if query else "")
 
+    @staticmethod
+    def _holdFilm(it):
+        return any(it.get(k) == "movie" for k in ("type", "animeType", "anime_type"))
+
+    def _holdOverlays(self):
+        value = getattr(self._tr, "localHoldEntries", None)
+        rows = value() if callable(value) else value
+        return [r for r in (rows or []) if isinstance(r, dict)
+                and r.get("kind") in ("tv", "anime") and not self._holdFilm(r)]
+
+    def _holdOverlayKeys(self):
+        return {(r.get("sid"), r.get("kind")) for r in self._holdOverlays() if r.get("sid")}
+
+    def _holdLocalIndex(self, targets):
+        """Resolve only positively identified local groups; no title guesses."""
+        if not targets:
+            return {}
+        candidates = {}
+        want_mal = any(sid < 0 for sid, _ in targets)
+        from .posters import exact_identity
+        for category, groups in getattr(self._lib, "_items", {}).items():
+            if category not in ("tv", "anime"):
+                continue
+            kind = category
+            for group in groups:
+                gid = group.get("id")
+                if not gid:
+                    continue
+                ids = set()
+                identity = exact_identity(group.get("providerIdentity"))
+                if identity:
+                    ids.add((identity[1], identity[0]))
+                if not identity or want_mal and category == "anime":
+                    for f in group.get("versions") or group.get("eps") or []:
+                        path = f.get("path", "")
+                        if not path or rename_pending(self._lib, path):
+                            continue
+                        if not identity:
+                            m = getattr(self._sk, "_matches", {}).get(path) or {}
+                            if m.get("_goodmpv_match") in ("file", "manual"):
+                                node = m.get("movie" if kind == "movies" else "show") or {}
+                                provider = _provider_ids(node)
+                                sid = _simkl_id(provider.get("simkl") or provider.get("simkl_id"))
+                                if sid and _ids_match(provider, sid, require=True):
+                                    ids.add((int(sid), kind))
+                        if want_mal and category == "anime":
+                            # Route via already-established file matches only;
+                            # don't perform title matching for each held card.
+                            at = getattr(self._mal, "_known", {}).get(path)
+                            if isinstance(at, (list, tuple)) and at and type(at[0]) is int and at[0] > 0:
+                                ids.add((-at[0], "anime"))
+                for key in ids & targets:
+                    # One local series can span several different MAL/Simkl
+                    # season IDs. A held remote part must not open the first
+                    # local season and act on a different provider ID.
+                    same_provider = {other for other in ids if (other[0] < 0) == (key[0] < 0)}
+                    if same_provider != {key}:
+                        continue
+                    if key[0] > 0 and self._malOn() and category == "anime":
+                        continue  # MAL owns anime when active
+                    candidates.setdefault(key, set()).add(gid)
+        return {key: next(iter(ids)) for key, ids in candidates.items() if len(ids) == 1}
+
+    def _holdRows(self):
+        overlays = self._holdOverlays()
+        remote = {(sid, self._kind(it)): it for sid, it in self._remote.items()
+                  if self._kind(it) in ("tv", "anime") and not self._holdFilm(it)}
+        native = {key: it for key, it in remote.items() if it.get("status") in ("hold", "on_hold")}
+        picked = {}
+        for r in overlays:
+            sid, kind = r.get("sid", 0), r.get("kind")
+            if type(sid) is not int or kind not in ("tv", "anime"):
+                continue
+            if sid < 0 and (getattr(self._mal, "entries", {}).get(-sid) or {}).get("type") == "movie":
+                continue
+            if sid:
+                picked[(sid, kind)] = r
+        exact_local = self._holdLocalIndex(set(native) | set(picked))
+        rows = []
+        def card(key, it, local_only=False, overlay=None):
+            sid, kind = key
+            overlay = overlay or {}
+            gid = overlay.get("localId") or exact_local.get(key, "")
+            group = self._lib._find(gid) if gid else None
+            if group and group.get("category") not in ("tv", "anime"):
+                return None
+            if not group:
+                gid = ""
+            title = it.get("title") or overlay.get("title") or (group or {}).get("title", "")
+            if not title or (not sid and not gid):
+                return None
+            source = dict(it, title=title, year=it.get("year") or overlay.get("year") or (group or {}).get("year", 0))
+            c = self._card(sid, source, kind, cap=title, localId=gid, localOnly=local_only,
+                           tag="LOCAL ONLY" if local_only else "", hold=True)
+            # A local-only show needn't be on the provider's list;
+            # continue to open its exact public catalogue page.
+            if sid > 0 and not it and not gid:
+                c.update(catalog=True, source="simkl")
+            if not c["poster"] and gid:
+                c["poster"] = self._lib._art(group) or ""
+            # Poster from a previously saved local overlay must still be an
+            # exact catalogue-supplied address or empty; never interpret a path.
+            if not c["poster"] and isinstance(overlay.get("poster"), str) and overlay["poster"].startswith("https://"):
+                c["poster"] = overlay["poster"]
+            return c
+        for key, it in native.items():
+            c = card(key, it)
+            if c:
+                rows.append(c)
+        for key, overlay in picked.items():
+            if key in native:
+                continue
+            c = card(key, remote.get(key) or {}, True, overlay)
+            if c:
+                rows.append(c)
+        # An unmatched local media identity has no remote sid. It may be
+        # displayed only while the exact local group is still indexed.
+        for r in overlays:
+            if r.get("sid") or r.get("kind") not in ("tv", "anime") or not r.get("localId"):
+                continue
+            c = card((0, r["kind"]), {}, True, r)
+            if c:
+                rows.append(c)
+        rows.sort(key=lambda c: (str(c["title"]).casefold(), c["kind"], c["sid"], c["localId"]))
+        return rows
+
+    def _onHoldChanged(self):
+        self._makeLists()
+        self._bump()
+
+    def _holdLocalChanged(self):
+        if getattr(self._lib, "scanning", False):
+            return
+        rows = self._holdRows()
+        if rows != self._lists.get("hold", []):
+            self._lists = dict(self._lists, hold=rows)
+            self._bump()
+
     def _makeLists(self):
+        holds = self._holdRows()
         if not self._on():
-            self._lists = {}
+            self._lists = {"hold": holds}
             return
         now = dt.datetime.now().astimezone()
-        everyone = list(self._remote.items()) + list(self._movies.items())
+        held_keys = self._holdOverlayKeys()
+        # The app-local overlay changes only TV/anime shelf membership.
+        # Movies remain exactly as the account reports them.
+        present = lambda sid, it: dict(it, status="hold") if (sid, self._kind(it)) in held_keys and not self._holdFilm(it) else it
+        remote = {sid: present(sid, it) for sid, it in self._remote.items()}
+        movies = self._movies
+        everyone = list(remote.items()) + list(movies.items())
 
         # recently watched
         rec = sorted((x for x in everyone if x[1].get("lastAt")), key=lambda x: -_ts(x[1]["lastAt"]))[:2]
@@ -1876,7 +2028,7 @@ class ShowInfo(QObject):
             w = _when(x.get("date"))
             if sid in self._remote and w and w <= now and (now - w).days < 14:
                 latest[sid] = max(latest.get(sid, 0), w.timestamp())
-        watching = [(sid, it) for sid, it in self._remote.items() if it.get("status") == "watching" and self._unwatched(it) > 0]
+        watching = [(sid, it) for sid, it in remote.items() if it.get("status") == "watching" and self._unwatched(it) > 0]
         watching.sort(key=lambda x: (self._unwatched(x[1]) == 0, -latest.get(x[0], 0), -_ts(x[1].get("lastAt"))))
         # Index just the already parsed show groups (never touch video files here).
         groups = {}
@@ -1887,7 +2039,7 @@ class ShowInfo(QObject):
 
         # airing next: shows you watch or plan to, and movies you plan to see
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        follow = {sid: it for sid, it in self._remote.items() if it.get("status") in ("watching", "plantowatch")}
+        follow = {sid: it for sid, it in remote.items() if it.get("status") in ("watching", "plantowatch")}
         best = {}
         for x in getattr(self, "_calRaw", []):
             sid = (x.get("ids") or {}).get("simkl_id")
@@ -1903,7 +2055,7 @@ class ShowInfo(QObject):
                 d = self._mem.get(r["sid"]) or {}
                 e = next((e for e in d.get("eps") or [] if not e.get("aired") and _when(e.get("date")) == r["w"]), {})
                 air.append((r["w"], r["sid"], follow[r["sid"]], e.get("season"), e.get("episode"), None))
-        plan_mv = {sid: it for sid, it in self._movies.items() if it.get("status") == "plantowatch"}
+        plan_mv = {sid: it for sid, it in movies.items() if it.get("status") == "plantowatch"}
         for x in getattr(self, "_calMovies", []):
             sid = (x.get("ids") or {}).get("simkl_id")
             if sid in plan_mv:
@@ -1963,7 +2115,7 @@ class ShowInfo(QObject):
                            rank=m.get("rank") or 10 ** 9, rating=m.get("rating") or 0, added=_ts(it.get("added")),
                            released=_ts(m.get("released")) or ((int(it["year"]) - 1970) * 31557600 if it.get("year") else -10 ** 12))
             plan["Movies" if k == "movies" else ("Anime" if k == "anime" else "TV")].append(c)
-        self._lists = {"recent": recent, "mylist": mylist, "airing": airing, "plan": plan,
+        self._lists = {"recent": recent, "mylist": mylist, "airing": airing, "plan": plan, "hold": holds,
                        "today": now.strftime("Today is %A, %B ") + str(now.day)}
 
     def _arLocalChanged(self):

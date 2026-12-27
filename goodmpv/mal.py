@@ -587,6 +587,64 @@ class Mal(QObject):
         n = max(e["total"], e["count"]) if e["status"] == "completed" else e["count"]
         return set(range(1, n + 1)) - self._seen.get(i, set())
 
+    _holdActionBusy = False
+
+    def holdEntry(self, sid):
+        """An exact enrolled MAL entry, never a same-title search result."""
+        try:
+            sid = int(sid)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return self._entries.get(sid) if sid > 0 else None
+
+    def setHoldListStatus(self, sid, before, after, callback):
+        """Explicit MAL status-only update; do not replace episode counts."""
+        row = self.holdEntry(sid)
+        allowed = {"watching", "plan_to_watch", "on_hold", "dropped"}
+        if (not row or row.get("type") == "movie" or row.get("status") != before or before not in allowed or after not in allowed
+                or not self._active() or not self._signedIn() or not self._user()
+                or self._holdActionBusy or self._flushing or self._queue):
+            return False
+        sid = int(sid)
+        identity = (self._acct, self._cid(), self._user())
+        token = self._cred[0]
+        self._holdActionBusy = True
+
+        def work():
+            # Capture the selected account token; a new login must never
+            # receive an in-flight write intended for a previous account.
+            got = _http("PUT", API + f"/anime/{sid}/my_list_status", token, {"status": after})
+            if not isinstance(got, dict) or got.get("status") != after:
+                raise MalError("MyAnimeList didn't confirm the requested status")
+            if "num_episodes_watched" in got and got["num_episodes_watched"] != row.get("count"):
+                raise MalError("MyAnimeList returned different watched progress")
+            return got
+
+        def done(result):
+            self._holdActionBusy = False
+            if identity != (self._acct, self._cid(), self._user()) or not self._active():
+                callback(False, "Account changed before the list update could be confirmed.")
+                return
+            if isinstance(result, Exception):
+                _log("simkl", "MyAnimeList On Hold status change was not confirmed.", "warn")
+                callback(False, "MyAnimeList could not confirm the status change. Refresh and try again.")
+            elif sid not in self._entries:
+                callback(False, "The account list changed. Refresh and try again.")
+            else:
+                self._gen += 1
+                # Count, holes, rank, score and dates all stay unchanged.
+                self._entries[sid] = dict(self._entries[sid], status=after)
+                self._saveList()
+                self._overlay()
+                self.changed.emit()
+                _log("simkl", "Confirmed exact MyAnimeList On Hold list status change.")
+                callback(True, "")
+            if self._queue:
+                self.flush()
+
+        self._bg(work, done)
+        return True
+
     # ------------------------------------------------------------ which entry is a file?
     def _pickFor(self, it):
         """(a title chosen by hand, the season counted from it): for this season, else the one for season 1."""
@@ -753,7 +811,7 @@ class Mal(QObject):
 
     @Slot()
     def flush(self):
-        if self._flushing or not self._queue or not self._active():
+        if self._flushing or self._holdActionBusy or not self._queue or not self._active():
             return
         jobs = [j for j in self._queue if not rename_unclassified(self._lib, j.get("path"))]
         if not jobs:

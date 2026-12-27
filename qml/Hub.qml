@@ -194,6 +194,7 @@ Rectangle {
     readonly property bool skHome: (simkl.connected || mal.active) && showInfo.lists.recent !== undefined && query === ""
     property string planTab: "TV"
     property string planSort: "Rank"
+    property string holdTab: "TV"
     property string localTab: ""
     property var exp: ({})
     function toggleExp(k) { var o = Object.assign({}, exp); o[k] = !o[k]; exp = o }
@@ -243,6 +244,16 @@ Rectangle {
         var id = showInfo.localFor(c.sid, c.title || "")
         if (id && openShow(id, fromMyList === true, true)) return true
         return openRemoteDetail(c, fromMyList)
+    }
+
+    // Hold rows are explicitly mapped by the backend. In particular, never
+    // use a title-only local fallback for a remote account title on this list.
+    function openHold(c) {
+        if (!c || ["tv", "anime"].indexOf(String(c.kind || "")) < 0) return false
+        if (c.localId && openShow(String(c.localId), false, true)) return true
+        if (validRemote(c)) return openRemoteDetail(c, false)
+        toast("This held title is no longer available. Refresh the Library.")
+        return false
     }
 
     function openShow(id, fromMyList, allowRemoteFallback) {
@@ -854,8 +865,9 @@ Rectangle {
     // Simkl-style poster card: count of episodes left, a tag (premiere, ended…), caption under it
     component SkCard: Item {
         id: kc
-        objectName: searchResult ? "libraryGlobalSearchCard" : "libraryShelfCard"
+        objectName: searchResult ? "libraryGlobalSearchCard" : holdCard ? "libraryOnHoldCard" : "libraryShelfCard"
         property bool searchResult: false
+        property bool holdCard: false
         property var card: ({})
         property bool local: false
         property bool showAr: false
@@ -886,21 +898,22 @@ Rectangle {
         readonly property bool hasSimklScore: searchResult && isFinite(searchSimklRating) && searchSimklRating > 0 && searchSimklRating <= 10
         readonly property string searchMeta: (card.year ? String(card.year) + " · " : "") +
                                                 (card.kind === "movies" ? "Movie" : (card.kind === "anime" ? "Anime" : "TV show"))
-        activeFocusOnTab: searchResult
-        Accessible.role: searchResult ? Accessible.Button : Accessible.NoRole
-        Accessible.name: searchResult ? ((card.title || "") + ", " + searchMeta) : ""
-        Accessible.onPressAction: if (searchResult) hub.openCatalogResult(card)
+        activeFocusOnTab: searchResult || holdCard
+        Accessible.role: searchResult || holdCard ? Accessible.Button : Accessible.NoRole
+        Accessible.name: searchResult || holdCard ? ((card.title || "") + ", " + searchMeta + (holdCard ? (card.localOnly === true ? ", on hold in GoodMPV only" : ", on hold") : "")) : ""
+        Accessible.onPressAction: { if (searchResult) hub.openCatalogResult(card); else if (holdCard) hub.openHold(card) }
         Keys.onPressed: (e) => {
-            if (kc.searchResult && (e.key === Qt.Key_Return || e.key === Qt.Key_Enter || e.key === Qt.Key_Space)) {
+            if ((kc.searchResult || kc.holdCard) && (e.key === Qt.Key_Return || e.key === Qt.Key_Enter || e.key === Qt.Key_Space)) {
                 e.accepted = true
-                hub.openCatalogResult(kc.card)
+                if (kc.searchResult) hub.openCatalogResult(kc.card)
+                else hub.openHold(kc.card)
             }
         }
         Rectangle {
             id: kart
             objectName: "libraryShelfArt"
             width: 140; height: 210; radius: 8; clip: true; color: "#1C1C22"
-            border.color: kc.searchResult && kc.activeFocus ? hub.accent : "transparent"
+            border.color: (kc.searchResult || kc.holdCard) && kc.activeFocus ? hub.accent : "transparent"
             // Keep this card's badge over the whole-card MouseArea. The rest of
             // the artwork remains transparent to pointer presses.
             z: kc.arEligible ? 1 : 0
@@ -920,7 +933,7 @@ Rectangle {
             }
             Rectangle {
                 objectName: "libraryShelfEpisodeCount"
-                visible: (kc.card.cnt || 0) > 0
+                visible: (kc.card.cnt || 0) > 0 && !(kc.holdCard && kc.card.localOnly === true)
                 anchors { right: parent.right; bottom: parent.bottom; margins: 7 }
                 height: 22; radius: 11; width: Math.max(22, cntT.implicitWidth + 12); color: "#E5484D"
                 Text { id: cntT; anchors.centerIn: parent; text: kc.card.cnt || ""; color: "#FFFFFF"; font.pixelSize: 11; font.weight: Font.Black }
@@ -973,8 +986,8 @@ Rectangle {
         }
         MouseArea { id: kcM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
             ToolTip.visible: containsMouse && !kc.local && !(shelfBadgeSlot.item && shelfBadgeSlot.item.isHovered); ToolTip.delay: 600
-            ToolTip.text: (kc.card.title || "") + (kc.card.code ? " · " + kc.card.code : "")
-            onClicked: kc.searchResult ? hub.openCatalogResult(kc.card) : (kc.local ? hub.openShow(kc.card.id, false) : hub.openSimkl(kc.card, kc.showAr)) }
+            ToolTip.text: (kc.card.title || "") + (kc.card.code ? " · " + kc.card.code : "") + (kc.holdCard && kc.card.localOnly === true ? " · On hold in GoodMPV" : "")
+            onClicked: kc.searchResult ? hub.openCatalogResult(kc.card) : (kc.holdCard ? hub.openHold(kc.card) : (kc.local ? hub.openShow(kc.card.id, false) : hub.openSimkl(kc.card, kc.showAr))) }
     }
 
     // where the home page is scrolled to, updated a few times a second (posters far off screen let go of their pictures)
@@ -1019,6 +1032,7 @@ Rectangle {
         property bool expanded: false
         property bool local: false
         property bool showAr: false
+        property bool holdCard: false
         width: parent ? parent.width : 0
         height: expanded ? flowBox.implicitHeight : 238
         ListView {
@@ -1031,7 +1045,7 @@ Rectangle {
             interactive: true; boundsBehavior: Flickable.StopAtBounds
             flickDeceleration: 2500; maximumFlickVelocity: 4000; pressDelay: 0
             model: sh.expanded ? [] : sh.cards
-            delegate: Item { width: 140; height: 242; SkCard { y: 4; card: modelData; local: sh.local; showAr: sh.showAr; shelfScroll: lv.contentX } }
+            delegate: Item { width: 140; height: 242; SkCard { y: 4; card: modelData; local: sh.local; showAr: sh.showAr; holdCard: sh.holdCard; shelfScroll: lv.contentX } }
             Behavior on contentX { enabled: !lv.dragging && !lv.flicking; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
         }
         Flow {
@@ -1039,7 +1053,7 @@ Rectangle {
             visible: sh.expanded; width: parent.width; spacing: 14
             // big libraries: build the cards a screenful at a time as you scroll, not all 400 at once
             property int shown: 42
-            Repeater { model: sh.expanded ? sh.cards.slice(0, flowBox.shown) : []; SkCard { card: modelData; local: sh.local; showAr: sh.showAr } }
+            Repeater { model: sh.expanded ? sh.cards.slice(0, flowBox.shown) : []; SkCard { card: modelData; local: sh.local; showAr: sh.showAr; holdCard: sh.holdCard } }
             function more() { if (sh.expanded && shown < sh.cards.length && hub.nearEnd(flowBox)) { shown += 42; Qt.callLater(more) } }
             Connections { target: homeFlick; function onContentYChanged() { flowBox.more() } }
             onHeightChanged: Qt.callLater(more)
@@ -1327,11 +1341,38 @@ Rectangle {
                         expanded: hub.exp.plan === true
                     }
                 }
+            }
 
-                Divider { visible: library.sections.length > 0 }
-                Column {
+            // Account holds and locally held files share one shelf. Keep it
+            // below Plan to watch and available even without a connected account.
+            Divider { visible: holdCol.visible }
+            Column {
+                id: holdCol
+                objectName: "libraryOnHoldSection"
+                visible: hub.query === "" && rows.length > 0
+                width: parent.width; spacing: 14
+                readonly property var rows: ((showInfo.lists || {}).hold || []).filter(function(c) { return c.kind === "tv" || c.kind === "anime" })
+                function forTab(tab) {
+                    var kind = tab === "TV" ? "tv" : "anime"
+                    return rows.filter(function(c) { return c.kind === kind })
+                }
+                readonly property var tabs: ["TV", "Anime"].filter(function(k) { return holdCol.forTab(k).length > 0 })
+                readonly property string tab: tabs.indexOf(hub.holdTab) >= 0 ? hub.holdTab : (tabs[0] || "TV")
+                Flow {
+                    objectName: "libraryHoldFilters"
+                    width: parent.width; spacing: 6
+                    SecTitle { anchors.verticalCenter: undefined; text: "On hold"; rightPadding: 10 }
+                    Repeater { model: ["TV", "Anime"]
+                        Pill { objectName: "libraryHoldTab-" + modelData; anchors.verticalCenter: undefined; visible: holdCol.tabs.indexOf(modelData) >= 0; label: modelData; on: holdCol.tab === modelData; onClicked: hub.holdTab = modelData } }
+                    SeeAll { anchors.verticalCenter: undefined; visible: holdShelf.cards.length > 7; open: hub.exp.hold === true; onClicked: hub.toggleExp("hold") }
+                }
+                Shelf { id: holdShelf; objectName: "libraryOnHoldShelf"; holdCard: true; cards: holdCol.forTab(holdCol.tab); expanded: hub.exp.hold === true }
+            }
+
+            Divider { visible: hub.skHome && library.sections.length > 0 }
+            Column {
                     id: localCol
-                    visible: library.sections.length > 0
+                    visible: hub.skHome && library.sections.length > 0
                     width: parent.width; spacing: 14
                     readonly property var sec: {
                         var s = library.sections
@@ -1347,7 +1388,6 @@ Rectangle {
                         SeeAll { anchors.verticalCenter: undefined; visible: localCol.sec.items.length > 7; open: hub.exp.local === true; onClicked: hub.toggleExp("local") }
                     }
                     Shelf { objectName: "libraryFoundLocalShelf"; local: true; cards: localCol.sec.items; expanded: hub.exp.local === true }
-                }
             }
 
             Column {
@@ -1474,6 +1514,40 @@ Rectangle {
         }
         readonly property bool tracked: { tracker.rev; return tracker.tracks(firstPath) }
         readonly property bool unmatched: { tracker.rev; return matchPath !== "" && tracker.noMatch(matchPath) }
+        readonly property bool holdContext: hub.page === "show" && !isMovie && hub.si.movie !== true && hub.si.animeType !== "movie" && (holdKind === "tv" || holdKind === "anime") && (localValid || (remote && hub.validRemote({sid: hub.cur.sid, kind: hub.cur.skKind})))
+        readonly property int holdSid: remote ? Number(hub.cur.sid || 0) : 0
+        readonly property string holdKind: remote ? String(hub.cur.skKind || "") :
+            hub.cur.category === "movie" ? "movies" : String(hub.cur.category || "")
+        readonly property var holdInfo: {
+            tracker.rev; showInfo.rev
+            if (!holdContext || typeof tracker.holdInfo !== "function") return ({})
+            return tracker.holdInfo(remote ? "" : firstPath, holdSid, holdKind) || ({})
+        }
+        readonly property string holdAction: holdInfo.busy === true ? "Saving…" :
+            String(holdInfo.label || (holdInfo.held === true ? "Resume" : "On hold"))
+        readonly property var infoChips: {
+            var chips = hub.si.chips || []
+            // The account status is still true in its own progress panel.
+            // On the header do not confuse that status with a local hold.
+            return holdInfo.held === true && holdInfo.local === true ? chips.filter(function(c) {
+                return String(c.text || "").indexOf("On your list") !== 0
+            }) : chips
+        }
+        readonly property string holdTip: holdInfo.error ? String(holdInfo.error) :
+            holdInfo.busy === true ? "Saving On hold status…" :
+            holdInfo.available !== true ? "This title's exact identity isn't available yet." :
+            holdInfo.local === true ? (holdInfo.held === true ? "Remove the local On hold flag; your files and progress stay unchanged." : "Put this title on hold in GoodMPV only; your account list stays unchanged.") :
+            holdInfo.held === true ? "Return to " + String(holdInfo.resumeLabel || "the previous list") + "; your files and progress stay unchanged." :
+            holdInfo.mixed === true ? "Put the remaining matched seasons on hold; your files and progress stay unchanged." : "Put this title on hold without deleting any files or changing watch progress."
+        function toggleHold() {
+            if (!holdContext || holdInfo.available !== true || holdInfo.busy === true || typeof tracker.toggleHold !== "function") return
+            // The backend revalidates the exact local group or signed remote
+            // ID. It owns the result and error state; never update the button
+            // or show a successful toast before a confirmed status change.
+            if (!tracker.toggleHold(remote ? "" : firstPath, holdSid, holdKind,
+                                    String(hub.si.title || hub.cur.title || ""), Number(hub.si.year || hub.cur.year || 0)))
+                hub.toast("Couldn't change On hold status. Check the title and try again.")
+        }
 
         Rectangle {
             id: band
@@ -1526,10 +1600,10 @@ Rectangle {
                 Flow {
                     id: ratingsFlow
                     objectName: "libraryRatingsFlow"
-                    visible: (hub.si.chips || []).length > 0
+                    visible: showFlick.infoChips.length > 0
                     width: parent.width; spacing: 8
                     Repeater {
-                        model: hub.si.chips || []
+                        model: showFlick.infoChips
                         Rectangle {
                             id: ratingChip
                             objectName: ratingProvider ? "libraryRatingChip-" + provider : "libraryInfoChip"
@@ -1654,6 +1728,15 @@ Rectangle {
                         MouseArea { objectName: "libraryMatchOpen"; anchors.fill: parent; cursorShape: Qt.PointingHandCursor
                             onClicked: hub.openMatch(showFlick.matchPath, matchLink) } }
                 }
+                Text {
+                    objectName: "libraryHoldStatus"
+                    visible: showFlick.holdContext && (showFlick.holdInfo.held === true || showFlick.holdInfo.mixed === true || !!showFlick.holdInfo.error)
+                    width: parent.width; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    text: showFlick.holdInfo.error ? String(showFlick.holdInfo.error) :
+                        showFlick.holdInfo.mixed === true ? "Some matched seasons are on hold" :
+                        showFlick.holdInfo.local === true ? "On hold in GoodMPV (local only)" : "On hold"
+                    color: showFlick.holdInfo.error ? "#FFB8B8" : "#FFD19A"; font.pixelSize: 13; font.weight: Font.DemiBold
+                }
                 Item { width: 1; height: 8 }
                 WrapFlow {
                     id: bandActions
@@ -1715,6 +1798,19 @@ Rectangle {
                         }
                         SiteButton { visible: hub.siOk && (hub.si.malUrl || "") !== ""; logo: "mal_logo.png"; label: siteBtns.wide ? "Open on MyAnimeList" : ""; tip: "Open on MyAnimeList"
                             onClicked: showInfo.openUrl((hub.si.malUrls || {})[String(siteBtns.season)] || hub.si.malUrl) }
+                    }
+                    Button {
+                        id: holdBtn
+                        objectName: "libraryHoldButton"
+                        visible: showFlick.holdContext && (showFlick.holdInfo.available === true || showFlick.holdInfo.held === true || showFlick.holdInfo.busy === true || !!showFlick.holdInfo.error)
+                        enabled: showFlick.holdInfo.available === true && showFlick.holdInfo.busy !== true
+                        height: 42; leftPadding: 16; rightPadding: 16; text: showFlick.holdAction
+                        ToolTip.visible: hovered; ToolTip.delay: 450; ToolTip.text: showFlick.holdTip
+                        onClicked: showFlick.toggleHold()
+                        contentItem: Row { spacing: 8
+                            Image { source: showFlick.holdInfo.held === true ? "icons/play.svg" : "icons/pause.svg"; width: 16; height: 16; opacity: holdBtn.enabled ? 1 : 0.5; sourceSize: Qt.size(Math.ceil(16 * hub.zk), Math.ceil(16 * hub.zk)); anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: holdBtn.text; color: holdBtn.enabled ? (showFlick.holdInfo.held === true ? "#FFD19A" : hub.text1) : hub.text2; font.pixelSize: 14; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter } }
+                        background: Rectangle { radius: 10; color: holdBtn.enabled && holdBtn.hovered ? "#66000000" : "#47000000"; border.color: showFlick.holdInfo.held === true ? "#806448" : "#2EFFFFFF" }
                     }
                     Row {
                         id: bandBtns

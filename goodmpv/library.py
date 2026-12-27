@@ -461,6 +461,10 @@ class Library(QObject):
         self._movieIdentities = Counter()
         self._pendingRenamePaths = frozenset()
         self._unresolvedVideos = []
+        self._renameIgnored = self._readRenameJson("rename-ignored.json")
+        self._ignoredPaths = frozenset()
+        self._ignoredVideos = []
+        self._refreshIgnored()
         review_state = self._readRenameJson("rename-review-state.json").get("state")
         # Only an actual new setup (or a new setup awaiting its still
         # incomplete first scan) is eligible for unsolicited review.
@@ -822,6 +826,11 @@ class Library(QObject):
                 except (KeyError, TypeError):
                     pass
         gone = 0
+        # Preserve existing generated art for a reversibly ignored exact
+        # identity; no fetch is necessary when the item is restored.
+        keep.update(record.get("poster", "") for record in self._renameIgnored.values()
+                    if isinstance(record, dict) and isinstance(record.get("poster"), str)
+                    and re.fullmatch(r"[0-9a-f]{32}\.jpg", record["poster"]))
         for sub in ("thumbs", "posters"):
             d = os.path.join(self._settings.folder, sub)
             if not self._safePictureCache(d):
@@ -860,7 +869,11 @@ class Library(QObject):
         removed = 0
         self._metaGet("")
         safe_cache = self._safePictureCache(os.path.join(self._settings.folder, "posters"))
+        ignored_posters = {r.get("poster") for r in self._renameIgnored.values()
+                           if isinstance(r, dict) and isinstance(r.get("poster"), str)}
         for path in self._pendingPosterFiles - self._posterAllowed:
+            if os.path.basename(path) in ignored_posters:
+                continue
             # This filename was derived by posterFor, inside our private cache.
             try:
                 if safe_cache:
@@ -1558,7 +1571,7 @@ class Library(QObject):
 
     @Slot(str, result="QVariant")
     def providerIdentity(self, path):
-        if not path:
+        if not path or self._ignoredFile(path):
             return None
         key = self._renameKey(path)
         # A confirmed rename is an exact, native-stamped per-file choice.
@@ -1698,16 +1711,23 @@ class Library(QObject):
         # Reclassify cached indexes as well as freshly scanned indexes before
         # constructing any cards or initiating metadata/poster work.
         self._allParsed = {it["path"]: it for it in parsed}
+        # Verify the exact ignored file identity before constructing the
+        # provider or presentation index. Raw parser/cache entries are kept
+        # only to make this local preference reversible.
+        self._refreshIgnored()
         # Keep raw scan/cache data unchanged. Exact confirmed identities are
         # applied only to their stamped native files in the presentation model.
         confirmed = {}
         for p in self._allParsed:
+            if self._renameKey(p) in self._ignoredPaths:
+                continue
             if self._renameKey(p) in self._renameIdentified:
                 record = self._confirmedRenameRecord(p)
                 if record:
                     confirmed[self._renameKey(p)] = record
         self._parsedByKey = {self._renameKey(p): self._confirmedRenameItem(it, confirmed.get(self._renameKey(p)))
-                             for p, it in self._allParsed.items()}
+                             for p, it in self._allParsed.items()
+                             if self._renameKey(p) not in self._ignoredPaths}
         self._providerScopes = {k: self._providerScope(it) for k, it in self._parsedByKey.items()}
         legacy_scopes = {}
         for k, it in self._parsedByKey.items():
@@ -1742,6 +1762,8 @@ class Library(QObject):
         pending_posters = set()
         show_years = {}
         for raw in self._allParsed.values():
+            if self._renameKey(raw["path"]) in self._ignoredPaths:
+                continue
             if raw["kind"] in ("episode", "special") and raw.get("year"):
                 show_years.setdefault((raw["category"], _key(raw["show"])), set()).add(raw["year"])
         for it in self._parsedByKey.values():
@@ -2260,6 +2282,7 @@ class Library(QObject):
                                    notify=renameUndoChanged)
     renameCandidates = Property("QVariantList", lambda self: self._renameCandidates, notify=changed)
     unresolvedVideos = Property("QVariantList", lambda self: self._unresolvedVideos, notify=changed)
+    ignoredVideos = Property("QVariantList", lambda self: self._ignoredVideos, notify=changed)
     renamePendingFiles = Property("QVariantList", lambda self: self._unresolvedVideos, notify=changed)
     unresolvedCount = Property(int, lambda self: len(self._unresolvedVideos), notify=changed)
 
@@ -2328,13 +2351,160 @@ class Library(QObject):
                     media.append(entry.path)
         return folder, tuple(media), tuple(siblings), tuple(regular)
 
+    @staticmethod
+    def _ignoreNativeStamp(path):
+        """Ordinary native file identity, including creation time against ID reuse.
+
+        A modified/replaced file is no longer the exact content the user chose
+        to ignore. No content, remote metadata or media streams are read here.
+        """
+        st = os.lstat(path)
+        if (not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & (0x400 | 0x1000 | 0x40000 | 0x400000)
+                or st.st_nlink != 1 or not st.st_ino):
+            raise ValueError("Choose an ordinary local video file.")
+        basic = Library._renameStamp(st)
+        creation = getattr(st, "st_birthtime_ns", st.st_ctime_ns)
+        selector = ":".join(str(x) for x in basic)
+        return selector, selector + ":" + str(creation)
+
+    def _ignoreRecord(self, path):
+        """Accept only a well-formed local, exact per-path preference."""
+        if (not self._renameIgnored or not isinstance(path, str)
+                or not path or not os.path.isabs(path)):
+            return None
+        key = self._renameKey(path)
+        record = self._renameIgnored.get(key)
+        if not isinstance(record, dict):
+            return None
+        saved_path, stamp = record.get("path"), record.get("stamp")
+        if (not isinstance(saved_path, str) or not os.path.isabs(saved_path)
+                or saved_path.startswith(("\\\\", "//")) or self._renameKey(saved_path) != key
+                or os.path.splitext(saved_path)[1].lower() not in VIDEO_EXT
+                or not isinstance(stamp, str) or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+:-?[0-9]+:-?[0-9]+", stamp)):
+            return None
+        return record
+
+    def _ignoreStatus(self, path, record):
+        try:
+            _, stamp = self._ignoreNativeStamp(path)
+        except OSError:
+            # An unplugged/offline/missing file cannot be reidentified by a
+            # provider. Keep any cached representation hidden until readable.
+            return "unavailable"
+        except (ValueError, TypeError):
+            return "changed"
+        return "active" if stamp == record["stamp"] else "changed"
+
+    def _ignoredFile(self, path):
+        record = self._ignoreRecord(path)
+        # A readable replacement at the same spelling is always evaluated as
+        # a new file, before provider work, even before the next Library scan.
+        return bool(record and self._ignoreStatus(path, record) in ("active", "unavailable"))
+
+    def _refreshIgnored(self):
+        if not self._renameIgnored:
+            self._ignoredPaths, self._ignoredVideos = frozenset(), []
+            return
+        indexed = {key: p for p in self._allParsed
+                   if (key := self._renameKey(p)) in self._renameIgnored}
+        rows, hidden = [], set()
+        for key, raw in self._renameIgnored.items():
+            if not isinstance(raw, dict) or not isinstance(raw.get("path"), str):
+                continue
+            path = raw["path"]
+            record = self._ignoreRecord(path)
+            if record is not raw or self._renameKey(path) != key:
+                continue
+            active_path = indexed.get(key)
+            state = self._ignoreStatus(active_path, record) if active_path else "outside"
+            if state in ("active", "unavailable"):
+                hidden.add(key)
+            reason = {"active": "Ignored video", "unavailable": "Original file unavailable",
+                      "changed": "Original file changed; replacement is not ignored",
+                      "outside": "Not in the current library"}[state]
+            rows.append({"path": path, "file": os.path.basename(path), "fileName": os.path.basename(path),
+                         "folder": os.path.dirname(path), "title": "", "reason": reason,
+                         "kind": "", "season": -1, "episode": 0, "stamp": record["stamp"],
+                         "eligible": True, "active": state == "active"})
+        self._ignoredPaths = frozenset(hidden)
+        self._ignoredVideos = sorted(rows, key=self._renameInventorySort)
+
+    def _changeIgnored(self, records):
+        # Commit the preference before changing the UI or provider model. A
+        # failure leaves the previous durable and in-memory state unchanged.
+        self._writeRenameJson("rename-ignored.json", records)
+        self._renameIgnored = records
+        self._renamePreview = None
+        self._build(list(self._allParsed.values()))
+        if self._renameReviewPending and not any(row.get("eligible") for row in self._unresolvedVideos):
+            self.dismissRenameReview()
+        self.changed.emit()
+
+    @Slot(str, str, result="QVariantMap")
+    def ignoreRenameFile(self, path, stamp):
+        from .rename_transaction import RenameError, _local_ntfs
+        guard = self._renameGuard()
+        if guard:
+            return self._renameProblem(guard)
+        try:
+            if not isinstance(path, str) or not os.path.isabs(path):
+                raise ValueError("Select a video from the local Library.")
+            folder, media, _, _ = self._renameListing(os.path.dirname(path))
+            if path not in media:
+                raise ValueError("The selected video changed. Refresh the list.")
+            # Identity must be reliably native and not a shared/network file.
+            _local_ntfs(path)
+            selector, native = self._ignoreNativeStamp(path)
+            if not stamp or selector != stamp:
+                raise ValueError("The selected video changed. Refresh the list.")
+            key = self._renameKey(path)
+            previous = self._ignoreRecord(path)
+            if previous and previous["stamp"] == native:
+                return {"ok": True}
+            record = {"path": path, "stamp": native}
+            group = self._find(self.groupIdFor(path))
+            if group:
+                record["poster"] = os.path.basename(self.posterFor(group))
+            new = dict(self._renameIgnored, **{key: record})
+            self._changeIgnored(new)
+            _log("library", "Ignored one selected video; retained the original file and local watch data.")
+            return {"ok": True}
+        except (OSError, ValueError, TypeError, RenameError) as e:
+            _log("library", "Ignore request refused; no media changed.", "warn")
+            return {"ok": False, "error": str(e) if isinstance(e, (ValueError, RenameError)) else "Couldn't save the ignored video preference."}
+
+    @Slot(str, str, result="QVariantMap")
+    def unignoreRenameFile(self, path, stamp):
+        # This is solely removal of an exact saved preference. A missing or
+        # replaced original can be removed from Settings safely without
+        # opening media, affecting its replacement or requiring it online.
+        if self._scanning or self._renameBusy or self._renameRecovery:
+            return self._renameProblem("Wait until the current Library operation is complete.")
+        record = self._ignoreRecord(path)
+        if not record or not stamp or record["stamp"] != stamp or record["path"] != path:
+            return self._renameProblem("This ignored-file entry changed. Refresh the list.")
+        try:
+            new = dict(self._renameIgnored)
+            new.pop(self._renameKey(path), None)
+            self._changeIgnored(new)
+            _log("library", "Removed one ignored-video preference; no file changed.")
+            # A recognized local item can now have its ordinary artwork and
+            # metadata refreshed (only after a complete live scan).
+            if self._scanState == "ready" and not self._scanning:
+                self.startPosters()
+                self._startThumbs()
+            return {"ok": True}
+        except (OSError, ValueError, TypeError):
+            _log("library", "Couldn't restore the ignored-video preference.", "warn")
+            return {"ok": False, "error": "Couldn't save the ignored video preference."}
+
     @Slot(str, result=bool)
     def isRenamePending(self, path):
-        """In-memory only: prevent online guesses for unidentified/retired files."""
+        """Prevent online guesses for unidentified, retired or ignored files."""
         if not path:
             return False
         key = self._renameKey(path)
-        return (key in self._pendingRenamePaths or key in self._renamedOldPaths
+        return (self._ignoredFile(path) or key in self._pendingRenamePaths or key in self._renamedOldPaths
                 or (key in self._renameIdentified and key in self._providerResolved
                     and not self._confirmedRenameRecord(path)))
 
@@ -2400,8 +2570,11 @@ class Library(QObject):
 
     def _renameDetected(self, files, *, manual=False):
         from .rename_plan import detect_placeholders
+        # Keep ignored siblings as numbering evidence, but never offer them
+        # for a move. Ignoring 01 in 01/02/03 must not invent movies 02/03.
         return tuple(p for p in detect_placeholders(files, allow_bare=manual)
-                     if self._bareNeedsName(self._parsedByKey.get(self._renameKey(p.path)), p))
+                     if not self._ignoredFile(p.path)
+                     and self._bareNeedsName(self._parsedByKey.get(self._renameKey(p.path)), p))
 
     @staticmethod
     def _opaqueRenameName(stem):
@@ -2513,6 +2686,8 @@ class Library(QObject):
             needed = []
             for path in paths:
                 key = self._renameKey(path)
+                if key in self._ignoredPaths:
+                    continue
                 it = self._parsedByKey.get(key) or {}
                 ph = ph_by_key.get(key)
                 reason = self._unrecognizedRenameReason(path, it)
@@ -2583,6 +2758,8 @@ class Library(QObject):
             placeholders = {self._renameKey(ph.path): ph for ph in detect_placeholders(media, allow_bare=True)}
             rows = []
             for path in media:
+                if self._ignoredFile(path):
+                    continue
                 key = self._renameKey(path)
                 it = self._parsedByKey.get(key) or parse(path, self.root())
                 rows.append(self._renameInventoryRow(path, it, placeholders.get(key),
@@ -2676,7 +2853,8 @@ class Library(QObject):
             from .rename_plan import detect_placeholders
             ineligible = {self._renameKey(ph.path) for ph in detect_placeholders(media, allow_bare=True)
                           if not self._bareNeedsName(self._parsedByKey.get(self._renameKey(ph.path)), ph)}
-            selected = tuple(p for p in media if self._renameKey(p) not in ineligible)
+            selected = tuple(p for p in media if self._renameKey(p) not in ineligible
+                             and not self._ignoredFile(p))
             plan = plan_rename(selected, siblings, title, int(seasonText) if seasonText else None,
                                regular_siblings=regular, allow_bare=bool(manual))
             if plan.errors or plan.needs_season or not plan.pairs:
@@ -2745,8 +2923,8 @@ class Library(QObject):
                     if sum(len(row[2]) for row in folders.values()) > 16384:
                         raise ValueError("The selected folders contain too many files for one safe preview. Split the batch.")
                 listing = folders[folder]
-                if path not in listing[1]:
-                    raise ValueError("A selected file is no longer available for rename. Refresh the list.")
+                if path not in listing[1] or self._ignoredFile(path):
+                    raise ValueError("A selected file is no longer available for rename. Refresh the list or restore ignored files first.")
                 stamp = item.get("stamp")
                 if not isinstance(stamp, str) or stamp != self._renameSelectionStamp(path):
                     raise ValueError("A selected file changed. Refresh the list and select it again.")
@@ -3005,6 +3183,8 @@ class Library(QObject):
         try:
             for folder in folders:
                 self._renameFolder(folder)
+            if any(os.path.splitext(b)[1].lower() in VIDEO_EXT and self._ignoredFile(b) for _, b in forward):
+                return self._renameProblem("Restore the ignored file before undoing its rename.")
             self._checkRenameHistory([(b, a) for a, b in forward])
             self._renameBusy = True
             result = undo_rename(os.path.join(self._settings.folder, "rename-journal"), tx)
