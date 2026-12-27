@@ -11,13 +11,13 @@ from dataclasses import dataclass
 import os
 import re
 import unicodedata
+from .episode_code import SEASON_EPISODE, titleless_episode_code
 
 
 # Match Library's video and subtitle extension sets without importing its Qt/UI.
 _VIDEO = frozenset(".mkv .mp4 .avi .mov .webm .m4v .ts .m2ts .wmv .flv .mpg .mpeg .ogv".split())
 _SUB = frozenset(".srt .ass .ssa .vtt .sub .idx .sup".split())
 _PLACEHOLDER = re.compile(r"(?:[sS]([0-9]{1,2})|[0-9]{1,3}) *\( *([0-9]+) *\)")
-_SEASON_EPISODE = re.compile(r"s([0-9]{1,2})[ _-]?e([0-9]{1,3})", re.I | re.ASCII)
 _BARE_NUMBER = re.compile(r"[0-9]+")
 _PAREN_NUMBER = re.compile(r"\( *([0-9]+) *\)")
 _PREFIX_NUMBER = re.compile(
@@ -25,10 +25,9 @@ _PREFIX_NUMBER = re.compile(
 # If the chosen title already contains an explicit episode marker, Library's
 # filename parser may read that earlier marker instead of the appended code.
 _TITLE_EPISODE = re.compile(
-    r"(?:^|[ ._\-\[(])(?:s[0-9]{1,2}[ ._-]?e[0-9]{1,3}|[0-9]{1,2}x[0-9]{2,3})(?=$|[ ._\-\])])",
-    re.I)
+    r"(?:^|[ ._\-\[(])[0-9]{1,2}x[0-9]{2,3}(?=$|[ ._\-\])])", re.I)
 _EXISTING_EPISODE = (
-    re.compile(r"(?:^|[ ._\-\[(])s([0-9]{1,2})[ ._-]?e([0-9]{1,3})(?:[-e]+([0-9]{1,3}))?(?=$|[ ._\-\])])", re.I),
+    SEASON_EPISODE,
     re.compile(r"(?:^|[ ._\-\[(])([0-9]{1,2})x([0-9]{2,3})(?=$|[ ._\-\])])", re.I),
 )
 _DEVICES = re.compile(r"(?i)^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9\u00b9\u00b2\u00b3])$")
@@ -116,7 +115,7 @@ def _path(value):
 
 
 def _legacy_shape(stem):
-    return _PLACEHOLDER.fullmatch(stem) or _SEASON_EPISODE.fullmatch(stem)
+    return _PLACEHOLDER.fullmatch(stem) or titleless_episode_code(stem)
 
 
 def _context_shape(stem):
@@ -373,7 +372,7 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
         problem = _name_error(title)
         if problem:
             errors.append(problem)
-        elif _TITLE_EPISODE.search(title):
+        elif SEASON_EPISODE.search(title) or _TITLE_EPISODE.search(title):
             errors.append("Enter the show title without a season or episode code.")
 
     families = {p.family for p in items}
@@ -410,20 +409,29 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
     rows, proposed = [], []
     selected_items = {_path_key(p.path) for p in items}
     by_stem, subtitle_groups, existing_episodes = {}, {}, set()
+    # Full stems can now contain dots (release suffixes). Index exact matching
+    # video owners separately so a subtitle cannot attach to the wrong stem.
+    videos = {}
     canonical_title = _canonical_show(title)
     requested_episodes = {item.episode for item in items}
     for p in sorted(siblings, key=_path_key):
         stem, ext = os.path.splitext(os.path.basename(p))
         if ext.casefold() in _VIDEO:
             by_stem.setdefault(_key(stem), []).append(p)
+            videos.setdefault((_path_key(os.path.dirname(p)), _key(stem)), []).append(p)
             if _path_key(p) not in selected_items:
                 code = _existing_episode(stem)
                 if code and code[0] == canonical_title and code[1] == chosen_season:
                     existing_episodes.update(ep for ep in requested_episodes if code[2] <= ep <= code[3])
-        elif ext.casefold() in _SUB:
-            # Exact placeholder stems contain no dots. Index once instead of
-            # repeatedly walking every sibling for each selected video.
-            subtitle_groups.setdefault(_key(stem.split(".", 1)[0]), []).append(p)
+    for p in sorted(siblings, key=_path_key):
+        if os.path.splitext(p)[1].casefold() not in _SUB:
+            continue
+        matched, unknown = _subtitle_owners(p, videos)
+        for video, suffix in matched:
+            if _path_key(video) in selected_items:
+                subtitle_groups.setdefault(_path_key(video), []).append((p, suffix, len(matched)))
+        if any(_path_key(video) in selected_items for video in unknown) and not matched:
+            skipped.append(f"{os.path.basename(p)}: unrecognized subtitle suffix.")
     companion_seen = set()
     for item in sorted(items, key=lambda p: p.episode):
         p = item.path
@@ -432,17 +440,11 @@ def plan_rename(media_paths, sibling_paths, title, season=None, *, regular_sibli
         target = os.path.join(os.path.dirname(p), new + ext)
         proposed.append((p, target))
         sidecars = []
-        for sibling in subtitle_groups.get(_key(old), ()):
-            suffix = _companion_suffix(p, sibling)
-            stem, sub_ext = os.path.splitext(os.path.basename(sibling))
-            if suffix is None:
-                if sub_ext.casefold() in _SUB and _key(stem).startswith(_key(old) + "."):
-                    skipped.append(f"{os.path.basename(sibling)}: unrecognized subtitle suffix.")
-                continue
+        for sibling, suffix, owners in subtitle_groups.get(_path_key(p), ()):
             if _path_key(sibling) not in regular:
                 errors.append(f"{os.path.basename(sibling)}: not a regular subtitle file.")
                 continue
-            if len(by_stem.get(_key(old), ())) != 1 or _path_key(sibling) in companion_seen:
+            if owners != 1 or len(by_stem.get(_key(old), ())) != 1 or _path_key(sibling) in companion_seen:
                 errors.append(f"{os.path.basename(sibling)}: ambiguous video/subtitle match.")
                 continue
             companion_seen.add(_path_key(sibling))

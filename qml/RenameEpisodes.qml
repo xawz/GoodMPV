@@ -15,6 +15,7 @@ Popup {
     property bool initialReview: false
     property var choices: []
     property var manualFiles: []
+    property var manualGroup: ({})
     property string manualFolder: ""
     property var selectedRows: []
     property var selectedGroup: ({})
@@ -46,8 +47,11 @@ Popup {
     readonly property var ignored: controller && typeof controller.ignoredVideos !== "undefined" ? controller.ignoredVideos : []
     readonly property var displayedGroups: {
         var q = fileFilter.text.trim().toLowerCase()
-        if (!q) return choices
-        return choices.filter(g => {
+        var groups = choices.slice()
+        if (manualGroup.bulk === true && manualGroup.folder && !groups.some(g => String(g.folder).toLowerCase() === String(manualGroup.folder).toLowerCase()))
+            groups.unshift(manualGroup)
+        if (!q) return groups
+        return groups.filter(g => {
             if ((String(g.label || "") + " " + String(g.folder || "")).toLowerCase().indexOf(q) >= 0) return true
             var files = g.files || []
             return files.some(r => rowName(r).toLowerCase().indexOf(q) >= 0)
@@ -101,8 +105,10 @@ Popup {
         if (!controller || scanning) return
         choices = controller.renameCandidates || []
         if (manualFolder !== "") {
-            try { var files = controller.renameFiles(manualFolder); manualFiles = files && files.length !== undefined ? files : [] }
-            catch(e) { manualFiles = [] }
+            try {
+                var files = controller.renameFiles(manualFolder); manualFiles = files && files.length !== undefined ? files : []
+                var group = controller.inspectRenameFolder(manualFolder); manualGroup = group && group.bulk === true ? group : ({})
+            } catch(e) { manualFiles = []; manualGroup = ({}) }
         }
         filePage = 0; groupPage = 0; ignoredPage = 0
     }
@@ -115,7 +121,7 @@ Popup {
         clearDrafts(); if (catalog) catalog.cancel()
         selectedRows = []; selectedGroup = ({}); selectedChoice = ({})
         choices = folders || (controller ? controller.renameCandidates : []) || []
-        manualFiles = []; manualFolder = ""; outcome = ({}); initialReview = firstReview === true
+        manualFiles = []; manualGroup = ({}); manualFolder = ""; outcome = ({}); initialReview = firstReview === true
         ignoredTarget = ({}); ignoredFilter.text = ""
         queryEntry.text = ""; fileFilter.text = ""; filePage = 0; groupPage = 0; ignoredPage = 0; setStage("choose"); open()
     }
@@ -124,7 +130,9 @@ Popup {
         try {
             var rows = controller.renameFiles(folder)
             if (!rows || rows.length === undefined) { notice = "Could not safely inspect that folder."; return }
-            manualFolder = folder; manualFiles = rows; filePage = 0
+            manualFolder = folder; manualFiles = rows; filePage = 0; groupPage = 0
+            var group = controller.inspectRenameFolder(folder)
+            manualGroup = group && group.bulk === true ? group : ({})
             if (!rows.length) notice = "No eligible videos were found in this folder."
         } catch(e) { notice = "Could not safely inspect that folder." }
     }
@@ -137,7 +145,7 @@ Popup {
         setStage("identify")
     }
     function choose(info) {
-        if (!info || info.error || !info.files || !info.files.length) {
+        if (!info || info.error || info.bulk === false || !info.files || !info.files.length) {
             notice = info && info.error ? String(info.error) : "This group is unavailable. Rescan or choose an individual file."; return
         }
         selectFiles(info.files, info)
@@ -259,7 +267,7 @@ Popup {
     }
     onClosed: {
         clearDrafts(); if (catalog) catalog.cancel()
-        stage = "choose"; choices = []; manualFiles = []; manualFolder = ""
+        stage = "choose"; choices = []; manualFiles = []; manualGroup = ({}); manualFolder = ""
         selectedRows = []; selectedGroup = ({}); selectedChoice = ({}); ignoredTarget = ({}); outcome = ({}); notice = ""; noticeSuccess = false
     }
 
@@ -318,7 +326,7 @@ Popup {
                     BodyText { visible: dlg.manualFolder !== ""; text: "Also reviewing: " + dlg.manualFolder; font.pixelSize: 12 }
                     Field { id: fileFilter; objectName: "libraryRenameFileFilter"; visible: dlg.choices.length + dlg.unresolved.length + dlg.manualFiles.length > 0; width: parent.width; placeholderText: "Filter filenames or folders"; onTextChanged: { dlg.filePage = 0; dlg.groupPage = 0 } }
                     Heading { visible: dlg.displayedGroups.length > 0; text: "Numbered groups (" + dlg.displayedGroups.length + ")" }
-                    BodyText { visible: dlg.displayedGroups.length > 0; text: "Select one Simkl title and confirm the season for a group. Existing episode numbers will be preserved. Each card selects the full group." }
+                    BodyText { visible: dlg.displayedGroups.length > 0; text: "Select one Simkl title and confirm the season for a group. Existing episode numbers will be preserved. Each card selects every video in that numbered group; unrelated files remain separate." }
                     PageNav { page: dlg.groupPage; count: dlg.displayedGroups.length; onSwitchPage: v => dlg.groupPage = v }
                     Column {
                         objectName: "libraryRenameCandidates"; width: parent.width; spacing: 6

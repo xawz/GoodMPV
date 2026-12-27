@@ -11,6 +11,7 @@ Watch progress (resume point, watched) is kept in history.json next to the setti
 from __future__ import annotations
 
 from .console import log as _log
+from .episode_code import SEASON_EPISODE as SE, release_only_prefix, titleless_episode_code
 import ctypes
 import hashlib
 import json
@@ -69,7 +70,6 @@ _JUNK = re.compile(
 _GENERIC_DIR = re.compile(r"^(new folder( \(\d+\))?|(?:season|s)[ ._-]?\d+|specials?|extras?|movies?|films?|tv(?: ?shows?)?|shows|series|anime|"
                           r"downloads?|videos?|torrents?|complete|disc ?\d+|cd ?\d+)$", re.I)
 
-SE = re.compile(r"(?:^|[ ._\-\[(])[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})(?:[-Ee]+(\d{1,3}))?(?=$|[ ._\-\])])")
 XE = re.compile(r"(?:^|[ ._\-\[(])(\d{1,2})x(\d{2,3})(?=$|[ ._\-\])])")
 PAREN_SE = re.compile(r"(?:^|[ ._\-\[])[Ss](\d{1,2})[ ._-]*\((\d{1,3})(?:\)|(?=$))(?=$|[ ._\-\])])")
 ANIME_EP = re.compile(r"\s-\s(?:E|Ep|EP)?(\d{1,4})(?:v\d)?(?=\s|$|\[|\(|\.)")
@@ -112,10 +112,13 @@ def parse(path, root="", meta=None):
     if not name:
         return info
     m = _parse_name(path, root, name)
+    if m.get("ambiguousEpisodeCode"):
+        return info
     out = dict(info)
     out["fromMeta"] = True
     if m["kind"] == "episode" and (SE.search(name) or XE.search(name) or m.get("show") not in (None, "", "Unknown")):
         show = m["show"] if m.get("show") not in ("", "Unknown") else info.get("show", "Unknown")
+        out.pop("ambiguousEpisodeCode", None)
         out.update(kind="episode", season=m["season"], episode=m["episode"], show=show,
                    epTitle=m.get("epTitle") or info.get("epTitle", ""),
                    category=info["category"] if info["kind"] == "episode" else m["category"])
@@ -172,7 +175,14 @@ def _parse_name(path, root="", name=None):
     info["hdr"] = hdr
     info["remux"] = bool(re.search(r"\bremux\b", name, re.I))
 
-    m = SE.search(name) or XE.search(name)
+    codes = tuple(SE.finditer(name))
+    if len(codes) > 1:
+        # Do not guess which of two independent explicit season/episode codes
+        # identifies this file or permit an automatic provider lookup.
+        info.update(kind="episode", season=-1, episode=0, epTitle="", show="Unknown",
+                    category="anime" if (in_anime or group) else "tv", ambiguousEpisodeCode=True)
+        return info
+    m = codes[0] if codes else XE.search(name)
     if not m and not in_movies and not (root and re.fullmatch(r"movies?|films?", os.path.basename(os.path.normpath(root)), re.I)):
         # "S1 (23)" (often a generic download name) can identify an episode only
         # if the name or folders identify the show. Do not invent a movie from it.
@@ -181,9 +191,10 @@ def _parse_name(path, root="", name=None):
             m = pm
     if m:
         season, ep = int(m.group(1)), int(m.group(2))
-        show = _clean(name[:m.start()])
+        prefix = name[:m.start()]
+        show = "" if m.re is SE and release_only_prefix(prefix) else _clean(prefix)
         after = name[m.end():]
-        epname = _clean(after)
+        epname = "" if m.re is SE and release_only_prefix(after) else _clean(after)
         info.update(kind="episode", season=season, episode=ep, epTitle=epname if not YEAR.fullmatch(epname or "x") else "")
     else:
         am = ANIME_EP.search(GROUP.sub("", name)) if (group or in_anime) else None
@@ -1704,13 +1715,50 @@ class Library(QObject):
         _log("library", f"Selected catalog identity applied to {len(affected)} local files ({identity['kind']}).")
         return affected
 
+    def _repairEpisodeCacheItem(self, it):
+        """Reconcile only stale movie records with newly recognized S/E codes.
+
+        A fresh scan still reads the file's existing tag cache; a meaningful
+        embedded movie title and an exact user-confirmed identity must not be
+        overwritten by migration. Nothing is written here.
+        """
+        if it.get("kind") != "movie" or not it.get("path"):
+            return it
+        path = it["path"]
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if not SE.search(stem):
+            return it
+        fresh = parse(path, self.root())
+        if fresh.get("kind") != "episode":
+            return it
+        if it.get("fromMeta"):
+            label = str(it.get("title") or "").strip()
+            ph, tagged = titleless_episode_code(stem), titleless_episode_code(label)
+            echo = bool(ph and tagged and tuple(map(int, ph.group(1, 2))) == tuple(map(int, tagged.group(1, 2))))
+            if label and not echo and label.casefold() != _title_case(_clean(stem)).casefold():
+                return it
+        return fresh
+
     def _build(self, parsed):
         self._dirFiles = {}
         self._memo = {}
         shows, movies = {}, {}
         # Reclassify cached indexes as well as freshly scanned indexes before
         # constructing any cards or initiating metadata/poster work.
-        self._allParsed = {it["path"]: it for it in parsed}
+        # Reconcile only cached movie cards whose filename is now an explicit
+        # episode code, before provider scope resolution or automatic requests.
+        obsolete = set(getattr(self, "_staleEpisodePosters", ()))
+        repaired = []
+        for it in parsed:
+            fixed = self._repairEpisodeCacheItem(it)
+            if fixed is not it:
+                try:
+                    obsolete.add(self.posterFor(it))
+                except (KeyError, TypeError, ValueError):
+                    pass
+            repaired.append(fixed)
+        self._staleEpisodePosters = frozenset(obsolete)
+        self._allParsed = {it["path"]: it for it in repaired}
         # Verify the exact ignored file identity before constructing the
         # provider or presentation index. Raw parser/cache entries are kept
         # only to make this local preference reversible.
@@ -1819,7 +1867,7 @@ class Library(QObject):
             out[k].sort(key=lambda x: x["title"].lower())
         self._items = out
         self._posterAllowed = frozenset(self.posterFor(x) for lst in out.values() for x in lst)
-        self._pendingPosterFiles = frozenset(pending_posters)
+        self._pendingPosterFiles = frozenset(pending_posters | obsolete)
 
     # ------------------------------------------------------------ history
     def _h(self, path):
@@ -2537,6 +2585,10 @@ class Library(QObject):
         if self._providerResolved.get(self._renameKey(placeholder.path)):
             return False
         if not placeholder.bare:
+            # Explicit codes are strong numbering evidence, not permission to
+            # overwrite a credible different embedded movie identity.
+            if it and it.get("kind") == "movie" and it.get("fromMeta"):
+                return self._placeholderLabel(it.get("title"), placeholder, "title")
             return True
         if not it:
             return True
@@ -2610,13 +2662,15 @@ class Library(QObject):
         stem = os.path.splitext(os.path.basename(path))[0]
         kind = it.get("kind")
         if kind in ("episode", "special"):
+            if it.get("ambiguousEpisodeCode"):
+                return "Multiple episode codes; choose its exact identity"
             show = str(it.get("show") or "").strip()
             if show and show.casefold() != "unknown":
                 return ""
             # "Unknown S01E01" can literally be someone's named show;
             # don't confuse that supplied title with our fallback sentinel.
             marker = SE.search(stem) or XE.search(stem)
-            if marker and _clean(stem[:marker.start()]):
+            if marker and _clean(stem[:marker.start()]) and not (marker.re is SE and release_only_prefix(stem[:marker.start()])):
                 return ""
             if it.get("fromMeta") and show and it.get("year"):
                 return ""
@@ -2671,8 +2725,14 @@ class Library(QObject):
     def _candidate(folder, detected, manual=False):
         seasons = {p.season for p in detected}
         season = str(next(iter(seasons))) if len(seasons) == 1 and None not in seasons else ""
+        # Only one compatible numbering family/season and unique real episode
+        # indices may share a single Simkl selection. Mixed/duplicate files
+        # remain eligible for explicit individual identification.
+        bulk = (bool(detected) and len({p.family for p in detected}) == 1
+                and len(seasons - {None}) <= 1
+                and len({p.episode for p in detected}) == len(detected))
         return {"folder": folder, "label": os.path.basename(folder.rstrip("/\\")) or folder,
-                "count": len(detected), "season": season, "manual": manual}
+                "count": len(detected), "season": season, "manual": manual, "bulk": bulk}
 
     def _updateRenameCandidates(self):
         groups = {}
@@ -2722,8 +2782,9 @@ class Library(QObject):
                     if ph is not None:
                         group_files.append(row)
             if detected:
-                rows.append(dict(self._candidate(folder, detected),
-                                 files=sorted(group_files, key=self._renameInventorySort)))
+                candidate = self._candidate(folder, detected)
+                if candidate["bulk"]:
+                    rows.append(dict(candidate, files=sorted(group_files, key=self._renameInventorySort)))
         self._pendingRenamePaths = frozenset(pending)
         self._unresolvedVideos = sorted(unresolved, key=self._renameInventorySort)
         self._renameCandidates = sorted(rows, key=lambda r: (r["label"].casefold(), r["folder"].casefold()))
@@ -2744,8 +2805,14 @@ class Library(QObject):
             detected = self._renameDetected(media, manual=True)
             files = [self._renameInventoryRow(ph.path, self._parsedByKey.get(self._renameKey(ph.path)), ph)
                      for ph in detected]
-            return dict(self._candidate(folder, detected, manual=True),
-                        files=sorted(files, key=self._renameInventorySort))
+            # Explicit folder browsing inventories every path. It is not
+            # sufficient proof that arbitrary numeric/movie names belong to
+            # one series; a bulk card requires the automatic coherent cohort.
+            candidate = self._candidate(folder, detected, manual=True)
+            auto = self._renameDetected(media)
+            candidate["bulk"] = (candidate["bulk"] and len(detected) > 1
+                                 and {self._renameKey(p.path) for p in detected} == {self._renameKey(p.path) for p in auto})
+            return dict(candidate, files=sorted(files, key=self._renameInventorySort))
         except (ValueError, OSError) as e:
             return {"error": str(e) if isinstance(e, ValueError) else "Couldn't read the selected folder."}
 
