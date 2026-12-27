@@ -18,6 +18,8 @@ Item {
     property bool moving: false
     property bool revealing: false
     property bool waitingForArt: false
+    property bool prepared: false
+    readonly property bool preparedReady: prepared && ghostArt.status===Image.Ready && String(ghostArt.source)===sourceArt
     readonly property bool active: moving || revealing || waitingForArt
     property string sourceArt: ""
     property string sourceKey: ""
@@ -97,6 +99,67 @@ Item {
         for(var i=0;i<kids.length;i++){var hit=findImage(kids[i],art,readyOnly);if(hit)return hit}
         return null
     }
+    function actualPoster(item,art,readyOnly) {
+        var exact=art?findImage(item,String(art),readyOnly):null
+        if(exact)return exact
+        // The rendered clicked portrait is the authority. A card may have
+        // both local and catalogue art fields; ignore small badges/logos.
+        var base=mapped(item),best=null,coverage=0
+        if(!base)return null
+        function visit(n) {
+            if(!n||!n.visible)return
+            if(typeof n.source!=="undefined" && typeof n.sourceSize!=="undefined" &&
+               String(n.source||"") && (!readyOnly||n.status===Image.Ready)) {
+                var box=mapped(n)
+                if(box && portraitRect(box)) {
+                    var overlap=intersects(box,base),score=overlap.width*overlap.height/(base.width*base.height)
+                    if(score>=.70 && score>coverage){best=n;coverage=score}
+                }
+            }
+            var kids=n.children||[]
+            for(var i=0;i<kids.length;i++)visit(kids[i])
+        }
+        visit(item);return best
+    }
+    function classicScope(item) {
+        for(var n=item;n&&n!==motion.parent;n=n.parent) {
+            var name=String(n.objectName||"")
+            if(/^(library.*Shelf|libraryRecentlyWatched|libraryGlobalSearchCards|libraryLocalSection-.+)$/.test(name))return name
+        }
+        return "classic-grid"
+    }
+    function shelfViewFor(item) {
+        for(var n=item;n&&n!==motion.parent;n=n.parent)
+            if(typeof n.motionShelfView!=="undefined" && n.motionShelfView && !n.expanded)
+                return n.motionShelfView
+        return null
+    }
+    function restoreClassicShelf(page,anchor) {
+        if(!page || !anchor || !anchor.scope || typeof anchor.shelfOffset!=="number" ||
+                !isFinite(anchor.shelfOffset))return
+        var match=null,nodes=0,ambiguous=false
+        function visit(item) {
+            if(!item||!item.visible||++nodes>1800||ambiguous)return
+            if(item.objectName===anchor.scope && typeof item.motionShelfView!=="undefined" &&
+                    item.motionShelfView && !item.expanded) {
+                if(match)ambiguous=true
+                else match=item.motionShelfView
+                return
+            }
+            var kids=item.children||[]
+            for(var i=0;i<kids.length;i++)visit(kids[i])
+        }
+        visit(page)
+        if(!match||ambiguous||nodes>1800||!match.visible||match.width<=0)return
+        if(typeof match.forceLayout==="function")match.forceLayout()
+        var wanted=match.originX+Math.max(0,Math.min(anchor.shelfOffset,
+                                                  match.contentWidth-match.width))
+        if(isFinite(wanted)&&Math.abs(match.contentX-wanted)>.5) {
+            match.cancelFlick()
+            match.contentX=wanted
+            if(typeof match.forceLayout==="function")match.forceLayout()
+        }
+    }
     function capture(item,art,key,keepItem) {
         var exact=String(key||"")
         // On an interrupted reverse, sample the actual fully visible bridge,
@@ -105,17 +168,20 @@ Item {
             return {rect:Qt.rect(ghost.x,ghost.y,ghost.width,ghost.height),art:sourceArt,
                     key:exact,viewport:Qt.size(width,height),decodeW:Number(decodeSize.width),decodeH:Number(decodeSize.height)}
         }
-        if(!item || !art || !exact) return null
+        if(!item || !exact) return null
         var r=mapped(item)
         if(!portraitRect(r)||ratio(item,r)<(keepItem===true?.65:.72))return null
-        var img=findImage(item,String(art),keepItem!==true)
+        var img=actualPoster(item,String(art||""),keepItem!==true)
         if(!img)return null
         var size=img.sourceSize
         // Prefer the exact already displayed decode dimensions: requesting a
         // differently-sized texture can miss the cache and discard the bridge.
         if(!size || !(size.width>0 || size.height>0) || size.width>1000 || size.height>1500)
             size=Qt.size(Math.ceil(Math.max(140,Math.min(560,r.width))),0)
-        var out={rect:r,art:String(img.source),key:exact,viewport:Qt.size(width,height),decodeW:Number(size.width),decodeH:Number(size.height)}
+        var out={rect:r,art:String(img.source),key:exact,scope:classicScope(item),viewport:Qt.size(width,height),decodeW:Number(size.width),decodeH:Number(size.height)}
+        var shelf=shelfViewFor(item)
+        if(shelf && shelf.visible && isFinite(shelf.contentX) && isFinite(shelf.originX))
+            out.shelfOffset=Math.max(0,shelf.contentX-shelf.originX)
         if(keepItem===true)out.item=item
         return out
     }
@@ -130,10 +196,13 @@ Item {
             var n=String(item.objectName||"")
             if(n==="libraryPosterArt"||n==="libraryShelfArt") {
                 var card=n==="libraryPosterArt"?item.card:item.parent.card
-                if(card && String(card.id||card.sid||"")===String(anchor.key)) {
+                if(card && String(card.id||card.sid||"")===String(anchor.key) &&
+                        (!anchor.scope || classicScope(item)===anchor.scope)) {
                     var art=n==="libraryShelfArt" && !item.parent.local?String(card.poster||""):String(card.art||card.poster||"")
                     var candidate=capture(item,art,anchor.key,keepItem)
-                    if(candidate && art===anchor.art) {
+                    if(candidate && (candidate.art===anchor.art ||
+                                      (anchor.identity && candidate.scope===anchor.scope) ||
+                                      (moving && keepItem!==true && item===targetItem))) {
                         var dx=candidate.rect.x-anchor.rect.x,dy=candidate.rect.y-anchor.rect.y
                         var d=(moving && keepItem!==true && item===targetItem)?-1:dx*dx+dy*dy
                         if(d<score){best=candidate;score=d}
@@ -148,6 +217,17 @@ Item {
         return best
     }
 
+    // Warm exactly one already-displayed image while the outgoing page is
+    // still visible. A failed/slow preparation never starts a late rewind.
+    function prepareSource(origin) {
+        cancel()
+        if(mode!=="full"||!origin||!origin.art||!origin.key)return false
+        var dw=Math.max(0,Math.round(Number(origin.decodeW)||0)),dh=Math.max(0,Math.round(Number(origin.decodeH)||0))
+        if(!dw&&!dh)dw=Math.ceil(Math.max(160,Math.min(420,origin.rect.width)))
+        decodeSize=Qt.size(dw,dh);sourceKey=String(origin.key)
+        prepared=true;sourceArt=String(origin.art)
+        return preparedReady
+    }
     function removeLayers() {
         layerWait.stop()
         var saved=activeLayers;activeLayers=[]
@@ -156,7 +236,7 @@ Item {
     function cancel() {
         settleSent=true;++artEpoch
         artWait.stop();geometry.stop();reducedArrival.stop();fallbackArrival.stop()
-        revealing=false;moving=false;waitingForArt=false;fallbackPage=false
+        revealing=false;moving=false;waitingForArt=false;fallbackPage=false;prepared=false
         removeLayers()
         pageItem=null;targetItem=null
         offsetX=0;offsetY=0;pageOpacity=1;targetOpacity=1
@@ -175,7 +255,7 @@ Item {
         // Binding restores the destination in this same render turn. The
         // selected bitmap was fully opaque to the endpoint (unless exact-ID
         // artwork aliases require a short final cross-fade).
-        moving=false;waitingForArt=false;artWait.stop();targetItem=null
+        moving=false;waitingForArt=false;prepared=false;artWait.stop();targetItem=null
         targetOpacity=1;ghost.opacity=1;sourceArt="";sourceKey="";targetArt="";decodeSize=Qt.size(0,0);differentArt=false;fadeAlias=false
         maybeSettle()
     }
@@ -201,13 +281,15 @@ Item {
     }
     function isHeading(item) {
         var n=String(item.objectName||"")
-        if(n==="libraryMotionHeading"||n==="libraryAltFilters")return true
+        if(n==="libraryMotionHeading"||n==="libraryAltFilters"||n==="libraryMotionShelfArrow")return true
+        var kids=item.children||[]
+        for(var j=0;j<kids.length;j++)if(kids[j].objectName==="libraryMotionHeadingText")return true
         return typeof item.text!=="undefined" && typeof item.font!=="undefined" &&
                 item.font && Number(item.font.pixelSize)>=18 && String(item.text||"")!==""
     }
     function viable(item) {
         var r=mapped(item)
-        return r && r.width>=15 && r.height>=10 && ratio(item,r)>=.12 && item.opacity>0
+        return r && r.width>=15 && r.height>=(item.objectName==="libraryMotionEpisodeDivider"?1:10) && ratio(item,r)>=.015 && item.opacity>0
     }
     function candidates(root,predicate,excludes,maxCount) {
         var matches=[],seen=0
@@ -225,12 +307,12 @@ Item {
         matches.sort(function(a,b){var x=mapped(a),y=mapped(b);return Math.abs(x.y-y.y)>14?x.y-y.y:x.x-y.x})
         return matches
     }
-    function addLayer(entries,item,index,dir,heading,dense,baseDelay,capDelay,forced) {
+    function addLayer(entries,item,index,dir,heading,dense,baseDelay,capDelay,forced,minOpacity) {
         if(!item || (!forced && !viable(item)) || entries.some(function(e){return related(e.subject,item)}))return
         var delay=Math.round(Math.min(capDelay,baseDelay+index*(dense?11:24))/approvedSpeed)
         var duration=Math.round((heading?330:dense?310:360)/approvedSpeed)
         var layer=layerFactory.createObject(motion,{
-            subject:item,baseOpacity:item.opacity,initialOpacity:heading?.12:.06,
+            subject:item,baseOpacity:item.opacity,initialOpacity:minOpacity!==undefined?minOpacity:(heading?.12:.06),
             dx:dir*(heading?12:dense?13:20),dy:heading?8:dense?13:18,
             initialScale:heading||dense?1:.985,delayMs:delay,durationMs:duration
         })
@@ -267,18 +349,27 @@ Item {
             var poster=candidates(page,function(e){return e.objectName==="libraryShowArt"},excluded,1)
             if(poster.length)addLayer(rows,poster[0],0,dir,false,false,65,65)
             var done=excluded.concat(rows.map(function(x){return x.subject}))
-            var side=candidates(page,function(e){return e.objectName==="librarySideDetails"},done,1)
-            if(side.length)addLayer(rows,side[0],2,dir,false,true,165,285)
+            var extras=candidates(page,function(e){return /^(librarySideDetails|libraryNextCard|librarySeasonTabs|libraryMotionSeasonHeading|libraryMotionEpisodeDivider)$/.test(String(e.objectName||""))},done,8)
+            extras.forEach(function(e,i){addLayer(rows,e,i+1,dir,false,true,135,225)})
             done=excluded.concat(rows.map(function(x){return x.subject}))
-            candidates(page,isHeading,done,3).forEach(function(e,i){addLayer(rows,e,i+1,dir,true,false,135,205)})
-            var episodes=candidates(page,function(e){return e.objectName==="libraryEpisodeRow"||e.objectName==="libraryNextCard"},
-                                    done,10)
+            candidates(page,isHeading,done,8).forEach(function(e,i){addLayer(rows,e,i+1,dir,true,false,135,205)})
+            done=excluded.concat(rows.map(function(x){return x.subject}))
+            var episodes=candidates(page,function(e){return e.objectName==="libraryEpisodeRow"},done,36)
             episodes.forEach(function(e,i){addLayer(rows,e,i+2,dir,false,true,165,285)})
         } else {
-            var cards=candidates(page,isCard,excluded,24)
-            var heads=candidates(page,isHeading,excluded.concat(cards),5)
-            heads.forEach(function(e,i){addLayer(rows,e,i,dir,true,false,15,115)})
-            cards.forEach(function(e,i){addLayer(rows,e,i+1,dir,false,String(e.objectName).indexOf("controlRoomRow-")===0,42,245)})
+            // Include the entire intersecting viewport, not just the first 24
+            // cards/5 headers. At 4K a bounded 64 is still one/two screens.
+            // A readable low-opacity shelf avoids black upper / bright lower pop.
+            var cards=candidates(page,isCard,excluded,65)
+            var heads=candidates(page,isHeading,excluded.concat(cards),21)
+            // Extra-dense 4K/zoom-out fallback: coherent viewport fade with
+            // the independent shared poster still fully bright. Never leave
+            // uncovered lower rows or exceed the bounded layer budget.
+            if(cards.length>64||heads.length>20){
+                fallbackPage=true;pageOpacity=.20;offsetX=0;offsetY=0;fallbackArrival.restart();return
+            }
+            heads.forEach(function(e,i){addLayer(rows,e,i,dir,true,false,15,115,false,.27)})
+            cards.forEach(function(e,i){addLayer(rows,e,i+1,dir,false,String(e.objectName).indexOf("controlRoomRow-")===0,42,245,false,.20)})
         }
         activeLayers=rows
         if(rows.length) {
@@ -293,13 +384,17 @@ Item {
         }
     }
     function reveal(page,origin,target,reverse,kind,detailCopy) {
-        cancel()
+        // A preflight miss must be a normal layered arrival, never a late
+        // moving image after the final target has already been composed.
+        var ready=mode==="full" && origin && preparedReady && sourceArt===String(origin.art) && sourceKey===String(origin.key)
+        if(!ready)cancel()
+        else prepared=false
         if(mode==="off"||!page||!visible)return
         settleSent=false;pageItem=page;revealing=true
         if(mode==="reduced"){fallbackPage=true;pageOpacity=.72;reducedArrival.restart();return}
         var sameIdentity=origin&&target&&String(origin.key||"")!==""&&String(origin.key)===String(target.key)
         var artAlias=sameIdentity&&origin.identity&&String(origin.identity)===String(target.identity)
-        var shared=sameIdentity&&target.item&&portraitRect(origin.rect)&&portraitRect(target.rect)&&
+        var shared=ready&&sameIdentity&&target.item&&portraitRect(origin.rect)&&portraitRect(target.rect)&&
                    (String(origin.art)===String(target.art)||artAlias)
         if(shared) {
             var sx=origin.rect.width/target.rect.width,sy=origin.rect.height/target.rect.height
@@ -311,23 +406,24 @@ Item {
         // Exclude the exact destination card, its ancestors and descendants:
         // nothing can translate/dim the poster independently of the bridge.
         buildLayers(page,shared?target:null,reverse,String(kind||"navigation"),detailCopy)
-        if(!shared){maybeSettle();return}
+        if(!shared){
+            if(ready){sourceArt="";sourceKey="";decodeSize=Qt.size(0,0)}
+            maybeSettle();return
+        }
         fromRect=origin.rect;toRect=target.rect
         targetItem=target.item;sourceKey=String(origin.key);targetArt=String(target.art)
         differentArt=String(origin.art)!==targetArt
         ghost.x=fromRect.x;ghost.y=fromRect.y;ghost.width=fromRect.width;ghost.height=fromRect.height
         ghost.opacity=1;targetOpacity=1
-        var dw=Math.max(0,Math.round(Number(origin.decodeW)||0)),dh=Math.max(0,Math.round(Number(origin.decodeH)||0))
-        if(!dw&&!dh)dw=Math.ceil(Math.max(160,Math.min(420,fromRect.width)))
-        decodeSize=Qt.size(dw,dh)
-        waitingForArt=true;sourceArt=String(origin.art)
-        if(ghostArt.status===Image.Ready)startGhost()
-        else if(waitingForArt)artWait.start()
+        waitingForArt=true
+        // Image was prepared before destination visibility. No delayed
+        // status event is permitted to launch this morph later.
+        startGhost()
     }
-    onModeChanged: if(active)cancel()
-    onWidthChanged: if(active)cancel()
-    onHeightChanged: if(active)cancel()
-    onVisibleChanged: if(!visible && active)cancel()
+    onModeChanged: if(active||prepared)cancel()
+    onWidthChanged: if(active||prepared)cancel()
+    onHeightChanged: if(active||prepared)cancel()
+    onVisibleChanged: if(!visible && (active||prepared))cancel()
 
     // A transient layer owns its transforms and restores the exact authored
     // opacity binding. Append/remove only its own transforms (not the target's
@@ -414,15 +510,7 @@ Item {
             sourceSize:motion.decodeSize
             asynchronous:true;cache:true;smooth:true
             fillMode:Image.PreserveAspectCrop
-            onStatusChanged: {
-                if(!motion.waitingForArt)return
-                var epoch=motion.artEpoch
-                Qt.callLater(function(){
-                    if(!motion.waitingForArt||motion.artEpoch!==epoch)return
-                    if(ghostArt.status===Image.Ready)motion.startGhost()
-                    else if(ghostArt.status===Image.Error)motion.finishGhost()
-                })
-            }
+
         }
     }
     Timer {

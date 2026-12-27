@@ -72,7 +72,7 @@ Rectangle {
     readonly property var layoutNames: ({simkl:"Simkl original",sidebar:"Sidebar",cinematic:"Cinema stage",dashboard:"Control Room",gallery:"Poster Wall"})
     readonly property var layoutFiles: ({sidebar:"LibrarySidebar.qml",cinematic:"LibraryCinema.qml",dashboard:"LibraryDashboard.qml",gallery:"LibraryGallery.qml"})
     readonly property var layoutShelves: {
-        if (!hub.alternateHome || !hub.visible || hub.page !== "home") return ({})
+        if (!hub.alternateHome || !hub.visible || (hub.page !== "home" && !hub.pendingDetailReveal)) return ({})
         showInfo.rev
         var locals = typeof library.layoutLocalItems !== "undefined" ? library.layoutLocalItems : []
         if (typeof library.layoutLocalItems === "undefined") {
@@ -122,7 +122,7 @@ Rectangle {
     }
     onLibraryLayoutChanged: {
         restoringLayoutScroll=true; ++layoutNavSerial
-        if(navigationMotion)navigationMotion.cancel()
+        if(navigationMotion)cancelVisualPreparation()
         if(page==="home") {
             if(layoutMotionInitialized) layoutRevealPending=true
             Qt.callLater(restoreAltScroll)
@@ -130,10 +130,13 @@ Rectangle {
         }
     }
     onMotionCoveredChanged: {
-        if (motionCovered && navigationMotion) navigationMotion.cancel()
+        if (motionCovered && navigationMotion)cancelVisualPreparation()
         else revealChangedLayout()
     }
-    onVisibleChanged: { if(!visible && navigationMotion) navigationMotion.cancel(); else if(visible) Qt.callLater(revealChangedLayout) }
+    onVisibleChanged: { if(!visible && navigationMotion)cancelVisualPreparation(); else if(visible)Qt.callLater(revealChangedLayout) }
+    onWidthChanged: if(pendingDetailReveal||pendingHomeMotion)cancelVisualPreparation()
+    onHeightChanged: if(pendingDetailReveal||pendingHomeMotion)cancelVisualPreparation()
+    onMotionModeChanged: if(motionMode!=="full"&&(pendingDetailReveal||pendingHomeMotion))cancelVisualPreparation()
     property rect requestedPlayRect: Qt.rect(0,0,0,0)
     property url requestedPlayArt: ""
     function cardArt(card) { return String((card || ({})).art || (card || ({})).poster || "") }
@@ -146,6 +149,9 @@ Rectangle {
         play(String(path),list || [String(path)])
     }
     property var pendingDetailOrigin: null
+    property var pendingDetailReveal:null
+    Timer {id:detailMotionPrep;interval:16;repeat:false;onTriggered:hub.advanceDetailReveal()}
+    Timer {id:homeMotionPrep;interval:16;repeat:false;onTriggered:hub.revealHomeMotion()}
     property var lastDetailAnchor: null
     property string lastDetailIdentity: ""
     function motionKind(value) {
@@ -159,6 +165,7 @@ Rectangle {
         if(pendingDetailOrigin) {
             var raw=(card||{}).raw||({})
             pendingDetailOrigin.layoutKey=scrollKey()
+            pendingDetailOrigin.queryKey=query+"|"+searchScope+"|"+searchKind
             pendingDetailOrigin.expectedLocal=String((card||{}).source==="local"?((card||{}).localId||(card||{}).id||""):((card||{}).id||""))
             pendingDetailOrigin.expectedSid=Number((card||{}).sid||raw.sid||0)
             pendingDetailOrigin.expectedKind=motionKind(raw.kind||(card||{}).kind)
@@ -177,7 +184,7 @@ Rectangle {
         var identity=detailIdentity(route)
         if(source.identity===identity)return identity
         if(route.type==="local") {
-            if(source.expectedLocal && source.expectedLocal===String(route.id))return identity
+            if((source.expectedLocal===String(route.id)) || (source.routeLocal===String(route.id)))return identity
             var chosen=cur.providerIdentity||({})
             if(source.expectedSid && Number(chosen.id)===Number(source.expectedSid) &&
                source.expectedKind && motionKind(chosen.kind)===source.expectedKind)return identity
@@ -187,7 +194,7 @@ Rectangle {
     }
     function homePageItem() { return hub.alternateHome && alternateLoader.item ? alternateLoader.item : homeFlick }
     function returnTarget(anchor,keepItem) {
-        if(!anchor)return null
+        if(!anchor||anchor.layoutKey!==scrollKey()||(anchor.queryKey!==undefined&&anchor.queryKey!==query+"|"+searchScope+"|"+searchKind))return null
         var current=null
         if(alternateLoader.item && typeof alternateLoader.item.artForKey==="function") {
             var item=alternateLoader.item.artForKey(anchor.key)
@@ -197,6 +204,9 @@ Rectangle {
         } else current=navigationMotion.findLiveClassic(homeFlick,anchor,!!keepItem)
         if(current) {
             current.layoutKey=scrollKey()
+            current.queryKey=anchor.queryKey
+            current.scope=anchor.scope||current.scope
+            current.routeLocal=anchor.routeLocal||""
             current.identity=anchor.identity||""
             current.expectedLocal=anchor.expectedLocal||""
             current.expectedSid=anchor.expectedSid||0
@@ -205,31 +215,62 @@ Rectangle {
         return current
     }
     property var pendingHomeMotion:null
+    function cancelVisualPreparation() {
+        detailMotionPrep.stop();homeMotionPrep.stop()
+        pendingDetailReveal=null;pendingHomeMotion=null
+        navigationMotion.cancel()
+    }
+    function finishHomeMotion(request,target) {
+        homeMotionPrep.stop()
+        navigationMotion.reveal(homePageItem(),request.source,target,true)
+        pendingHomeMotion=null
+    }
     function revealHomeMotion() {
         if(!pendingHomeMotion||page!=="home")return
-        if(alternateHome && !alternateLoader.item)return
-        var request=pendingHomeMotion;pendingHomeMotion=null
-        if(alternateLoader.item && alternateHome) {
-            var key=scrollKey()
-            restoringLayoutScroll=true;activeLayoutScrollKey=key
-            if(typeof alternateLoader.item.contentY!=="undefined")
-                alternateLoader.item.contentY=Number(layoutScroll[key]||0)
-            restoringLayoutScroll=false
-        } else homeCol.forceLayout()
-        navigationMotion.reveal(homePageItem(),request.source,returnTarget(request.anchor,true),true)
+        var request=pendingHomeMotion
+        if(motionCovered || !visible){cancelVisualPreparation();return}
+        if(motionMode!=="full"){finishHomeMotion(request,null);return}
+        if(alternateHome&&!alternateLoader.item){
+            if(++request.attempts<8 && Date.now()-request.started<160)homeMotionPrep.restart()
+            else cancelVisualPreparation()
+            return
+        }
+        if(!request.placed){
+            request.placed=true
+            if(alternateLoader.item&&alternateHome){
+                var key=scrollKey();restoringLayoutScroll=true;activeLayoutScrollKey=key
+                if(typeof alternateLoader.item.contentY!=="undefined")alternateLoader.item.contentY=Number(layoutScroll[key]||0)
+                restoringLayoutScroll=false
+            } else homeCol.forceLayout()
+        }
+        // Restore only the exact clicked horizontal shelf, before measuring
+        // its current live delegate. Incoming Home stays visually hidden.
+        if(!alternateHome && request.anchor && request.anchor.layoutKey===scrollKey() &&
+                request.anchor.queryKey===query+"|"+searchScope+"|"+searchKind)
+            navigationMotion.restoreClassicShelf(homeFlick,request.anchor)
+        ++request.attempts
+        var target=returnTarget(request.anchor,true),prev=request.previous
+        // The same delegate's temporary zero/old geometry is not a target.
+        // Two actual polish/frame samples must agree before exposing it.
+        var stable=target&&prev&&target.key===prev.key&&target.art===prev.art&&
+            Math.abs(target.rect.x-prev.x)+Math.abs(target.rect.y-prev.y)+
+            Math.abs(target.rect.width-prev.w)+Math.abs(target.rect.height-prev.h)<=2
+        if(stable&&navigationMotion.preparedReady){finishHomeMotion(request,target);return}
+        if(request.attempts>=8||(request.attempts>=2&&Date.now()-request.started>=160)||!request.source||!request.anchor){finishHomeMotion(request,null);return}
+        request.previous=target?{key:target.key,art:target.art,x:target.rect.x,y:target.rect.y,w:target.rect.width,h:target.rect.height}:null
+        homeMotionPrep.restart()
     }
     function goHome() {
         if(page!=="show")return false
+        if(pendingDetailReveal){cancelVisualPreparation();page="home";restoreAltScroll();return true}
         var anchor=lastDetailAnchor,identity=detailIdentity(detailRoute())
         var source=navigationMotion.capture(bandArt,cardArt(bandArt.card),anchor?anchor.key:"")
-        if(source && anchor && anchor.identity===identity)source.identity=identity
-        navigationMotion.cancel();pendingHomeMotion={source:source,anchor:anchor}
+        if(source&&anchor&&anchor.identity===identity)source.identity=identity
+        navigationMotion.prepareSource(source)
+        pendingHomeMotion={source:source,anchor:anchor,heldInfo:si,attempts:0,started:Date.now(),placed:false,previous:null}
         page="home"
-        if(alternateHome && motionMode==="full") {
-            // Lazy native delegates need a polish turn. Keep the outgoing
-            // detail visible until the exact new poster has real geometry.
-            Qt.callLater(function(){Qt.callLater(revealHomeMotion)})
-        } else revealHomeMotion()
+        if(motionMode==="full"&&source)homeMotionPrep.restart()
+        else revealHomeMotion()
         return true
     }
     function fromAltMyList(card) { return layoutRoute==="upnext" || (layoutRoute==="home" && (libraryLayout==="sidebar" || libraryLayout==="dashboard") && (card.bucket==="upNext" || !!card.arCard)) }
@@ -237,11 +278,17 @@ Rectangle {
         if(!card)return false
         var raw=card.raw||({}),fromMyList=fromAltMyList(card)
         prepareDetail(card,origin,card.key)
-        if(card.source==="local" && card.localId) return openShow(String(card.localId),fromMyList)
+        if(card.source==="local" && card.localId) {
+            if(pendingDetailOrigin)pendingDetailOrigin.routeLocal=String(card.localId)
+            return openShow(String(card.localId),fromMyList)
+        }
         if(card.tag==="DROPPED" || card.tag==="ON HOLD") {
             return card.tag==="DROPPED" ? openDropped(Object.assign({},raw,{localId:card.localId||raw.localId||""})) : openHold(Object.assign({},raw,{localId:card.localId||raw.localId||""}))
         }
-        if(card.localId && openShow(String(card.localId),fromMyList,true))return true
+        if(card.localId){
+            if(pendingDetailOrigin)pendingDetailOrigin.routeLocal=String(card.localId)
+            if(openShow(String(card.localId),fromMyList,true))return true
+        }
         return openSimkl(raw,fromMyList)
     }
     function playLayoutCard(card, origin) {
@@ -277,6 +324,9 @@ Rectangle {
     readonly property var si: {
         showInfo.rev; tracker.rev
         if (page !== "show") {
+            // Preserve already-resolved visual metadata while the outgoing
+            // detail is held; never initiate another provider lookup on Home.
+            if(pendingHomeMotion && pendingHomeMotion.heldInfo)return pendingHomeMotion.heldInfo
             if (typeof showInfo.clearRatingLinks === "function") showInfo.clearRatingLinks()
             return ({})
         }
@@ -353,12 +403,12 @@ Rectangle {
     }
     onGlobalSearchActiveChanged: syncGlobalSearch()
     onOnlineQueryChanged: {
-        if(navigationMotion && navigationMotion.active)navigationMotion.cancel()
+        if(navigationMotion&&(navigationMotion.active||pendingDetailReveal||pendingHomeMotion))cancelVisualPreparation()
         if (page === "home" && homeFlick) homeFlick.contentY = 0
         syncGlobalSearch()
     }
     onSearchKindChanged: {
-        if(navigationMotion && navigationMotion.active)navigationMotion.cancel()
+        if(navigationMotion&&(navigationMotion.active||pendingDetailReveal||pendingHomeMotion))cancelVisualPreparation()
         if (page === "home" && homeFlick) homeFlick.contentY = 0
         syncGlobalSearch()
     }
@@ -430,33 +480,43 @@ Rectangle {
                ["tv", "anime", "movies"].indexOf(String(c.kind || "")) >= 0
     }
     function clearInvalidDetail() {
-        navigationMotion.cancel(); pendingDetailOrigin=null; lastDetailAnchor=null; lastDetailIdentity=""
+        cancelVisualPreparation(); pendingDetailOrigin=null; lastDetailAnchor=null; lastDetailIdentity=""
         confirmPop.close(); matchPop.close(); page = "home"
         curId = ""; cur = ({}); myListDetail = false
         seasonIdx = 0; seasonLabel = ""; detailSerial++
     }
+    function commitDetailReveal(source) {
+        detailMotionPrep.stop()
+        if(page!=="show"){cancelVisualPreparation();return}
+        ratingsFlow.forceLayout();bandActions.forceLayout();imdbInfo.forceLayout()
+        bandCol.forceLayout();listCol.forceLayout()
+        if(typeof sideCol.forceLayout==="function")sideCol.forceLayout()
+        var target=navigationMotion.capture(bandArt,cardArt(bandArt.card),source?source.key:"",true)
+        if(target&&source&&source.identity)target.identity=source.identity
+        navigationMotion.reveal(showFlick,source,target,false,"navigation",bandCol)
+        pendingDetailReveal=null
+    }
+    function advanceDetailReveal() {
+        if(!pendingDetailReveal||page!=="show")return
+        var request=pendingDetailReveal
+        if(request.serial!==detailSerial||motionCovered||!visible){cancelVisualPreparation();return}
+        ++request.attempts
+        if(motionMode!=="full"||navigationMotion.preparedReady||request.attempts>=8||Date.now()-request.started>=160)commitDetailReveal(request.source)
+        else detailMotionPrep.restart()
+    }
     function finishDetailOpen() {
-        var source=pendingDetailOrigin; pendingDetailOrigin=null
-        saveAltScroll(); navigationMotion.cancel()
-        confirmPop.close(); matchPop.close(); detailSerial++
-        page = "show"; showFlick.contentY = 0
+        var source=pendingDetailOrigin;pendingDetailOrigin=null
+        saveAltScroll();detailMotionPrep.stop();homeMotionPrep.stop();pendingHomeMotion=null
+        navigationMotion.prepareSource(source)
+        confirmPop.close();matchPop.close();detailSerial++
+        pendingDetailReveal=motionMode==="full"&&source&&!searchOpen?{source:source,serial:detailSerial,attempts:0,started:Date.now()}:null
+        page="show";showFlick.contentY=0
         var route=detailRoute()
         lastDetailIdentity=detailIdentity(route)
         if(source)source.identity=verifiedMotionIdentity(source,route)
-        lastDetailAnchor=source
-        detailOpened()
-        // Initialize the real title/control layers in this same event turn.
-        // A delayed reveal paints the fully-settled destination for a frame,
-        // then visibly rewinds it; force the affected positioners first.
-        ratingsFlow.forceLayout()
-        bandActions.forceLayout()
-        imdbInfo.forceLayout()
-        bandCol.forceLayout()
-        listCol.forceLayout()
-        if(typeof sideCol.forceLayout==="function")sideCol.forceLayout()
-        var target=navigationMotion.capture(bandArt,cardArt(bandArt.card),source?source.key:"",true)
-        if(target && source && source.identity)target.identity=source.identity
-        navigationMotion.reveal(showFlick,source,target,false,"navigation",bandCol)
+        lastDetailAnchor=source;detailOpened()
+        if(pendingDetailReveal&&!navigationMotion.preparedReady)detailMotionPrep.restart()
+        else commitDetailReveal(source)
         return true
     }
 
@@ -483,7 +543,12 @@ Rectangle {
     function openSimkl(c, fromMyList) {
         if (!validRemote(c)) { clearInvalidDetail(); return false }
         var id = showInfo.localFor(c.sid, c.title || "")
-        if (id && openShow(id, fromMyList === true, true)) return true
+        if(id) {
+            // Preserve the actual chosen route; never make an extra artwork match.
+            if(pendingDetailOrigin&&Number(c.sid)===pendingDetailOrigin.expectedSid&&motionKind(c.kind)===pendingDetailOrigin.expectedKind)
+                pendingDetailOrigin.routeLocal=String(id)
+            if(openShow(id,fromMyList===true,true))return true
+        }
         return openRemoteDetail(c, fromMyList)
     }
 
@@ -491,7 +556,10 @@ Rectangle {
     // use a title-only local fallback for a remote account title on this list.
     function openHold(c) {
         if (!c || ["tv", "anime"].indexOf(String(c.kind || "")) < 0) return false
-        if (c.localId && openShow(String(c.localId), false, true)) return true
+        if(c.localId) {
+            if(pendingDetailOrigin)pendingDetailOrigin.routeLocal=String(c.localId)
+            if(openShow(String(c.localId),false,true))return true
+        }
         if (validRemote(c)) return openRemoteDetail(c, false)
         toast("This held title is no longer available. Refresh the Library.")
         return false
@@ -499,7 +567,10 @@ Rectangle {
 
     function openDropped(c) {
         if(!c || ["tv","anime"].indexOf(String(c.kind||""))<0)return false
-        if(c.localId && openShow(String(c.localId),false,true))return true
+        if(c.localId) {
+            if(pendingDetailOrigin)pendingDetailOrigin.routeLocal=String(c.localId)
+            if(openShow(String(c.localId),false,true))return true
+        }
         if(validRemote(c))return openRemoteDetail(c,false)
         toast("This dropped title is no longer available. Refresh the Library.")
         return false
@@ -566,7 +637,7 @@ Rectangle {
 
     function restoreDetail(route) {
         if (!route) { clearInvalidDetail(); return false }
-        if(page==="home" && lastDetailAnchor && lastDetailIdentity===detailIdentity(route))pendingDetailOrigin=returnTarget(lastDetailAnchor)
+        pendingDetailOrigin=page==="home"&&lastDetailAnchor&&lastDetailIdentity===detailIdentity(route)?returnTarget(lastDetailAnchor):null
         // Replay the original remote identity directly; a newly downloaded
         // title can be resolved on a fresh card click, not via a loose title
         // match that silently changes this history entry.
@@ -907,6 +978,7 @@ Rectangle {
     }
 
     function arOnScreen(item, showPage) {
+        if((showPage && pendingDetailReveal)||(!showPage && pendingHomeMotion))return false
         if (!hub.visible || hub.page !== (showPage ? "show" : "home") || !item || !item.visible) return false
         var f = showPage ? showFlick : homeFlick
         var y = showPage ? hub.sViewY : hub.viewY
@@ -1124,12 +1196,20 @@ Rectangle {
         objectName: "libraryPosterCard"
         property var card
         signal open()
+        property string retainedArt:""
+        readonly property bool currentlyLive:{hub.viewY;hub.viewH;homeCol.height;return hub.inView(po)}
+        readonly property bool retainCandidate:{hub.viewY;hub.viewH;return currentlyLive&&hub.homeArtOnScreen(po)}
+        function rememberArt(){if(hub.page==="home")retainedArt=retainCandidate?hub.cardArt(card):""}
+        onRetainCandidateChanged:rememberArt()
+        onCardChanged:rememberArt()
+        Component.onCompleted:rememberArt()
+        readonly property bool live:currentlyLive||(hub.visible&&hub.classicActive&&hub.page==="show"&&retainedArt!==""&&retainedArt===hub.cardArt(card))
         width: 180; height: art.height + 10 + meta.implicitHeight
         Art {
             id: art
             objectName: "libraryPosterArt"
             card: po.card
-            live: { hub.viewY; hub.viewH; homeCol.height; return hub.inView(po) }
+            live: po.live
             width: 180; height: 270
             y: pm.containsMouse ? -4 : 0
             Behavior on y { enabled: hub.motionMode === "full"; NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
@@ -1180,10 +1260,15 @@ Rectangle {
             if (hub.page === "home" && watchedTargetNow()) hub.cancelWatchedAr(kc.card.arPath || "", kc.card.arQuery || ({}))
         }
         onArCancelEligibleChanged: cancelWatchedLookup()
-        onCardChanged: cancelWatchedLookup()
-        Component.onCompleted: cancelWatchedLookup()
+        onCardChanged: {cancelWatchedLookup();rememberArt()}
+        Component.onCompleted: {cancelWatchedLookup();rememberArt()}
         property real shelfScroll: 0
-        readonly property bool live: { hub.viewY; hub.viewH; homeCol.height; return hub.inView(kc) }
+        property string retainedArt:""
+        readonly property bool currentlyLive:{hub.viewY;hub.viewH;homeCol.height;return hub.inView(kc)}
+        readonly property bool retainCandidate:{hub.viewY;hub.viewH;shelfScroll;return currentlyLive&&hub.homeArtOnScreen(kc)}
+        function rememberArt(){if(hub.page==="home")retainedArt=retainCandidate?(local?hub.cardArt(card):String(card.poster||"")):""}
+        onRetainCandidateChanged:rememberArt()
+        readonly property bool live:currentlyLive||(hub.visible&&hub.classicActive&&hub.page==="show"&&retainedArt!==""&&retainedArt===(local?hub.cardArt(card):String(card.poster||"")))
         width: 140; height: searchResult ? 270 : 238
         readonly property real searchImdbRating: Number(card.imdbRating || 0)
         readonly property real searchSimklRating: Number(card.simklRating || 0)
@@ -1315,13 +1400,18 @@ Rectangle {
         return y + item.height > sViewY - h && y < sViewY + 2 * h
     }
     function inView(item) {
-        if (!hub.visible || hub.page !== "home" || !item || !item.visible) return false
+        if (!hub.visible || (hub.page!=="home"&&!hub.pendingDetailReveal) || !item || !item.visible) return false
         var y = item.mapToItem(homeFlick.contentItem, 0, 0).y
         var h = Math.max(viewH, homeFlick.height)
         return y + item.height > viewY - h && y < viewY + 2 * h      // the screen, plus one screen above and below
     }
 
     // true when an item's bottom is within a screen of the visible part of the home page
+    function homeArtOnScreen(item) {
+        if(!item||!item.visible)return false
+        var r=item.mapToItem(homeFlick,0,0,item.width,item.height)
+        return r.x+r.width>0&&r.x<homeFlick.width&&r.y+r.height>0&&r.y<homeFlick.height
+    }
     function nearEnd(item) {
         if (!item.visible || hub.page !== "home") return false
         var y = item.mapToItem(homeFlick.contentItem, 0, item.height).y
@@ -1337,6 +1427,8 @@ Rectangle {
         property bool showAr: false
         property bool holdCard: false
         property bool droppedCard: false
+        // Read/write only during exact scoped navigation preflight.
+        property alias motionShelfView: lv
         width: parent ? parent.width : 0
         height: expanded ? flowBox.implicitHeight : 238
         ListView {
@@ -1350,7 +1442,7 @@ Rectangle {
             flickDeceleration: 2500; maximumFlickVelocity: 4000; pressDelay: 0
             model: sh.expanded ? [] : sh.cards
             delegate: Item { width: 140; height: 242; SkCard { y: 4; card: modelData; local: sh.local; showAr: sh.showAr; holdCard: sh.holdCard; droppedCard: sh.droppedCard; shelfScroll: lv.contentX } }
-            Behavior on contentX { enabled: hub.motionMode === "full" && !lv.dragging && !lv.flicking; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+            Behavior on contentX { enabled: hub.motionMode === "full" && !hub.pendingHomeMotion && !lv.dragging && !lv.flicking; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
         }
         Flow {
             id: flowBox
@@ -1365,6 +1457,7 @@ Rectangle {
         Repeater {
             model: [-1, 1]
             Item {
+                objectName: "libraryMotionShelfArrow"
                 readonly property bool can: !sh.expanded && (modelData < 0 ? lv.contentX > lv.originX + 1 : lv.contentX < lv.originX + lv.contentWidth - lv.width - 1)
                 visible: can
                 x: modelData < 0 ? 0 : sh.width - width; y: 0; width: 64; height: 210
@@ -1405,7 +1498,7 @@ Rectangle {
         MouseArea { id: saM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: sa.clicked() }
     }
 
-    component SecTitle: Text { color: hub.text1; font.pixelSize: 19; font.weight: Font.Bold; anchors.verticalCenter: parent ? parent.verticalCenter : undefined }
+    component SecTitle: Text { objectName: "libraryMotionHeadingText"; color: hub.text1; font.pixelSize: 19; font.weight: Font.Bold; anchors.verticalCenter: parent ? parent.verticalCenter : undefined }
 
     component Divider: Item { width: parent ? parent.width : 0; height: 61
         Rectangle { y: 30; width: parent.width; height: 1; color: "#1E1E24" } }
@@ -1415,8 +1508,9 @@ Rectangle {
         id: alternateLoader
         transform: Translate { x: (navigationMotion.pageItem === alternateLoader.item) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === alternateLoader.item) ? navigationMotion.offsetY : 0 }
         objectName: "libraryAlternateLayoutLoader"
-        opacity: hub.layoutRevealPending && !hub.motionCovered && hub.motionMode==="full" ? .12 : 1
-        active: hub.visible && hub.page === "home" && hub.alternateHome
+        opacity: hub.pendingHomeMotion!==null && hub.motionMode==="full" ? 0 : (hub.layoutRevealPending && !hub.motionCovered && hub.motionMode==="full" ? .12 : 1)
+        active: hub.visible && (hub.page==="home"||hub.pendingDetailReveal!==null) && hub.alternateHome
+        enabled: hub.page==="home" && !hub.pendingHomeMotion
         visible: active
         x: 0; y: top.height
         width: hub.width / hub.zoom; height: Math.max(0,(hub.height-top.height)/hub.zoom)
@@ -1429,12 +1523,9 @@ Rectangle {
             item.accent=Qt.binding(function(){return hub.accent})
             item.motion=Qt.binding(function(){return hub.motionMode})
             item.sidebarCollapsed=Qt.binding(function(){return settings.values.librarySidebarCollapsed===true})
-            item.arBadgeFactory=alternateArBadge
-            if(hub.pendingHomeMotion && hub.motionMode==="full") {
-                restoreAltScroll()
-                Qt.callLater(function(){Qt.callLater(hub.revealHomeMotion)})
-            } else if(hub.pendingHomeMotion)hub.revealHomeMotion()
-            else restoreAltScroll()
+            item.arBadgeFactory=Qt.binding(function(){return hub.page==="home"&&!hub.pendingHomeMotion?alternateArBadge:null})
+            restoreAltScroll()
+            if(hub.pendingHomeMotion&&!homeMotionPrep.running)homeMotionPrep.restart()
             Qt.callLater(revealChangedLayout)
         }
     }
@@ -1459,8 +1550,9 @@ Rectangle {
         id: homeFlick
         transform: Translate { x: (navigationMotion.pageItem === homeFlick) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === homeFlick) ? navigationMotion.offsetY : 0 }
         objectName: "libraryHomePage"
-        opacity: hub.layoutRevealPending && !hub.motionCovered && hub.motionMode==="full" ? .12 : 1
-        visible: hub.page === "home" && hub.classicActive
+        opacity: hub.pendingHomeMotion!==null && hub.motionMode==="full" ? 0 : (hub.layoutRevealPending && !hub.motionCovered && hub.motionMode==="full" ? .12 : 1)
+        visible: (hub.page==="home"||hub.pendingDetailReveal!==null) && hub.classicActive
+        enabled: hub.page==="home" && !hub.pendingHomeMotion
         x: 0; y: top.height
         width: hub.width / hub.zoom; height: (hub.height - top.height) / hub.zoom
         scale: hub.zoom; transformOrigin: Item.TopLeft
@@ -1778,6 +1870,7 @@ Rectangle {
             Repeater {
                 model: hub.localSearchSections
                 Column {
+                    objectName: "libraryLocalSection-"+String(modelData.label||"")
                     readonly property var hits: modelData.items
                     visible: !hub.skHome && hits.length > 0
                     width: homeCol.width; spacing: 14; bottomPadding: 34
@@ -1853,8 +1946,9 @@ Rectangle {
         id: showFlick
         transform: Translate { x: (navigationMotion.pageItem === showFlick) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === showFlick) ? navigationMotion.offsetY : 0 }
         objectName: "libraryShowPage"
-        visible: hub.page === "show" || (hub.pendingHomeMotion!==null && hub.alternateHome && hub.motionMode==="full")
-        enabled: hub.page === "show"
+        visible: hub.page==="show" || (hub.pendingHomeMotion!==null&&hub.motionMode==="full")
+        opacity: hub.pendingDetailReveal!==null?0:1
+        enabled: hub.page==="show" && !hub.pendingDetailReveal
         x: 0; y: top.height
         width: hub.width / hub.zoom; height: (hub.height - top.height) / hub.zoom
         scale: hub.zoom; transformOrigin: Item.TopLeft
@@ -2426,6 +2520,7 @@ Rectangle {
                 ? season.eps.filter(function (e) { return !gone(e) }).concat(season.eps.filter(gone))
                 : [])
             Row {
+                objectName: "libraryMotionSeasonHeading"
                 x: 12; spacing: 10; bottomPadding: 8
                 Text { id: lt; text: showFlick.isMovie ? "Versions" : (listCol.season ? listCol.season.label : ""); color: hub.text1; font.pixelSize: 16; font.weight: Font.DemiBold }
                 Text { anchors.baseline: lt.baseline; color: hub.text2; font.pixelSize: 13
@@ -2449,6 +2544,7 @@ Rectangle {
                     readonly property bool sepOn: !showFlick.isMovie && index > 0 && listCol.gone(modelData) && !listCol.gone(listCol.rows[index - 1])
                     width: listCol.width; height: episodeBody.height + (sepOn ? 34 : 0)
                     Rectangle {
+                        objectName: "libraryMotionEpisodeDivider"
                         visible: parent.sepOn
                         x: 12; y: 16; width: parent.width - 24; height: 2; radius: 1
                         gradient: Gradient { orientation: Gradient.Horizontal

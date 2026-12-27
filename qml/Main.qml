@@ -44,6 +44,29 @@ ApplicationWindow {
     property bool miniMode: false
     property bool stageAnimating: false
     property bool stageOpening: false
+    // One transient, opaque, aspect-correct image over the same native
+    // decoder. The HWND moves once underneath it, never every morph frame.
+    property bool stagePreparing: false
+    property bool stageBridgeActive: false
+    property bool stageBridgePrepaint: false
+    property bool stageBridgeReveal: false
+    property bool stageBridgeFirst: false
+    property bool stageBridgeSwitching: false
+    property var stagePrepared: null
+    property string stagePrepareToken: ""
+    property string stageFrameToken: ""
+    property string stageFramePath: ""
+    property var stageAttemptPixels: []
+    property string stageProofToken: ""
+    property string stageProbeToken: ""
+    property string stageBridgePath: ""
+    property var stageProofPixels: []
+    property int stageBridgeSerial: 0
+    property int stageCaptureSerial: 0
+    property int stageProbeCount: 0
+    property double stageBridgeBegan: 0
+    property real stageArtOpacity: 1
+    property bool stageArtFadeBegun: false
     property bool stageFirstOpen: false
     property bool stageBatch: false
     property real stageProgress: 1
@@ -69,8 +92,10 @@ ApplicationWindow {
                                        ? Math.max(0,stageFromRadius+((miniMode?12:0)-stageFromRadius)*stageProgress)
                                        : (miniMode?12:0)
     readonly property bool hubShown: wantHub && (video.idle || (!video.loadedPath && !video.loadingPath) ||
-                                              miniMode || stageAnimating || stageOpening)
-    readonly property bool stageMaskActive: nativeMiniAvailable && hubShown && (miniMode || stageAnimating || stageOpening)
+                                              miniMode || stageAnimating || stageOpening || stageBridgeActive)
+    readonly property bool stageMaskActive: nativeMiniAvailable && hubShown &&
+                                      (miniMode || stageAnimating || stageOpening) &&
+                                      (!stageBridgeActive || stageBridgeReveal)
     readonly property bool openingReady: stageOpening && !video.idle && !video.loadingPath &&
                                         !!video.loadedPath && sameMedia(video.path,video.loadedPath) &&
                                         (openingPath === "" || sameMedia(video.loadedPath,openingPath))
@@ -82,9 +107,14 @@ ApplicationWindow {
     onChosenMotionChanged: {
         // A setting change during motion completes at the exact current
         // destination, rather than leaving an interrupted native rectangle.
-        if (stageAnimating && chosenMotion !== "full") finishPresentation()
+        if (chosenMotion !== "full") {
+            if (stagePreparing) preparedFallback()
+            if (stageAnimating) finishPresentation()
+            if (stageBridgeActive) finishBridge(false)
+        }
     }
-    onOpeningReadyChanged: if (openingReady && !stageAnimating) completeOpening()
+    onOpeningReadyChanged: if (openingReady && !stageAnimating && !stageBridgeActive) completeOpening()
+    onStageTimeChanged: if (stageBridgeFirst) maybeFadeBridgeArt()
     // back in the library after watching something: fresh progress from your accounts
     property bool playedSinceLibrary: false
     readonly property bool nowPlaying: !video.idle
@@ -98,7 +128,8 @@ ApplicationWindow {
             playedSinceLibrary = true
             if (!stageOpening) revealFullChrome()
         } else if (!stageOpening) {
-            if (miniMode || stageAnimating) resetPresentation()
+            if(stagePreparing && stagePrepared && stagePrepared.action)preparedFallback()
+            else if (miniMode || stageAnimating || stageBridgeActive || stagePreparing) resetPresentation()
             refreshIdleLibrary(); Qt.callLater(maybeReviewUnresolved)
         }
     }
@@ -385,8 +416,11 @@ ApplicationWindow {
     }
     function applyVideoRegion() {
         if (!host.videoRegionAvailable) return
-        var r=stageRect
-        host.setVideoRegion(r.x,r.y,r.width,r.height,!miniMode&&!stageAnimating)
+        // The video swapchain cannot scale synchronously on every Win32
+        // SetWindowPos. While an opaque bridge is displayed, place it once
+        // at the exact destination and wait for a correctly sized output.
+        var r=stageBridgeActive && !stageBridgePrepaint ? stageDestination : stageRect
+        host.setVideoRegion(r.x,r.y,r.width,r.height,!miniMode&&(!stageAnimating||stageBridgeActive))
     }
     function persistMini(r, save) {
         var state=Mini.fractions(r,miniBounds)
@@ -400,17 +434,210 @@ ApplicationWindow {
             st.setKeep("miniX",wantedMiniX); st.setKeep("miniY",wantedMiniY)
         }
     }
+    function frameToken(role) { return "motion-"+stageBridgeSerial+"-"+role+"-"+(++stageCaptureSerial) }
+    function releaseFrame(token) { if(token) video.releaseTransitionFrame(token) }
+    function samePixels(a,b) { return a && b && a.length===2 && b.length===2 && a[0]>0 && a[1]>0 && a[0]===b[0] && a[1]===b[1] }
+    function cancelPrepared() {
+        if (!stagePreparing && !stageBridgePrepaint) return
+        var wasPrepaint=stageBridgePrepaint, wasFirst=stagePrepared&&stagePrepared.first
+        prepareDeadline.stop(); bridgePrepaintTimer.stop();host.cancelBridgePaint()
+        releaseFrame(stagePrepareToken)
+        if (stageFrameToken && stageFrameToken===stagePrepareToken) { releaseFrame(stageFrameToken);stageFrameToken="";stageFramePath="" }
+        stagePrepareToken="";stagePreparing=false;stageBridgePrepaint=false;stagePrepared=null
+        if(wasFirst&&!stageOpening)openingArt=""
+        if(wasPrepaint){stageBridgeActive=false;stageBridgeReveal=false;applyVideoRegion()}
+    }
+    function clearBridgeProof() {
+        bridgeRevealTimer.stop(); stageBridgeReveal=false
+        releaseFrame(stageProbeToken);stageProbeToken=""
+        if(stageProofToken && stageProofToken!==stageFrameToken)releaseFrame(stageProofToken)
+        stageProofToken="";stageProofPixels=[]
+    }
+    function cancelBridge() {
+        cancelPrepared();++stageBridgeSerial
+        endpointProbe.stop();bridgeRevealTimer.stop();bridgePrepaintTimer.stop();firstArtFade.stop()
+        clearBridgeProof();releaseFrame(stageFrameToken);stageFrameToken="";stageFramePath="";stageAttemptPixels=[]
+        stageBridgeActive=false;stageBridgePrepaint=false;stageBridgeFirst=false;stageBridgeSwitching=false
+        stageBridgePath="";stageArtOpacity=1;stageArtFadeBegun=false
+    }
+    function openCovered(spec) {
+        var first=spec.first
+        clearBridgeProof();firstArtFade.stop()
+        stageBridgeActive=true;stageBridgePrepaint=false;stageBridgeFirst=first
+        stageBridgePath=String(spec.path||video.loadingPath||video.loadedPath||"")
+        stageBridgeSwitching=!first && !!stageFramePath && !sameMedia(stageBridgePath,stageFramePath)
+        stageAttemptPixels=[];stageProbeCount=0;stageBridgeBegan=Date.now();stageArtOpacity=1;stageArtFadeBegun=false
+        if(spec.beforeStart)spec.beforeStart()
+        beginPresentation(spec.toMini,spec.origin,spec.art,first,spec.path,spec.waitForFile,false)
+        if(spec.action)spec.action()
+        endpointProbe.restart()
+    }
+    function runUncovered(spec, snap) {
+        cancelBridge()
+        if(spec.beforeStart)spec.beforeStart()
+        beginPresentation(spec.toMini,spec.origin,spec.art,spec.first,spec.path,spec.waitForFile,snap)
+        if(spec.action)spec.action()
+    }
+    function preparedFallback() {
+        if(!stagePrepared)return
+        var spec=stagePrepared
+        cancelPrepared()
+        // A failed snapshot cannot justify a moving, visibly cropped native
+        // rectangle. Fall back to a single endpoint placement. A first
+        // artwork decode timeout still has an opaque covered stage.
+        if(spec.first && chosenMotion==="full")openCovered(spec)
+        else runUncovered(spec,true)
+    }
+    function finishPrepaint() {
+        if(!stageBridgePrepaint || !stagePrepared)return
+        var spec=stagePrepared
+        bridgePrepaintTimer.stop();prepareDeadline.stop();host.cancelBridgePaint()
+        stageBridgePrepaint=false;stagePreparing=false;stagePrepareToken="";stagePrepared=null
+        openCovered(spec)
+    }
+    function maybePrepaint() {
+        if(!stagePreparing || stageBridgePrepaint || !stagePrepareToken ||
+                stageFrameToken!==stagePrepareToken || transitionFrameImage.status!==Image.Ready)return
+        stageBridgeActive=true;stageBridgePrepaint=true
+        // Keep the original native rect until a real QML presentation of
+        // the opaque source frame. A bounded fallback handles unexposed
+        // private/minimized test windows without leaving a pending action.
+        bridgePrepaintTimer.restart()
+        host.armBridgePaint(stageBridgeSerial)
+    }
+    function readyFirstArtwork() {
+        if(!stagePreparing || !stagePrepared || !stagePrepared.first ||
+                openingArtImage.status!==Image.Ready)return
+        var spec=stagePrepared
+        prepareDeadline.stop();stagePreparing=false;stagePrepared=null
+        openCovered(spec)
+    }
+    function requestStage(toMini,origin,art,first,path,waitForFile,action,beforeStart) {
+        cancelPrepared()
+        var spec={toMini:toMini,origin:origin,art:art,first:first,path:path,waitForFile:waitForFile,
+                  action:action,beforeStart:beforeStart}
+        if(!nativeMiniAvailable || chosenMotion!=="full") { runUncovered(spec,false);return }
+        if(first) {
+            cancelBridge()
+            if(art && origin && origin.width>=18 && origin.height>=18) {
+                // Decode the local artwork while the actual outgoing card is
+                // still visible. Do not paint a black substitute over it.
+                stagePrepared=spec;stagePreparing=true;openingArt=art
+                prepareDeadline.restart();Qt.callLater(readyFirstArtwork)
+            } else openCovered(spec)
+            return
+        }
+        if(stageBridgeActive && stageFrameToken && transitionFrameImage.status===Image.Ready) {
+            // Reverse from the currently visible geometry and same immutable
+            // old frame; a newer exact path supersedes any endpoint request.
+            ++stageBridgeSerial;openCovered(spec);return
+        }
+        cancelBridge()
+        var size=video.videoSize||[]
+        if(!video.loadedPath || video.loadingPath || video.idle || !(size[0]>0&&size[1]>0)) {
+            runUncovered(spec,true);return
+        }
+        stagePrepared=spec;stagePreparing=true;stagePrepareToken=frameToken("source")
+        prepareDeadline.restart()
+        video.requestTransitionFrame(stagePrepareToken,video.loadedPath,false)
+    }
+    function bridgeMediaReady() {
+        return !video.idle && !video.loadingPath && !!video.loadedPath &&
+               (!stageBridgePath || sameMedia(stageBridgePath,video.loadedPath))
+    }
+    function maybeFadeBridgeArt() {
+        if(!stageBridgeActive || !stageBridgeFirst || stageArtFadeBegun ||
+                !stageProofToken || stageFrameToken!==stageProofToken || transitionFrameImage.status!==Image.Ready ||
+                (stageAnimating && stageTime<.30))return
+        stageArtFadeBegun=true
+        firstArtFade.duration=Math.max(120,Math.round(Math.max(0,.88-stageTime)*725))
+        firstArtFade.restart()
+    }
+    function proofMatches() {
+        return !!stageProofToken && bridgeMediaReady() && samePixels(stageProofPixels,host.videoRegionPixels) &&
+               samePixels(video.outputPixels,host.videoRegionPixels)
+    }
+    function maybeRevealBridge() {
+        if (!stageBridgeActive || stageBridgePrepaint || stageAnimating || !proofMatches() || stageBridgeReveal)return
+        if(stageBridgeFirst) {
+            maybeFadeBridgeArt()
+            if(stageArtOpacity>.005 || transitionFrameImage.status!==Image.Ready)return
+        } else if(stageBridgeSwitching && stageFrameToken!==stageProofToken) {
+            var old=stageFrameToken
+            stageFrameToken=stageProofToken;stageFramePath=video.loadedPath
+            if(old!==stageFrameToken)releaseFrame(old)
+            return
+        } else if(stageBridgeSwitching && transitionFrameImage.status!==Image.Ready)return
+        // Open the exact mini alpha hole below the still-opaque bridge for
+        // two render turns; full mode likewise keeps the covered stage
+        // until the matching native swapchain frame is already available.
+        stageBridgeReveal=true;bridgeRevealTimer.restart()
+    }
+    function finishBridge(proved) {
+        if(!stageBridgeActive)return
+        var hadOpening=stageOpening
+        cancelBridge();applyVideoRegion()
+        if(hadOpening && openingReady)completeOpening()
+        else if(hadOpening && !proved && !video.loadingPath)clearOpening()
+        if(!miniMode&&!video.idle){uiShown=true;poke();revealFullChrome()}
+        afterPresentation()
+    }
+    function probeEndpoint() {
+        if(!stageBridgeActive || stageBridgePrepaint){endpointProbe.stop();return}
+        var age=Date.now()-stageBridgeBegan
+        if(!stageAnimating && age>(video.loadingPath?5200:3000)){finishBridge(false);return}
+        if(!video.loadingPath && video.loadedPath && stageBridgePath &&
+                !sameMedia(video.loadedPath,stageBridgePath) && !stageBridgeSwitching) {
+            // A naturally advancing playlist invalidates an old still. Do
+            // not wait for a proof that can no longer belong to that file.
+            if(!stageAnimating){finishBridge(false);return}
+        }
+        var destination=host.videoRegionPixels
+        if(!samePixels(stageAttemptPixels,destination)){
+            clearBridgeProof();stageAttemptPixels=[destination[0],destination[1]];stageProbeCount=0
+        }
+        if(stageProofToken && !proofMatches())clearBridgeProof()
+        if(proofMatches()){maybeFadeBridgeArt();maybeRevealBridge();return}
+        if(bridgeMediaReady() && samePixels(video.outputPixels,host.videoRegionPixels) &&
+                !stageProbeToken && stageProbeCount<4) {
+            ++stageProbeCount;stageProbeToken=frameToken("endpoint")
+            video.requestTransitionFrame(stageProbeToken,video.loadedPath,true)
+        }
+        // On an unusual driver/capture failure, never expose a moving
+        // window or leave a frozen bridge forever. Release only at the
+        // stationary endpoint; a late exact load retains its old deadline.
+        if(!stageAnimating && age>(video.loadingPath?5200:3000))finishBridge(false)
+    }
+    function capturedStageFrame(token,ok,w,h) {
+        if(stagePreparing && token===stagePrepareToken) {
+            if(!ok){preparedFallback();return}
+            stageFrameToken=token;stageFramePath=video.loadedPath
+            Qt.callLater(maybePrepaint)
+            return
+        }
+        if(!stageBridgeActive || token!==stageProbeToken){releaseFrame(token);return}
+        stageProbeToken=""
+        if(!ok || !bridgeMediaReady() || !samePixels([w,h],host.videoRegionPixels) ||
+                !samePixels(video.outputPixels,host.videoRegionPixels)){releaseFrame(token);return}
+        clearBridgeProof();stageProofToken=token;stageProofPixels=[w,h]
+        if(stageBridgeFirst){
+            var old=stageFrameToken;stageFrameToken=token;stageFramePath=video.loadedPath
+            if(old&&old!==token)releaseFrame(old)
+        }
+        maybeFadeBridgeArt();maybeRevealBridge()
+    }
     function clearOpening() {
         stageOpening=false; openingHasArtwork=false; openingPath=""; openingArt=""; openingDeadline.stop()
     }
     function resetPresentation() {
+        cancelBridge()
         stageBatch=true; stageMotion.stop(); firstStageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
         miniMode=false; stageAnimating=false; stageFirstOpen=false; stageProgress=1; stageTime=1; stageChrome=1
         clearOpening(); pendingStartFullscreen=false; pendingVideoFit=null
         stageBatch=false; applyVideoRegion()
     }
     function afterPresentation() {
-        if (stageAnimating || stageOpening || miniMode || video.idle) return
+        if (stageAnimating || stageOpening || stageBridgeActive || miniMode || video.idle) return
         if (pendingStartFullscreen) {
             pendingStartFullscreen=false; pendingVideoFit=null
             if (!fullscreen) host.toggleFullscreen()
@@ -439,6 +666,7 @@ ApplicationWindow {
         stageBatch=true; stageMotion.stop(); firstStageMotion.stop(); reducedStageMotion.stop()
         stageProgress=1; stageTime=1; stageAnimating=false; stageFirstOpen=false
         stageBatch=false; applyVideoRegion()
+        if(stageBridgeActive){maybeRevealBridge();return}
         if (!miniMode && !video.idle) {
             uiShown=true; poke()
             if (chosenMotion === "full") chromeArrival.restart(); else stageChrome=1
@@ -446,7 +674,7 @@ ApplicationWindow {
         if (openingReady) completeOpening()
         else afterPresentation()
     }
-    function beginPresentation(toMini, origin, art, first, path, waitForFile) {
+    function beginPresentation(toMini, origin, art, first, path, waitForFile, forceSnap) {
         if (!nativeMiniAvailable) return false
         var from, radius=stageCorner
         if (first) {
@@ -458,7 +686,7 @@ ApplicationWindow {
         stageMotion.stop(); firstStageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
         openMenu=""; hideTimer.stop(); overBar=false; uiShown=true; zHeld=false
         stageFrom=from; stageFromRadius=radius; miniMode=toMini; stageFirstOpen=first
-        stageAnimating=chosenMotion!=="off"; stageProgress=stageAnimating?0:1; stageTime=stageAnimating?0:1
+        stageAnimating=chosenMotion!=="off" && !forceSnap; stageProgress=stageAnimating?0:1; stageTime=stageAnimating?0:1
         stageChrome=toMini||chosenMotion!=="full"?1:0
         if ((first && stageAnimating) || waitForFile) {
             openingPath=String(path||""); openingArt=first&&stageAnimating?(art||""):""
@@ -479,6 +707,9 @@ ApplicationWindow {
     }
     function playFrom(path, list, origin, art) {
         if (!path) return
+        // An old deferred mini selection must not launch after a newer
+        // same-file expand or explicit click.
+        cancelPrepared()
         // Pending exact load wins over any old mirrored path. Selecting that
         // same request again doesn't restart; selecting another replaces it.
         if (video.loadingPath && sameMedia(video.loadingPath,path)) {
@@ -493,20 +724,18 @@ ApplicationWindow {
         if (!navigating) fwdStack=[]
         var i = list.indexOf(path)
         if (i < 0) { list = [path]; i = 0 }
-        saveProgress(true); library.saveHistory()
-        var handoff=miniHandoffActive()
+        var handoff=miniHandoffActive(), files=list.slice(), start=i
+        var load=function(){saveProgress(true);library.saveHistory();video.playList(files,start)}
         pendingVideoFit=null
         if (handoff || (hubShown && nativeMiniAvailable)) {
             wantHub=true
-            // Keep the one real native stage at its current mini rectangle.
-            // Unlike an idle first start, no unrelated poster takes its place.
-            beginPresentation(false,origin,art,!handoff,path,true)
-        } else resetPresentation()
-        video.playList(list, i)
+            requestStage(false,origin,art,!handoff,path,true,load,null)
+        } else {resetPresentation();load()}
         keys.forceActiveFocus()
     }
     function openExternal(files) {
         if (!files || files.length===0) return
+        cancelPrepared()
         var path=video.externalFirstPath(files)
         if (files.length===1 && path &&
             (video.loadingPath ? sameMedia(video.loadingPath,path) :
@@ -514,13 +743,14 @@ ApplicationWindow {
             if (miniMode || stageAnimating) expandMini()
             keys.forceActiveFocus(); return
         }
-        saveProgress(true); library.saveHistory()
-        var handoff=miniHandoffActive()
+        var handoff=miniHandoffActive(), selected=[]
+        for(var n=0;n<files.length;n++)selected.push(files[n])
+        var load=function(){saveProgress(true);library.saveHistory();video.openMany(selected)}
         pendingVideoFit=null
         if (handoff || (hubShown && nativeMiniAvailable))
-            beginPresentation(false,null,"",!handoff,path,true)
-        else resetPresentation()
-        video.openMany(files); keys.forceActiveFocus()
+            requestStage(false,null,"",!handoff,path,true,load,null)
+        else {resetPresentation();load()}
+        keys.forceActiveFocus()
     }
     function saveProgress(finalBoundary) {
         var snapshot=video.progressSnapshot()
@@ -539,6 +769,7 @@ ApplicationWindow {
         resetPresentation(); video.stop()
     }
     function backToLibrary(remember) {
+        cancelPrepared()
         saveProgress(); library.saveHistory(); openMenu=""; wantHub=true
         if (video.idle && !video.loadingPath) return
         if (!nativeMiniAvailable) { stopPlaybackAndLibrary(); return }
@@ -550,18 +781,42 @@ ApplicationWindow {
                 s.push({kind:"player",path:current,list:video.playlistPaths()})
             fwdStack=s
         }
-        if (fullscreen) host.leaveFullscreenForLibrary()
-        beginPresentation(true,null,"",false,video.loadingPath,!!video.loadingPath)
+        requestStage(true,null,"",false,video.loadingPath,!!video.loadingPath,null,
+                     function(){if(fullscreen)host.leaveFullscreenForLibrary()})
         keys.forceActiveFocus()
     }
     function expandMini() {
+        cancelPrepared()
         if ((video.idle && !video.loadingPath) || (!miniMode && !stageAnimating)) return
         if (!miniMode && stageAnimating) return
-        beginPresentation(false,null,"",false,video.loadingPath,!!video.loadingPath)
+        requestStage(false,null,"",false,video.loadingPath,!!video.loadingPath,null,null)
         keys.forceActiveFocus()
     }
     function closeMini() { stopPlaybackAndLibrary(); keys.forceActiveFocus() }
 
+    // Present the source image before moving the HWND, then keep only
+    // transition-scoped timers/requests. No idle or per-frame readback.
+    Connections {
+        target: host
+        function onVideoBridgePainted(serial){
+            if(win.stageBridgePrepaint && serial===win.stageBridgeSerial)win.finishPrepaint()
+        }
+    }
+    Timer { id: prepareDeadline; interval: 850; onTriggered: win.preparedFallback() }
+    Timer { id: bridgePrepaintTimer; interval: 300; onTriggered: win.preparedFallback() }
+    Timer { id: endpointProbe; interval: 65; repeat: true; onTriggered: win.probeEndpoint() }
+    Timer {
+        id: bridgeRevealTimer; interval: 50
+        onTriggered: {
+            if(win.proofMatches())win.finishBridge(true)
+            else {win.clearBridgeProof();win.probeEndpoint()}
+        }
+    }
+    NumberAnimation {
+        id: firstArtFade; target: win; property: "stageArtOpacity"; from: 1; to: 0
+        duration: 160; easing.type: Easing.InOutQuad
+        onFinished: win.maybeRevealBridge()
+    }
     SequentialAnimation {
         id: stageMotion
         NumberAnimation { target: win; property: "stageProgress"; to: 1.01; duration: 365; easing.type: Easing.InOutCubic }
@@ -594,6 +849,7 @@ ApplicationWindow {
         id: openingDeadline; interval: 5500
         onTriggered: {
             if (!win.stageOpening) return
+            if(win.stageBridgeActive)win.finishBridge(false)
             win.clearOpening(); win.revealFullChrome(); win.afterPresentation(); win.refreshIdleLibrary()
         }
     }
@@ -641,7 +897,7 @@ ApplicationWindow {
     Timer { interval: 3000; repeat: true; running: !video.idle; onTriggered: win.saveProgress() }
 
     function toggleFullscreen() {
-        if (!video.idle && (miniMode || stageAnimating || stageOpening)) {
+        if (!video.idle && (miniMode || stageAnimating || stageOpening || stageBridgeActive || stagePreparing)) {
             pendingStartFullscreen=true
             if (miniMode) expandMini()
             return
@@ -686,6 +942,8 @@ ApplicationWindow {
             lastPath = loadedPath; lastPos = 0; lastDur = 0; savedAtBoundary=false
             tracker.watch(loadedPath)
         }
+        onTransitionFrameReady: (token,ok,w,h) => win.capturedStageFrame(token,ok,w,h)
+        onOutputPixelsChanged: if(win.stageBridgeActive)Qt.callLater(win.probeEndpoint)
         onLoadFailed: failedPath => {
             if ((win.stageOpening && (win.openingPath === "" || win.sameMedia(win.openingPath,failedPath))) ||
                     (idle && !loadingPath)) {
@@ -711,7 +969,7 @@ ApplicationWindow {
         if (cfg.winSize !== "Fit the video" || fullscreen || host.maximized) return
         var vs = (w !== undefined || h !== undefined) ? [w, h] : video.videoSize
         if (miniMode) return
-        if (stageAnimating || stageOpening) {
+        if (stageAnimating || stageOpening || stageBridgeActive || stagePreparing) {
             if(vs && vs.length>=2 && Number(vs[0])>0 && Number(vs[1])>0) pendingVideoFit=[Number(vs[0]),Number(vs[1])]
             return
         }
@@ -910,7 +1168,7 @@ ApplicationWindow {
         anchors.fill: parent
         zoom: win.libZoom
         visible: win.hubShown && !wizardLoader.active      // not drawn behind the setup
-        motionCovered: win.settingsOpen || win.consoleOpen || win.stageAnimating || win.stageOpening
+        motionCovered: win.settingsOpen || win.consoleOpen || win.stageAnimating || win.stageOpening || win.stageBridgeActive
         canBack: hub.page === "show" || hub.searchOpen || (hub.alternateHome && hub.layoutCursor > 0)
         canForward: win.fwdStack.length > 0 || (hub.alternateHome && hub.page === "home" && hub.layoutCursor < hub.layoutHistory.length-1)
         roomText: win.roomText
@@ -953,6 +1211,30 @@ ApplicationWindow {
     // One-time poster bridge for a new title: the real video starts in the
     // same native region. Its artwork fades as that exact file becomes ready.
     Rectangle {
+        id: transitionFrame
+        objectName: "transitionVideoFrame"
+        z: 17
+        x: win.stageRect.x; y: win.stageRect.y; width: win.stageRect.width; height: win.stageRect.height
+        color: "black"; radius: win.stageCorner; clip: true
+        visible: win.stageBridgeActive && win.stageFrameToken!=="" && transitionFrameImage.status===Image.Ready
+        Image {
+            id: transitionFrameImage
+            objectName: "transitionVideoFrameImage"
+            anchors.fill: parent; fillMode: Image.PreserveAspectFit
+            asynchronous: false; cache: false
+            source: win.stageFrameToken ? "image://motionframe/"+win.stageFrameToken : ""
+            onStatusChanged: {
+                if(status===Image.Ready){Qt.callLater(win.maybePrepaint);Qt.callLater(win.maybeFadeBridgeArt);Qt.callLater(win.maybeRevealBridge)}
+                else if(status===Image.Error && win.stagePreparing)Qt.callLater(win.preparedFallback)
+                else if(status===Image.Error && win.stageBridgeActive) {
+                    win.releaseFrame(win.stageFrameToken);win.stageFrameToken="";win.stageFramePath=""
+                    win.clearBridgeProof()
+                    if(win.stageBridgeFirst){firstArtFade.stop();win.stageArtOpacity=1;win.stageArtFadeBegun=false}
+                }
+            }
+        }
+    }
+    Rectangle {
         id: openingBridge
         objectName: "openingVideoArtwork"
         z: 18
@@ -960,11 +1242,16 @@ ApplicationWindow {
         radius: win.stageCorner
         color: "#0B0C10"
         readonly property real fadeTime: win.chosenMotion==="full" ? win.stageTime : win.stageProgress
-        opacity: win.stageOpening && win.openingHasArtwork ? (win.openingReady ?
-                    Math.max(0,1-Math.max(0,fadeTime-.30)/.58) : 1) : 0
+        opacity: win.stageOpening && win.openingHasArtwork ? (win.stageBridgeActive ? win.stageArtOpacity :
+                    (win.openingReady ? Math.max(0,1-Math.max(0,fadeTime-.30)/.58) : 1)) : 0
         visible: win.stageOpening && win.openingHasArtwork && opacity>0
         clip: true
-        Image { anchors.fill: parent; source: win.openingArt; fillMode: Image.PreserveAspectCrop; asynchronous: true; cache: true }
+        Image {
+            id: openingArtImage
+            anchors.fill: parent; source: win.openingArt; fillMode: Image.PreserveAspectCrop
+            asynchronous: true; cache: true
+            onStatusChanged: if(status===Image.Ready)Qt.callLater(win.readyFirstArtwork)
+        }
     }
     MiniPlayer {
         id: miniPlayer
@@ -974,7 +1261,7 @@ ApplicationWindow {
         visible: win.miniMode && !video.idle && (!win.stageAnimating || win.chosenMotion==="reduced" || win.stageProgress>.70)
         opacity: win.stageAnimating ? (win.chosenMotion==="reduced" ? win.stageProgress :
                     Math.max(0,Math.min(1,(win.stageProgress-.70)/.30))) : 1
-        interactionEnabled: !win.stageAnimating || win.stageProgress>.86
+        interactionEnabled: !win.stagePreparing && !win.stageBridgeActive && (!win.stageAnimating || win.stageProgress>.86)
         animateChrome: win.chosenMotion==="full"
         safeBounds: win.miniBounds
         // Hidden/full/minimized mini chrome does not subscribe to per-frame

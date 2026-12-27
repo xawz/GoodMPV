@@ -34,7 +34,7 @@ VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts", ".m2ts", ".
 _OBSERVED = ["eof-reached", "sub-scale", "volume-max", "time-pos", "duration", "pause", "volume", "mute", "media-title", "filename",
              "track-list", "chapter-list", "aid", "sid", "audio-device", "audio-device-list",
              "demuxer-cache-time", "idle-active", "video-zoom", "playlist-pos", "playlist-count",
-             "sub-delay", "audio-delay", "sub-scale", "path", "video-params", "seeking", "paused-for-cache"]
+             "sub-delay", "audio-delay", "sub-scale", "path", "video-params", "seeking", "paused-for-cache", "osd-dimensions"]
 
 # The subtitle Look settings own these options, including the old mpv aliases.
 # Advanced options still control unrelated decoding, track choice and timing.
@@ -55,6 +55,9 @@ class MpvItem(QObject):
     _fileEnded = Signal(object, int)
     fileStateChanged = Signal()
     loadFailed = Signal(str)    # exact local request, not logged
+    _transitionDecoded = Signal(str, object, object, int, int)
+    transitionFrameReady = Signal(str, bool, int, int)
+    outputPixelsChanged = Signal()
 
     # Separate notify signals, so the clock ticking (every frame) only refreshes the clock,
     # not the track lists, chapter marks and menus.
@@ -107,6 +110,10 @@ class MpvItem(QObject):
         # validate. Avoid any native command/getter until an actual request.
         self._hadMediaRequest = False
         self._eventEntryId = 0
+        self._loadedEntryId = 0
+        self._transitionWanted = None
+        self._transitionInFlight = None
+        self._transitionDecoded.connect(self._finishTransitionCapture, Qt.QueuedConnection)
         self._fileLoaded.connect(self._fitLoadedVideo, Qt.QueuedConnection)
         self._fileEnded.connect(self._selectionEnded, Qt.QueuedConnection)
         self.mpv.event_callback("start-file")(self._onStartFile)
@@ -378,6 +385,7 @@ class MpvItem(QObject):
                 self.fileStateChanged.emit()
                 return
         self._hadMediaRequest = True
+        self._loadedEntryId = entry
         self._loadedPath = path
         self.fileStateChanged.emit()
         if w > 0 and h > 0:
@@ -401,6 +409,84 @@ class MpvItem(QObject):
     loadingPath = Property(str, lambda self: self._pendingSelection["path"] if self._pendingSelection else "",
                            notify=fileStateChanged)
     loadedPath = Property(str, lambda self: self._loadedPath, notify=fileStateChanged)
+
+    def _outputPixels(self):
+        d = self._g("osd-dimensions", {}) or {}
+        try:
+            return [max(0,int(d.get("w",0))), max(0,int(d.get("h",0)))]
+        except (AttributeError, TypeError, ValueError):
+            return [0,0]
+
+    outputPixels = Property("QVariantList", _outputPixels, notify=outputPixelsChanged)
+
+    def _captureIdentity(self, entry, path):
+        return (self._alive and bool(entry) and self._loadedEntryId == entry
+                and self._eventEntryId == entry and self._pendingSelection is None
+                and bool(self._loadedPath) and self._mediaKey(self._loadedPath) == self._mediaKey(path))
+
+    @Slot(str, str, bool)
+    def requestTransitionFrame(self, token, path, endpoint):
+        """One nonblocking own-decoder screenshot; never a desktop capture."""
+        entry = self._loadedEntryId
+        if not self._captureIdentity(entry, path):
+            self.transitionFrameReady.emit(token, False, 0, 0)
+            return
+        mode = "window" if endpoint or abs(self._zoom()) > .001 else "subtitles"
+        self._transitionWanted = (token, entry, path, mode)
+        self._startTransitionCapture()
+
+    def _startTransitionCapture(self):
+        if self._transitionInFlight is not None or self._transitionWanted is None:
+            return
+        req = self._transitionWanted
+        token, entry, path, mode = req
+        if not self._captureIdentity(entry, path):
+            self._transitionWanted = None
+            self.transitionFrameReady.emit(token, False, 0, 0)
+            return
+        self._transitionInFlight = req
+
+        def completed(error, result):
+            # python-mpv's callback is in its event thread. Copy/decode the
+            # bounded frame there, then post the actual image to Qt. Never
+            # perform a blocking mpv property getter from that callback.
+            image = None; w = h = 0
+            if not error and self._eventEntryId == entry and self._alive:
+                try:
+                    from .transition_frame import decode_window_frame
+                    image, w, h = decode_window_frame(result)
+                except Exception:
+                    pass
+            try:
+                self._transitionDecoded.emit(token, entry, image, w, h)
+            except RuntimeError:
+                pass
+        try:
+            self.mpv.command_async("screenshot-raw", mode, callback=completed)
+        except Exception:
+            self._finishTransitionCapture(token, entry, None, 0, 0)
+
+    @Slot(str, object, object, int, int)
+    def _finishTransitionCapture(self, token, entry, image, w, h):
+        from .transition_frame import store_frame
+        active = self._transitionInFlight
+        if active is None or active[0] != token or active[1] != entry:
+            return
+        self._transitionInFlight = None
+        if self._transitionWanted == active:
+            self._transitionWanted = None
+            ok = self._captureIdentity(entry, active[2]) and image is not None and store_frame(token, image)
+            self.transitionFrameReady.emit(token, bool(ok), w if ok else 0, h if ok else 0)
+        # A rapid reversal queues only the latest request. One native capture
+        # can be in flight, never a second simultaneous GPU readback.
+        self._startTransitionCapture()
+
+    @Slot(str)
+    def releaseTransitionFrame(self, token):
+        from .transition_frame import clear_frame
+        if self._transitionWanted is not None and self._transitionWanted[0] == token:
+            self._transitionWanted = None
+        clear_frame(token)
 
     @Slot(str, result=bool)
     def localPathAvailable(self, path):
@@ -558,6 +644,9 @@ class MpvItem(QObject):
             except Exception:
                 pass
         self._v[name] = value
+        if name == "osd-dimensions":
+            self.outputPixelsChanged.emit()
+            return
         if name == "video-params" and self._displaySize(prev) != self._displaySize(value):
             self.videoSizeChanged.emit()
         if name in ("seeking", "paused-for-cache"):
@@ -1135,6 +1224,9 @@ class MpvItem(QObject):
     @Slot()
     def shutdown(self):
         self._alive = False
+        self._transitionWanted = None
+        from .transition_frame import clear_frames
+        clear_frames()
         try:
             if self._settings is not None:
                 self._saveVolume()

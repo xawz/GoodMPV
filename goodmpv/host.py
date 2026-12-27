@@ -289,6 +289,9 @@ class Host(QRasterWindow):
     closing = Signal()
     stateChanged = Signal()
     videoRegionChanged = Signal()
+    videoRegionPixelsChanged = Signal()
+    videoBridgePainted = Signal(int)
+    _bridgePaintTick = Signal(int)
 
     def __init__(self):
         super().__init__()
@@ -303,6 +306,11 @@ class Host(QRasterWindow):
         self._videoTarget = None
         self._videoTargetTried = False
         self._videoRegionFailed = False
+        self._bridgePaintSerial = -1
+        self._bridgePaintCallback = None
+        self._bridgePaintOverlay = None
+        self._bridgePaintCount = 0
+        self._bridgePaintTick.connect(self._bridgeFrameOnGui, Qt.QueuedConnection)
         self._ovHwnd = 0
         self._appActive = True
         self._nativeSizing = False
@@ -491,10 +499,62 @@ class Host(QRasterWindow):
     def videoRegionAvailable(self):
         return bool(self._videoTarget is not None and self._videoTarget.valid())
 
+    @Slot()
+    def cancelBridgePaint(self):
+        overlay = self._bridgePaintOverlay
+        callback = self._bridgePaintCallback
+        self._bridgePaintSerial = -1
+        self._bridgePaintOverlay = None
+        self._bridgePaintCallback = None
+        self._bridgePaintCount = 0
+        if overlay is not None and callback is not None:
+            try:
+                overlay.frameSwapped.disconnect(callback)
+            except (RuntimeError, TypeError):
+                pass
+
+    @Slot(int)
+    def armBridgePaint(self, serial):
+        self.cancelBridgePaint()
+        overlay = self._overlay
+        if overlay is None or not overlay.isExposed():
+            return
+        self._bridgePaintSerial = serial
+        self._bridgePaintOverlay = overlay
+        # frameSwapped can be emitted from the render thread. Use a
+        # separate queued Qt signal, never run window/QML work there.
+        def swapped():
+            try:
+                self._bridgePaintTick.emit(serial)
+            except RuntimeError:
+                pass
+        self._bridgePaintCallback = swapped
+        overlay.frameSwapped.connect(swapped, Qt.DirectConnection)
+        overlay.update()
+
+    @Slot(int)
+    def _bridgeFrameOnGui(self, serial):
+        if serial != self._bridgePaintSerial or self._bridgePaintOverlay is None:
+            return
+        self._bridgePaintCount += 1
+        if self._bridgePaintCount < 2:
+            self._bridgePaintOverlay.update()
+            return
+        self.cancelBridgePaint()
+        self.videoBridgePainted.emit(serial)
+
+    @Property("QVariantList", notify=videoRegionPixelsChanged)
+    def videoRegionPixels(self):
+        target = getattr(self, "_videoTarget", None)
+        return list(target.physical[2:]) if target is not None and target.physical else [0,0]
+
     def _syncVideoRegion(self):
         target = getattr(self, "_videoTarget", None)
         if target is not None:
+            old_size = target.physical[2:] if target.physical else None
             ok = target.sync(self.devicePixelRatio())
+            if target.physical and target.physical[2:] != old_size:
+                self.videoRegionPixelsChanged.emit()
             if not ok and not self._videoRegionFailed:
                 self._videoRegionFailed = True
                 _log("window", "Video region placement failed", "warn")
@@ -506,7 +566,10 @@ class Host(QRasterWindow):
         target = self._videoTarget
         if target is None:
             return
+        old_size = target.physical[2:] if target.physical else None
         ok = target.set_region(x, y, w, h, full, self.devicePixelRatio())
+        if target.physical and target.physical[2:] != old_size:
+            self.videoRegionPixelsChanged.emit()
         if not ok and not self._videoRegionFailed:
             self._videoRegionFailed = True
             _log("window", "Video region placement failed", "warn")

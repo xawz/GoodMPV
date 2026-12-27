@@ -388,6 +388,8 @@ def main():
 
     anime4k = Anime4K(settings, is_anime, app)
     engine = QQmlApplicationEngine()
+    from goodmpv.transition_frame import TransitionImageProvider
+    engine.addImageProvider("motionframe", TransitionImageProvider())
     from goodmpv.netcache import install as cache_pictures
     cache_pictures(engine, os.path.join(settings.folder, "picture_cache"))
     ctx = engine.rootContext()
