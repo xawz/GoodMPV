@@ -70,6 +70,12 @@ class PremiereProjectionTests(unittest.TestCase):
         self.assertFalse(need)
         self.assertEqual(at,p.timestamp(FIRST).timestamp())
 
+    def test_explicit_plan_after_watching_stays_out_of_mylist(self):
+        it=item(count=1, watched=[[1,1]], next="S01E02")
+        self.assertIsNone(p.project(SID,it,[],doc(),None,NOW)[0])
+        # With no history, the same confirmed premiere remains visible.
+        self.assertIsNotNone(p.project(SID,item(),[],doc(),None,NOW)[0])
+
     def test_stale_account_counts_are_display_only(self):
         it=item(notAired=8,next="")
         out,_,_=p.project(SID,it,[],doc(),None,NOW)
@@ -126,7 +132,8 @@ class PremiereProjectionTests(unittest.TestCase):
             self.assertIsNone(p.project(SID,item(status=state),[],doc(),None,NOW)[0])
         self.assertIsNone(p.project(SID,item(count=2,watched=[[1,1],[1,2]]),[],doc(),None,NOW)[0])
         self.assertIsNone(p.project(SID,item(count=0,watched=[[1,1],[1,2]]),[],doc(),None,NOW)[0])
-        one,_,_=p.project(SID,item(count=1,watched=[[1,1]]),[],doc(),None,NOW)
+        self.assertIsNone(p.project(SID,item(count=1,watched=[[1,1]]),[],doc(),None,NOW)[0])
+        one,_,_=p.project(SID,item(status="watching",count=1,watched=[[1,1]]),[],doc(),None,NOW)
         self.assertEqual((p.provider_count(one),one["next"]),(1,"S01E02"))
         self.assertIsNone(p.project(SID,item(kind="anime",animeType="movie"),[],doc(),None,NOW)[0])
 

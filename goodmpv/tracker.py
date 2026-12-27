@@ -14,6 +14,7 @@ from PySide6.QtCore import Property, QObject, Signal, Slot
 from .anilist import Matcher
 from .rename_guard import rename_pending
 from .hold_state import HoldState
+from .plan_state import PlanState
 
 
 class Tracker(QObject):
@@ -30,6 +31,7 @@ class Tracker(QObject):
         self._owned = None           # did MyAnimeList have the playing file when we last looked?
         self._rev = 0
         self._hold = HoldState(self)
+        self._plan = PlanState(self)
         self._done.connect(lambda cb, res: cb(res))
         simkl.elsewhere = self._notSimkl
         simkl.foundAnime = self._isSimklAnime
@@ -49,7 +51,15 @@ class Tracker(QObject):
     @Slot(str, int, str, result=bool)
     @Slot(str, int, str, str, int, result=bool)
     def toggleHold(self, path, sid, kind, title="", year=0):
-        return self._hold.toggle(path, sid, kind, title, year)
+        return not self._plan.active and self._hold.toggle(path, sid, kind, title, year)
+
+    @Slot(str, int, str, result="QVariantMap")
+    def planInfo(self, path, sid, kind):
+        return self._plan.info(path, sid, kind)
+
+    @Slot(str, int, str, result=bool)
+    def setPlan(self, path, sid, kind):
+        return self._plan.set(path, sid, kind)
 
     def localHoldEntries(self):
         return self._hold.localEntries()

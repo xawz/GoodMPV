@@ -1,4 +1,10 @@
 [
+ {"version": "1.3.1", "date": "2026-12-28", "items": [
+  "Refined the floating mini-player with restrained hover/focus controls and repaired native mouse resizing.",
+  "Made Library navigation, detail transitions and the first video opening more pronounced while preserving the existing full/mini handoff.",
+  "Restored a native Library navigation bar with real Back, Forward and Home controls, always-visible search and Ctrl+F, without a layout-name badge.",
+  "Added Plan to watch beside the supported watchlist status actions, preserving existing watch history and progress."
+ ]},
  {"version": "1.3.0", "date": "2026-12-27", "items": [
   "Choose five native Library layouts in Settings > Library: the original Simkl-style shelves, Sidebar, Cinema stage, Control Room, and Poster Wall. All use the same existing local library and connected account data.",
   "Dropped TV shows and anime have their own list below On hold or their own destination in the alternate layouts. They do not create active My List entries; no account status changes are made by viewing a list.",

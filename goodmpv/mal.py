@@ -598,13 +598,23 @@ class Mal(QObject):
         return self._entries.get(sid) if sid > 0 else None
 
     def setHoldListStatus(self, sid, before, after, callback):
+        return Mal._setListStatus(self, sid, before, after, callback)
+
+    def setPlanListStatus(self, sid, before, callback, verified_add=False):
+        return Mal._setListStatus(self, sid, before, "plan_to_watch", callback, plan=True,
+                                   verified_add=verified_add)
+
+    def _setListStatus(self, sid, before, after, callback, plan=False, verified_add=False):
         """Explicit MAL status-only update; do not replace episode counts."""
         row = self.holdEntry(sid)
         allowed = {"watching", "plan_to_watch", "on_hold", "dropped"}
-        if (not row or row.get("type") == "movie" or row.get("status") != before or before not in allowed or after not in allowed
-                or not self._active() or not self._signedIn() or not self._user()
+        new = bool(plan and verified_add and before == "" and row is None and self._at)
+        if (not new and (not row or (row.get("type") == "movie" and not plan)
+                or row.get("status") != before or before not in allowed)
+                or after not in allowed or not self._active() or not self._signedIn() or not self._user()
                 or self._holdActionBusy or self._flushing or self._queue):
             return False
+        action = "Plan to Watch" if plan else "On Hold"
         sid = int(sid)
         identity = (self._acct, self._cid(), self._user())
         token = self._cred[0]
@@ -616,7 +626,7 @@ class Mal(QObject):
             got = _http("PUT", API + f"/anime/{sid}/my_list_status", token, {"status": after})
             if not isinstance(got, dict) or got.get("status") != after:
                 raise MalError("MyAnimeList didn't confirm the requested status")
-            if "num_episodes_watched" in got and got["num_episodes_watched"] != row.get("count"):
+            if row and "num_episodes_watched" in got and got["num_episodes_watched"] != row.get("count"):
                 raise MalError("MyAnimeList returned different watched progress")
             return got
 
@@ -626,9 +636,15 @@ class Mal(QObject):
                 callback(False, "Account changed before the list update could be confirmed.")
                 return
             if isinstance(result, Exception):
-                _log("simkl", "MyAnimeList On Hold status change was not confirmed.", "warn")
+                _log("simkl", "MyAnimeList " + action + " status change was not confirmed.", "warn")
                 callback(False, "MyAnimeList could not confirm the status change. Refresh and try again.")
-            elif sid not in self._entries:
+            elif new and sid not in self._entries:
+                # Do not fabricate watch counts or a catalogue row from a
+                # status-only acknowledgement. The normal list pull owns it.
+                self._gen += 1
+                callback(True, "")
+                QTimer.singleShot(0, self.pull)
+            elif sid not in self._entries or (plan and self._entries[sid].get("status") not in (before, after)):
                 callback(False, "The account list changed. Refresh and try again.")
             else:
                 self._gen += 1
@@ -637,7 +653,7 @@ class Mal(QObject):
                 self._saveList()
                 self._overlay()
                 self.changed.emit()
-                _log("simkl", "Confirmed exact MyAnimeList On Hold list status change.")
+                _log("simkl", "Confirmed exact MyAnimeList " + action + " list status change.")
                 callback(True, "")
             if self._queue:
                 self.flush()

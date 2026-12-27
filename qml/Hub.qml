@@ -31,6 +31,10 @@ Rectangle {
     signal detailOpened()
     signal layoutNavigated()
     signal backRequested()
+    signal forwardRequested()
+    signal homeRequested()
+    property bool canBack: false
+    property bool canForward: false
     signal searchFocusReleased()
     signal renameAttempted()
     signal requestRenameReview(var folders)
@@ -89,23 +93,47 @@ Rectangle {
         var key=scrollKey();restoringLayoutScroll=true;activeLayoutScrollKey=key
         Qt.callLater(function(){if(activeLayoutScrollKey!==key)return;if(alternateLoader.item && typeof alternateLoader.item.contentY !== "undefined") alternateLoader.item.contentY=Number(layoutScroll[key]||0);restoringLayoutScroll=false})
     }
-    function changeLayoutRoute(route, record) {
+    function changeLayoutRoute(route, record, reverse) {
         if (["home","library","added","plan","coming","hold","dropped","completed","upnext","recent","continuing","local"].indexOf(route)<0 || route===layoutRoute) return false
         saveAltScroll();navigationMotion.cancel()
         if(record!==false){var h=layoutHistory.slice(0,layoutCursor+1);h.push(route);layoutHistory=h;layoutCursor=h.length-1;layoutNavigated()}
         restoringLayoutScroll=true;var serial=++layoutNavSerial;layoutRoute=route;restoreAltScroll()
-        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home") navigationMotion.reveal(alternateLoader.item,null,null,false)})
+        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home") navigationMotion.reveal(alternateLoader.item,null,null,!!reverse)})
         return true
     }
-    function layoutBack() { if(!alternateHome || page!=="home" || layoutCursor<=0)return false;--layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false) }
-    function layoutForward() { if(!alternateHome || page!=="home" || layoutCursor>=layoutHistory.length-1)return false;++layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false) }
+    function layoutBack() { if(!alternateHome || page!=="home" || layoutCursor<=0)return false;--layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false,true) }
+    function layoutForward() { if(!alternateHome || page!=="home" || layoutCursor>=layoutHistory.length-1)return false;++layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false,false) }
     function changeLayoutFilter(filter) {
         if(["All","Anime","Movies","TV Shows"].indexOf(filter)<0 || filter===layoutFilter)return
         saveAltScroll();restoringLayoutScroll=true;var serial=++layoutNavSerial;layoutFilter=filter;restoreAltScroll()
-        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home")navigationMotion.reveal(alternateLoader.item,null,null,false)})
+        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home")navigationMotion.reveal(alternateLoader.item,null,null,false,"filter")})
     }
-    onLibraryLayoutChanged: { restoringLayoutScroll=true; ++layoutNavSerial; if(navigationMotion)navigationMotion.cancel(); if(page==="home") Qt.callLater(restoreAltScroll) }
-    onVisibleChanged: if(!visible && navigationMotion) navigationMotion.cancel()
+    // The chosen layout may be constructed underneath Settings. Reveal it
+    // only when the covering panel is gone, so the user sees the transition.
+    property bool motionCovered: false
+    property bool layoutRevealPending: false
+    property bool layoutMotionInitialized: false
+    Component.onCompleted: layoutMotionInitialized = true
+    function revealChangedLayout() {
+        if (!layoutRevealPending || motionCovered || !visible || page !== "home") return
+        if (alternateHome && !alternateLoader.item) return
+        layoutRevealPending = false
+        navigationMotion.reveal(homePageItem(),null,null,false,"layout")
+    }
+    onLibraryLayoutChanged: {
+        restoringLayoutScroll=true; ++layoutNavSerial
+        if(navigationMotion)navigationMotion.cancel()
+        if(page==="home") {
+            if(layoutMotionInitialized) layoutRevealPending=true
+            Qt.callLater(restoreAltScroll)
+            Qt.callLater(revealChangedLayout)
+        }
+    }
+    onMotionCoveredChanged: {
+        if (motionCovered && navigationMotion) navigationMotion.cancel()
+        else Qt.callLater(revealChangedLayout)
+    }
+    onVisibleChanged: { if(!visible && navigationMotion) navigationMotion.cancel(); else if(visible) Qt.callLater(revealChangedLayout) }
     property rect requestedPlayRect: Qt.rect(0,0,0,0)
     property url requestedPlayArt: ""
     function cardArt(card) { return String((card || ({})).art || (card || ({})).poster || "") }
@@ -128,11 +156,11 @@ Rectangle {
         return route.type==="local" ? "local:"+String(route.id||"") : "provider:"+String(route.kind||"")+":"+String(route.sid||"")
     }
     function homePageItem() { return hub.alternateHome && alternateLoader.item ? alternateLoader.item : homeFlick }
-    function returnTarget(anchor) {
+    function returnTarget(anchor,keepItem) {
         if(!anchor)return null
         if(alternateLoader.item && typeof alternateLoader.item.artForKey==="function") {
             var item=alternateLoader.item.artForKey(anchor.key)
-            var current=navigationMotion.capture(item,anchor.art,anchor.key)
+            var current=navigationMotion.capture(item,anchor.art,anchor.key,!!keepItem)
             if(current){current.layoutKey=scrollKey();return current}
         }
         if(anchor.layoutKey===scrollKey() && anchor.viewport && Math.abs(anchor.viewport.width-hub.width)<1 && Math.abs(anchor.viewport.height-hub.height)<1)return anchor
@@ -142,7 +170,7 @@ Rectangle {
         if(page!=="show")return false
         var anchor=lastDetailAnchor,source=navigationMotion.capture(bandArt,cardArt(bandArt.card),anchor?anchor.key:"")
         navigationMotion.cancel();page="home"
-        Qt.callLater(function(){if(page!=="home")return;restoreAltScroll();Qt.callLater(function(){if(page==="home")navigationMotion.reveal(homePageItem(),source,returnTarget(anchor),true)})})
+        Qt.callLater(function(){if(page!=="home")return;restoreAltScroll();Qt.callLater(function(){if(page==="home")navigationMotion.reveal(homePageItem(),source,returnTarget(anchor,true),true)})})
         return true
     }
     function fromAltMyList(card) { return layoutRoute==="upnext" || (layoutRoute==="home" && (libraryLayout==="sidebar" || libraryLayout==="dashboard") && (card.bucket==="upNext" || !!card.arCard)) }
@@ -282,8 +310,8 @@ Rectangle {
     }
     function blurSearchAt(point) {
         if (!searchHasFocus || !point) return
-        var fieldPoint = searchField.mapFromItem(hub, point.x, point.y)
-        if (searchField.contains(fieldPoint)) return
+        var fieldPoint = searchBox.mapFromItem(hub, point.x, point.y)
+        if (searchBox.contains(fieldPoint)) return
         var togglePoint = searchToggle.mapFromItem(hub, point.x, point.y)
         if (searchToggle.contains(togglePoint)) return
         releaseSearchFocus()
@@ -296,12 +324,17 @@ Rectangle {
         searchScope = "all"
         searchKind = "all"
     }
+    function focusSearch() {
+        if (!searchOpen) {
+            searchSession++
+            searchScope = "all"; searchKind = "all"
+            page = "home"; searchOpen = true
+        } else if (page !== "home") page = "home"
+        searchField.forceActiveFocus()
+    }
     function toggleSearch() {
         if (searchOpen) { closeSearch(); return }
-        searchSession++
-        searchScope = "all"; searchKind = "all"
-        page = "home"; searchOpen = true
-        searchField.forceActiveFocus()
+        focusSearch()
     }
     // a button with a website's own icon (and a short label)
     component SiteButton: Button {
@@ -348,7 +381,7 @@ Rectangle {
         lastDetailAnchor=source; lastDetailIdentity=detailIdentity(detailRoute())
         var serial=detailSerial
         detailOpened()
-        Qt.callLater(function(){if(page==="show" && detailSerial===serial)navigationMotion.reveal(showFlick,source,navigationMotion.capture(bandArt,cardArt(bandArt.card),source?source.key:""),false)})
+        Qt.callLater(function(){if(page==="show" && detailSerial===serial)navigationMotion.reveal(showFlick,source,navigationMotion.capture(bandArt,cardArt(bandArt.card),source?source.key:"",true),false)})
         return true
     }
 
@@ -520,45 +553,58 @@ Rectangle {
     Rectangle {
         id: top
         objectName: "libraryHeader"
-        readonly property real titleRight: (hub.page === "home" ? homeTitle.x + homeTitle.width : backTitle.x + backTitle.width)
+        readonly property bool compactNav: width < 710
+        readonly property real titleRight: navRow.x+navRow.width
+        readonly property real searchLeft: titleRight+12
+        readonly property real searchRight: hubBtns.x-headerActions.width-18
+        readonly property bool searchStacked: headerActions.stacked || searchRight-searchLeft < 160
         anchors { left: parent.left; right: parent.right; top: parent.top }
-        height: headerActions.stacked ? 56 + headerActions.implicitHeight + 12 : 56
+        height: 56 + (headerActions.stacked ? headerActions.implicitHeight+8 : 0) + (searchStacked ? 46 : 0)
         color: hub.libraryLayout === "simkl" ? "#0F0F12" : hub.libraryLayout === "dashboard" ? "#14171A" : hub.libraryLayout === "cinematic" ? "#0D1015" : "#121318"; z: 5
         Rectangle { anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 1; color: "#1E1E24" }
         MouseArea { anchors.fill: parent; onDoubleClicked: host.toggleMaximized() }
 
-        // back to the library (show page)
-        Rectangle {
-            id: backTitle
-            objectName: "libraryBackTitle"
-            visible: hub.page === "show"
-            x: 20; y: (56 - height) / 2
-            height: 36; radius: 8; width: backRow.implicitWidth + 20
-            color: backM.containsMouse ? "#24242A" : "#1C1C22"
-            Row { id: backRow; anchors.centerIn: parent; anchors.horizontalCenterOffset: -2; spacing: 6
-                Image { source: "icons/back.svg"; width: 16; height: 16; sourceSize: Qt.size(Math.ceil(16 * hub.zk), Math.ceil(16 * hub.zk)); anchors.verticalCenter: parent.verticalCenter }
-                Text { text: "Library"; color: hub.text1; font.pixelSize: 13; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter } }
-            MouseArea { id: backM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hub.backRequested() }
-        }
-        // logo + title (home)
         Row {
-            id: homeTitle
-            objectName: "libraryHomeTitle"
-            visible: hub.page === "home"
-            x: 20; y: (56 - height) / 2; spacing: 10
-            Rectangle { width: 26; height: 26; radius: 7; color: hub.accent; anchors.verticalCenter: parent.verticalCenter
-                Image { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; source: "icons/play_dark.svg"; width: 11; height: 13; sourceSize: Qt.size(Math.ceil(11 * hub.zk), Math.ceil(13 * hub.zk)) } }
-            Text { text: hub.libraryLayout === "simkl" ? "Library" : "GoodMPV"; color: hub.text1; font.pixelSize: 16; font.weight: Font.Bold; anchors.verticalCenter: parent.verticalCenter }
+            id: navRow
+            objectName: "libraryNavigation"
+            x: top.width < 480 ? 8 : 20; y: (56-height)/2; height:36
+            spacing: top.compactNav ? 3 : 8
+            HeaderNavButton {
+                visible: hub.libraryLayout === "sidebar" && top.width >= 420
+                objectName: "librarySidebarToggle"; glyph: "library_menu"; label: "Collapse or expand sidebar"
+                onClicked: settings.setKeep("librarySidebarCollapsed",!(settings.values.librarySidebarCollapsed===true))
+            }
+            Button {
+                id: homeTitle
+                objectName: "libraryHomeTitle"
+                width: top.compactNav ? 34 : brandText.implicitWidth+43; height:36
+                padding:0; activeFocusOnTab:true; Accessible.name:"GoodMPV home"
+                onClicked:hub.homeRequested()
+                background:Rectangle{radius:7;color:homeTitle.hovered?"#202127":"transparent";border.color:homeTitle.activeFocus?hub.accent:"transparent"}
+                contentItem:Item {
+                    Row {
+                        anchors.centerIn:parent; spacing:9
+                        Rectangle {
+                            width:27;height:27;radius:7;color:"transparent";border.width:1.5;border.color:hub.accent
+                            Image{anchors.centerIn:parent;anchors.horizontalCenterOffset:1;source:"icons/library_brand.svg";width:12;height:14;sourceSize:Qt.size(16,18)}
+                        }
+                        Text {id:brandText;visible:!top.compactNav;text:"GoodMPV";font.pixelSize:16;font.weight:Font.Bold;color:hub.text1;anchors.verticalCenter:parent.verticalCenter}
+                    }
+                }
+            }
+            HeaderNavButton { objectName:"libraryBackTitle"; glyph:"library_arrow"; label:"Back"; enabled:hub.canBack; onClicked:hub.backRequested() }
+            HeaderNavButton { objectName:"libraryForward"; glyph:"library_arrow"; turn:180; label:"Forward"; enabled:hub.canForward; onClicked:hub.forwardRequested() }
+            Rectangle {visible:!top.compactNav;width:1;height:23;color:"#35353C";anchors.verticalCenter:parent.verticalCenter}
+            HeaderNavButton {objectName:"libraryHomeButton";glyph:"library_home";label:"Home";showLabel:!top.compactNav;onClicked:hub.homeRequested()}
         }
-
         WinButtons { id: hubBtns; objectName: "libraryWindowButtons"; anchors { right: parent.right; top: parent.top } }
         WrapFlow {
             id: headerActions
             objectName: "libraryHeaderActions"
             readonly property bool stacked: naturalWidth > hubBtns.x - 8 - top.titleRight - 8
             x: stacked ? 20 : hubBtns.x - 8 - width
-            y: stacked ? 60 : (56 - implicitHeight) / 2
-            width: stacked ? top.width - 40 : naturalWidth
+            y: stacked ? 58 : (56 - implicitHeight) / 2
+            width: stacked ? Math.max(1,top.width-40) : naturalWidth
             height: implicitHeight
             spacing: 6
             // Watch together room
@@ -649,28 +695,42 @@ Rectangle {
                 ToolTip.text: statusText
                 ToolTip.delay: 600
             }
+            HeaderNavButton { objectName:"librarySettingsButton"; glyph:"settings"; label:"Settings"; onClicked:hub.openSettings() }
+        }
+        Rectangle {
+            id: searchBox
+            objectName: "librarySearchBox"
+            width: top.searchStacked ? Math.max(80,Math.min(440,top.width-32)) : Math.max(80,Math.min(440,top.searchRight-top.searchLeft))
+            x: top.searchStacked ? (top.width-width)/2 : Math.max(top.searchLeft,Math.min((top.width-width)/2,top.searchRight-width))
+            y: top.searchStacked ? 56+(headerActions.stacked?headerActions.implicitHeight+8:0)+5 : 10
+            height:36; radius:8; color:"#17171C"; border.color:searchField.activeFocus?hub.accent:"#2E2E36"
+            HeaderNavButton {
+                id:searchToggle; objectName:"librarySearchToggle"; glyph:"search"; label:"Search Library and Simkl"
+                width:36;height:34;anchors.left:parent.left;anchors.verticalCenter:parent.verticalCenter
+                onClicked:hub.focusSearch()
+            }
             TextField {
-                id: searchField
-                objectName: "librarySearchField"
-                visible: width > 1
-                width: hub.searchOpen ? 220 : 0
-                Behavior on width { enabled: hub.motionMode === "full"; NumberAnimation { duration: 120 } }
-                height: 32
-                placeholderText: hub.searchScope === "all" ? "Search Library and Simkl" : "Search your library"; placeholderTextColor: "#5E5E66"
-                color: hub.text1; font.pixelSize: 13; leftPadding: 10; selectByMouse: true
-                background: Rectangle { radius: 8; color: "#17171C"; border.color: searchField.activeFocus ? hub.accent : "#2E2E36" }
-                onTextChanged: { hub.query = text.trim(); if (hub.page !== "home" && text !== "") hub.page = "home" }
-                Keys.onEscapePressed: hub.closeSearch()
+                id:searchField; objectName:"librarySearchField"
+                anchors {left:searchToggle.right;right:searchKey.left;verticalCenter:parent.verticalCenter;rightMargin:clearSearchBtn.visible?28:3}
+                height:34; visible:true; background:Item{}
+                placeholderText:hub.searchScope==="all"?"Search Library and Simkl":"Search your library";placeholderTextColor:"#8B8B96"
+                color:hub.text1;font.pixelSize:13;leftPadding:1;rightPadding:2;selectByMouse:true
+                Accessible.name:"Search Library and Simkl"
+                onActiveFocusChanged: if(activeFocus && !hub.searchOpen) hub.focusSearch()
+                onTextChanged:{hub.query=text.trim();if(text!=="" && !hub.searchOpen)hub.focusSearch();if(hub.page!=="home" && text!=="")hub.page="home"}
+                Keys.onEscapePressed:hub.closeSearch()
             }
-            HeadBtn { id: searchToggle; objectName: "librarySearchToggle"; icon: "search"; tip: "Search Library and Simkl"; onClicked: hub.toggleSearch() }
+            HeaderNavButton {
+                id:clearSearchBtn; objectName:"librarySearchClear"; glyph:"win_close";label:"Clear search"
+                visible:searchField.text!=="";width:25;height:26;anchors.right:searchKey.left;anchors.verticalCenter:parent.verticalCenter
+                onClicked:hub.closeSearch()
+            }
             Rectangle {
-                objectName: "libraryLayoutChooser"
-                visible: hub.libraryLayout !== "simkl"
-                width: layoutLabel.implicitWidth+22; height: 30; radius: 7; color: "#272019"; border.color: "#523B25"
-                Text { id: layoutLabel; anchors.centerIn: parent; color: hub.accent; font.pixelSize: 12; font.weight: Font.DemiBold; text: hub.layoutNames[hub.libraryLayout] || "Library" }
-                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: hub.openSettings(); ToolTip.visible: containsMouse; ToolTip.text: "Change Library layout in Settings"; hoverEnabled: true }
+                id:searchKey;visible:searchBox.width>=230;width:visible?42:0;height:20;radius:4
+                anchors.right:parent.right;anchors.rightMargin:7;anchors.verticalCenter:parent.verticalCenter
+                color:"#212128";border.color:"#36363F"
+                Text{anchors.centerIn:parent;text:"Ctrl F";color:"#A1A1AA";font.pixelSize:10}
             }
-            HeadBtn { icon: "settings"; tip: "Settings"; onClicked: hub.openSettings() }
         }
     }
     property bool searchOpen: false
@@ -697,16 +757,23 @@ Rectangle {
         }
     }
 
-    component HeadBtn: Item {
-        id: hb
-        property string icon: ""
-        property string tip: ""
-        signal clicked()
-        width: 36; height: 36
-        Rectangle { anchors.fill: parent; radius: 8; color: hbM.containsMouse ? "#1AFFFFFF" : "transparent" }
-        Image { anchors.centerIn: parent; source: "icons/" + hb.icon + ".svg"; width: 18; height: 18; sourceSize: Qt.size(Math.ceil(18 * hub.zk), Math.ceil(18 * hub.zk)) }
-        MouseArea { id: hbM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hb.clicked()
-            ToolTip.visible: containsMouse; ToolTip.text: hb.tip; ToolTip.delay: 600 }
+    component HeaderNavButton: Button {
+        id:hb
+        property string glyph:""
+        property string label:""
+        property bool showLabel:false
+        property int turn:0
+        width:showLabel?66:34;height:36;padding:0;activeFocusOnTab:enabled
+        Accessible.name:label
+        background:Rectangle{radius:7;color:hb.hovered&&hb.enabled?"#24252C":"transparent";border.color:hb.activeFocus?hub.accent:"transparent"}
+        contentItem:Item{
+            Row{
+                anchors.centerIn:parent;spacing:5
+                Image{source:"icons/"+hb.glyph+".svg";width:18;height:18;rotation:hb.turn;opacity:hb.enabled?1:.30;sourceSize:Qt.size(22,22);anchors.verticalCenter:parent.verticalCenter}
+                Text{visible:hb.showLabel;text:hb.label;font.pixelSize:12;color:hub.text1;opacity:hb.enabled?1:.35;anchors.verticalCenter:parent.verticalCenter}
+            }
+        }
+        ToolTip.visible:hovered;ToolTip.text:label;ToolTip.delay:550
     }
 
     component PlainWheel: MouseArea {
@@ -1264,6 +1331,7 @@ Rectangle {
     // ------------------------------------------------------------------ alternative native Library layouts
     Loader {
         id: alternateLoader
+        transform: Translate { x: (navigationMotion.pageItem === alternateLoader.item) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === alternateLoader.item) ? navigationMotion.offsetY : 0 }
         objectName: "libraryAlternateLayoutLoader"
         active: hub.visible && hub.page === "home" && hub.alternateHome
         visible: active
@@ -1280,6 +1348,7 @@ Rectangle {
             item.sidebarCollapsed=Qt.binding(function(){return settings.values.librarySidebarCollapsed===true})
             item.arBadgeFactory=alternateArBadge
             restoreAltScroll()
+            Qt.callLater(revealChangedLayout)
         }
     }
     Connections {
@@ -1296,6 +1365,7 @@ Rectangle {
     // ------------------------------------------------------------------ home
     Flickable {
         id: homeFlick
+        transform: Translate { x: (navigationMotion.pageItem === homeFlick) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === homeFlick) ? navigationMotion.offsetY : 0 }
         objectName: "libraryHomePage"
         visible: hub.page === "home" && hub.classicActive
         x: 0; y: top.height
@@ -1687,6 +1757,7 @@ Rectangle {
     // ------------------------------------------------------------------ show / movie page
     Flickable {
         id: showFlick
+        transform: Translate { x: (navigationMotion.pageItem === showFlick) ? navigationMotion.offsetX : 0; y: (navigationMotion.pageItem === showFlick) ? navigationMotion.offsetY : 0 }
         objectName: "libraryShowPage"
         visible: hub.page === "show"
         x: 0; y: top.height
@@ -1733,6 +1804,27 @@ Rectangle {
             tracker.rev; showInfo.rev
             if (!holdContext || typeof tracker.holdInfo !== "function") return ({})
             return tracker.holdInfo(remote ? "" : firstPath, holdSid, holdKind) || ({})
+        }
+        readonly property bool planContext: hub.page === "show" &&
+            ["tv", "anime", "movies"].indexOf(holdKind) >= 0 &&
+            (localValid || (remote && hub.validRemote({sid:hub.cur.sid,kind:hub.cur.skKind})))
+        readonly property var planInfo: {
+            tracker.rev; showInfo.rev
+            if (!planContext || typeof tracker.planInfo !== "function") return ({})
+            return tracker.planInfo(remote ? "" : matchPath, holdSid, holdKind) || ({})
+        }
+        readonly property string planLabel: planInfo.waiting === true ? "Confirmed - syncing" :
+            planInfo.busy === true ? "Saving..." : planInfo.planned === true ? "Planned to watch" : "Plan to Watch"
+        readonly property string planTip: planInfo.error ? String(planInfo.error) :
+            planInfo.waiting === true ? "The provider confirmed the change. Waiting for its list refresh." :
+            planInfo.busy === true ? "Saving Plan to Watch status." :
+            planInfo.planned === true ? "Already on Plan to Watch." :
+            planInfo.available !== true ? String(planInfo.reason || "Waiting for an exact account match.") :
+            "Move this exact title to Plan to Watch on " + String(planInfo.provider || "") + ". Files and watched progress stay unchanged."
+        function setPlan() {
+            if (!planContext || planInfo.busy === true || planInfo.available !== true) return
+            if (!tracker.setPlan(remote ? "" : matchPath, holdSid, holdKind))
+                hub.toast("Couldn't change Plan to Watch status. Check the title and try again.")
         }
         readonly property string holdAction: holdInfo.busy === true ? "Saving…" :
             String(holdInfo.label || (holdInfo.held === true ? "Resume" : "On hold"))
@@ -1949,6 +2041,13 @@ Rectangle {
                         showFlick.holdInfo.local === true ? "On hold in GoodMPV (local only)" : "On hold"
                     color: showFlick.holdInfo.error ? "#FFB8B8" : "#FFD19A"; font.pixelSize: 13; font.weight: Font.DemiBold
                 }
+                Text {
+                    objectName: "libraryPlanStatus"
+                    visible: showFlick.planContext && (!!showFlick.planInfo.error || showFlick.planInfo.waiting === true)
+                    width: parent.width; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                    text: showFlick.planInfo.error ? String(showFlick.planInfo.error) : "Plan to Watch confirmed. Waiting for the account list to refresh."
+                    color: showFlick.planInfo.error ? "#FFB8B8" : "#FFD19A"; font.pixelSize: 13; font.weight: Font.DemiBold
+                }
                 Item { width: 1; height: 8 }
                 WrapFlow {
                     id: bandActions
@@ -2028,7 +2127,7 @@ Rectangle {
                         id: holdBtn
                         objectName: "libraryHoldButton"
                         visible: showFlick.holdContext && (showFlick.holdInfo.available === true || showFlick.holdInfo.held === true || showFlick.holdInfo.busy === true || !!showFlick.holdInfo.error)
-                        enabled: showFlick.holdInfo.available === true && showFlick.holdInfo.busy !== true
+                        enabled: showFlick.holdInfo.available === true && showFlick.holdInfo.busy !== true && showFlick.planInfo.busy !== true
                         height: 42; leftPadding: 16; rightPadding: 16; text: showFlick.holdAction
                         ToolTip.visible: hovered; ToolTip.delay: 450; ToolTip.text: showFlick.holdTip
                         onClicked: showFlick.toggleHold()
@@ -2036,6 +2135,20 @@ Rectangle {
                             Image { source: showFlick.holdInfo.held === true ? "icons/play.svg" : "icons/pause.svg"; width: 16; height: 16; opacity: holdBtn.enabled ? 1 : 0.5; sourceSize: Qt.size(Math.ceil(16 * hub.zk), Math.ceil(16 * hub.zk)); anchors.verticalCenter: parent.verticalCenter }
                             Text { text: holdBtn.text; color: holdBtn.enabled ? (showFlick.holdInfo.held === true ? "#FFD19A" : hub.text1) : hub.text2; font.pixelSize: 14; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter } }
                         background: Rectangle { radius: 10; color: holdBtn.enabled && holdBtn.hovered ? "#66000000" : "#47000000"; border.color: showFlick.holdInfo.held === true ? "#806448" : "#2EFFFFFF" }
+                    }
+                    Button {
+                        id: planBtn
+                        objectName: "libraryPlanButton"
+                        visible: showFlick.planContext
+                        enabled: showFlick.planInfo.available === true && showFlick.planInfo.busy !== true
+                        height: 42; leftPadding: 16; rightPadding: 16; text: showFlick.planLabel
+                        ToolTip.visible: hovered; ToolTip.delay: 450; ToolTip.text: showFlick.planTip
+                        Accessible.description: showFlick.planTip
+                        onClicked: showFlick.setPlan()
+                        contentItem: Row { spacing: 8
+                            Image { source: showFlick.planInfo.planned === true ? "icons/check_green.svg" : "icons/clock.svg"; width: 16; height: 16; opacity: planBtn.enabled || showFlick.planInfo.planned === true ? 1 : 0.5; sourceSize: Qt.size(Math.ceil(16 * hub.zk), Math.ceil(16 * hub.zk)); anchors.verticalCenter: parent.verticalCenter }
+                            Text { text: planBtn.text; color: planBtn.enabled || showFlick.planInfo.planned === true ? hub.text1 : hub.text2; font.pixelSize: 14; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter } }
+                        background: Rectangle { radius: 10; color: planBtn.enabled && planBtn.hovered ? "#66000000" : "#47000000"; border.color: showFlick.planInfo.planned === true ? "#426957" : "#2EFFFFFF" }
                     }
                     Row {
                         id: bandBtns

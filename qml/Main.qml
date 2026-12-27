@@ -44,6 +44,7 @@ ApplicationWindow {
     property bool miniMode: false
     property bool stageAnimating: false
     property bool stageOpening: false
+    property bool stageFirstOpen: false
     property bool stageBatch: false
     property real stageProgress: 1
     property rect stageFrom: Qt.rect(0,0,1,1)
@@ -321,6 +322,7 @@ ApplicationWindow {
             if (route) s.push({ kind: "show", route: route })
             if (typeof hub.goHome === "function") hub.goHome(); else hub.page = "home"
         } else {
+            if (hubShown && hub.searchOpen) { hub.closeSearch(); return }
             if (hubShown && typeof hub.layoutBack === "function") hub.layoutBack()
             return
         }
@@ -342,12 +344,23 @@ ApplicationWindow {
         } else if (e.kind === "player") playFrom(e.path, e.list && e.list.length ? e.list : [e.path])
         navigating = false
     }
+    function goLibraryHome() {
+        if (!hubShown) return
+        if (hub.page === "show") hub.goHome()
+        if (hub.searchOpen) hub.closeSearch()
+        if (hub.alternateHome && hub.layoutRoute !== "home") hub.changeLayoutRoute("home",true)
+        else hub.scrollHome(0)
+        fwdStack=[]
+        keys.forceActiveFocus()
+    }
     // opening something new forgets the Forward history, like a web browser
     Connections {
         target: hub
         function onDetailOpened() { if (!win.navigating) win.fwdStack = [] }
         function onLayoutNavigated() { if (!win.navigating) win.fwdStack = [] }
         function onBackRequested() { win.goBack() }
+        function onForwardRequested() { win.goForward() }
+        function onHomeRequested() { win.goLibraryHome() }
     }
     readonly property bool videoOn: !video.idle
     onVideoOnChanged: {
@@ -378,7 +391,7 @@ ApplicationWindow {
     }
     function resetPresentation() {
         stageBatch=true; stageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
-        miniMode=false; stageAnimating=false; stageProgress=1; stageChrome=1
+        miniMode=false; stageAnimating=false; stageFirstOpen=false; stageProgress=1; stageChrome=1
         clearOpening(); pendingStartFullscreen=false; pendingVideoFit=null
         stageBatch=false; applyVideoRegion()
     }
@@ -402,7 +415,7 @@ ApplicationWindow {
     function finishPresentation() {
         if (!stageAnimating) return
         stageBatch=true; stageMotion.stop(); reducedStageMotion.stop()
-        stageProgress=1; stageAnimating=false
+        stageProgress=1; stageAnimating=false; stageFirstOpen=false
         stageBatch=false; applyVideoRegion()
         if (!miniMode && !video.idle) {
             uiShown=true; poke()
@@ -422,7 +435,7 @@ ApplicationWindow {
         stageBatch=true
         stageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
         openMenu=""; hideTimer.stop(); overBar=false; uiShown=true; zHeld=false
-        stageFrom=from; stageFromRadius=radius; miniMode=toMini
+        stageFrom=from; stageFromRadius=radius; miniMode=toMini; stageFirstOpen=first
         stageAnimating=chosenMotion!=="off"; stageProgress=stageAnimating?0:1
         stageChrome=toMini||chosenMotion!=="full"?1:0
         if (first && stageAnimating) {
@@ -486,7 +499,7 @@ ApplicationWindow {
 
     SequentialAnimation {
         id: stageMotion
-        NumberAnimation { target: win; property: "stageProgress"; to: 1.01; duration: 365; easing.type: Easing.InOutCubic }
+        NumberAnimation { target: win; property: "stageProgress"; to: 1.01; duration: win.stageFirstOpen ? 445 : 365; easing.type: Easing.InOutCubic }
         NumberAnimation { target: win; property: "stageProgress"; to: 1; duration: 75; easing.type: Easing.OutCubic }
         onFinished: win.finishPresentation()
     }
@@ -807,6 +820,9 @@ ApplicationWindow {
         anchors.fill: parent
         zoom: win.libZoom
         visible: win.hubShown && !wizardLoader.active      // not drawn behind the setup
+        motionCovered: win.settingsOpen || win.consoleOpen || win.stageAnimating || win.stageOpening
+        canBack: hub.page === "show" || hub.searchOpen || (hub.alternateHome && hub.layoutCursor > 0)
+        canForward: win.fwdStack.length > 0 || (hub.alternateHome && hub.page === "home" && hub.layoutCursor < hub.layoutHistory.length-1)
         roomText: win.roomText
         roomTip: together.state === "reconnecting" ? together.status : ""
         // A single analytic texture pass only while the actual video is
@@ -854,7 +870,7 @@ ApplicationWindow {
         radius: win.stageCorner
         color: "#0B0C10"
         opacity: win.stageOpening ? (win.openingReady ?
-                    Math.max(0,1-Math.max(0,win.stageProgress-.28)/.64) : 1) : 0
+                    Math.max(0,1-Math.max(0,win.stageProgress-.42)/.52) : 1) : 0
         visible: win.stageOpening && opacity>0
         clip: true
         Image { anchors.fill: parent; source: win.openingArt; fillMode: Image.PreserveAspectCrop; asynchronous: true; cache: true }
@@ -1978,6 +1994,17 @@ ApplicationWindow {
     }
 
     // ------------------------------------------------------------ keyboard
+    // The native Host can own keyboard focus while the Qt overlay is a child.
+    // Like the Console fallback, catch Find at application scope only in this
+    // visible Library and never steal an explicitly user-bound shortcut.
+    readonly property bool libraryFindAllowed: hub.visible && !hub.motionCovered &&
+        !consoleOpen && consoleKeyboardContext && !win.keymap["Ctrl+F"]
+    Shortcut {
+        objectName: "libraryFindShortcut"
+        sequence: "Ctrl+F"; context: Qt.ApplicationShortcut; autoRepeat: false
+        enabled: win.libraryFindAllowed && (win.active || host.active) && (!keys.activeFocus || !win.active)
+        onActivated: if (win.libraryFindAllowed) hub.focusSearch()
+    }
     Shortcut {
         objectName: "consoleKeyboardShortcut"
         sequences: win.consoleKeySequences
@@ -1994,6 +2021,11 @@ ApplicationWindow {
         Keys.onPressed: (e) => {
             if (playbackCloseDialog.opened) { if (e.key === Qt.Key_Escape) playbackCloseDialog.close(); e.accepted = true; return }
             var a = win.keymap[settings.keyName(e.key, e.modifiers)]
+            if (!a && e.key === Qt.Key_F && (e.modifiers & (Qt.ControlModifier|Qt.ShiftModifier|Qt.AltModifier|Qt.MetaModifier)) === Qt.ControlModifier && win.libraryFindAllowed) {
+                e.accepted = true
+                if (!e.isAutoRepeat) hub.focusSearch()
+                return
+            }
             if (!a) { e.accepted = false; return }
             if (a === "kConsole") {
                 if (e.isAutoRepeat) { e.accepted = true; return }

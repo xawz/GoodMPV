@@ -392,6 +392,13 @@ class Simkl(QObject):
         return matches[0] if len(matches) == 1 else None
 
     def setHoldListStatus(self, sid, kind, before, after, callback):
+        return Simkl._setListStatus(self, sid, kind, before, after, callback)
+
+    def setPlanListStatus(self, sid, kind, before, callback, verified_add=False):
+        return Simkl._setListStatus(self, sid, kind, before, "plantowatch", callback, plan=True,
+                                   verified_add=verified_add)
+
+    def _setListStatus(self, sid, kind, before, after, callback, plan=False, verified_add=False):
         """Explicit status-only write for an existing exact TV/anime ID.
 
         See api.simkl.org/conventions/list-statuses: movies do not have hold
@@ -400,22 +407,42 @@ class Simkl(QObject):
         sid = _catalog_int(sid)
         row = self.holdEntry(sid, kind)
         allowed = {"watching", "plantowatch", "hold", "dropped"}
-        if (kind not in ("tv", "anime") or not row or row.get("status") != before or
-                before not in allowed or after not in allowed or not self._connected() or
-                not self._cid() or not self._user() or self._holdActionBusy or self._flushing or self._queue):
+        new = bool(plan and verified_add and before == "" and row is None)
+        movie = kind == "movies"
+        if not sid or kind not in (("tv", "anime", "movies") if plan else ("tv", "anime")):
             return False
+        if movie and (not plan or before not in ("", "dropped", "plantowatch")):
+            return False
+        if not new and (not row or row.get("status") != before or before not in allowed):
+            return False
+        if (after not in allowed or not self._connected() or not self._cid() or not self._user()
+                or self._holdActionBusy or self._flushing or self._queue):
+            return False
+        # An unlisted add needs a complete account snapshot and must not
+        # bypass a duplicate or differently typed ID in that snapshot.
+        if new and (self.remote is None or any(sid in [_catalog_int((r.get("ids") or {}).get(k))
+                      for k in ("simkl", "simkl_id")] for r in self.remote)):
+            return False
+        if plan and budget.blocked(self._cid(), self._token())[0] > 0:
+            return False
+        envelope = "movies" if movie else "shows"
+        action = "Plan to Watch" if plan else "On Hold"
+
         identity = self._readIdentity()
         cid, _, token = identity
         self._holdActionBusy = True
 
         def work():
             answer = _request("POST", "/sync/add-to-list", cid, token,
-                              {"shows": [{"ids": {"simkl": sid}, "to": after}]})
+                              {envelope: [{"ids": {"simkl": sid}, "to": after}]})
             # Simkl returns 201 even when an item was not found or the
             # requested status was rewritten. Require exact ID + status.
             if not isinstance(answer, dict) or not isinstance(answer.get("added"), dict):
                 raise SimklError("Simkl didn't confirm the list change")
-            added = answer["added"].get("shows") or []
+            missing = answer.get("not_found")
+            if (any(missing.values()) if isinstance(missing, dict) else bool(missing)):
+                raise SimklError("Simkl did not find the selected title")
+            added = answer["added"].get(envelope) or []
             if not isinstance(added, list):
                 raise SimklError("Simkl didn't confirm the list change")
             matches = []
@@ -424,7 +451,12 @@ class Simkl(QObject):
                     continue
                 ids = item["ids"]
                 stable = [_catalog_int(ids[k]) for k in ("simkl", "simkl_id") if ids.get(k)]
-                if stable and all(v == sid for v in stable) and item.get("to") == after:
+                typ = item.get("type")
+                valid_type = typ in (None, "", "movie") if movie else typ in (None, "", "show", "tv", "anime")
+                # A typed anime response uses shows[] with anime_type.
+                if plan and kind == "tv" and (typ == "anime" or item.get("anime_type")):
+                    valid_type = False
+                if stable and all(v == sid for v in stable) and item.get("to") == after and (valid_type or not plan):
                     matches.append(item)
             if len(matches) != 1:
                 raise SimklError("Simkl didn't confirm the requested status")
@@ -436,11 +468,21 @@ class Simkl(QObject):
                 callback(False, "Account changed before the list update could be confirmed.")
                 return
             if isinstance(result, Exception):
-                _log("simkl", "On Hold status change was not confirmed.", "warn")
-                callback(False, "Simkl could not confirm the status change. Refresh and try again.")
+                _log("simkl", action + " status change was not confirmed.", "warn")
+                callback(False, "Simkl request limit reached. Try again after its cooldown."
+                         if plan and budget.blocked(cid, token)[0] > 0 else
+                         "Simkl could not confirm the status change. Refresh and try again.")
             else:
                 current = self.holdEntry(sid, kind)
-                if current is None:
+                if new and current is None:
+                    # Status is confirmed, but the response contains no watch
+                    # counters. Never invent them or create a fake list row.
+                    # A normal pull will supply the actual enrolled record.
+                    self._holdEpoch += 1
+                    self._seen = ""
+                    callback(True, "")
+                    QTimer.singleShot(0, self.pullWatched)
+                elif current is None or (plan and current.get("status") != before and current.get("status") != after):
                     callback(False, "The account list changed. Refresh and try again.")
                 else:
                     # Preserve every counter and watch-history field. Fence
@@ -455,7 +497,7 @@ class Simkl(QObject):
                     except OSError:
                         pass
                     self.changed.emit()
-                    _log("simkl", "Confirmed exact On Hold list status change.")
+                    _log("simkl", "Confirmed exact " + action + " list status change.")
                     callback(True, "")
             if self._queue:
                 self.flush()

@@ -210,7 +210,12 @@ class _DragToMove(QObject):
         elif t == QEvent.Wheel and (not ev.angleDelta().isNull() or not ev.pixelDelta().isNull()):
             self.host._wheeledButtons |= ev.buttons().value
         if t == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
-            self.start = ev.globalPosition()
+            # The floating video owns its entire grip/drag rectangle. On
+            # native delivery the optional Quick exclusive grabber may not
+            # yet be exposed when the first movement reaches this filter.
+            # Never hand an intentional mini gesture to the OS window drag.
+            point = ev.globalPosition()
+            self.start = None if self.host._videoRegionAtQtPoint(point) else point
         elif t in (QEvent.MouseButtonRelease, QEvent.Wheel):      # hold left + scroll is a shortcut, not a drag
             self.start = None
         elif t == QEvent.MouseMove and self.start is not None and ev.buttons() & Qt.LeftButton:
@@ -507,6 +512,33 @@ class Host(QRasterWindow):
             _log("window", "Video region placement failed", "warn")
         elif ok:
             self._videoRegionFailed = False
+
+    def _videoRegionAtQtPoint(self, global_point):
+        """Whether this Qt global press belongs to the restricted video UI.
+
+        Map through the actual overlay (logical coordinates, including mixed
+        monitor DPI) rather than interpreting global Qt points as Win32 pixels.
+        Full playback/ordinary Library retain their existing drag behavior.
+        """
+        target = getattr(self, "_videoTarget", None)
+        overlay = self._overlay
+        if target is None or target.full or not target.logical or overlay is None:
+            return False
+        try:
+            p = overlay.mapFromGlobal(global_point.toPoint() if hasattr(global_point, "toPoint") else global_point)
+            x, y, w, h = target.logical
+            return x - 0.5 <= p.x() < x + w + 0.5 and y - 0.5 <= p.y() < y + h + 0.5
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return False
+
+    def _videoRegionAtPhysicalPoint(self, x, y, client_origin):
+        """Use the exact placed Win32 rectangle for cursor handoff."""
+        target = getattr(self, "_videoTarget", None)
+        if target is None or target.full or not target.physical:
+            return False
+        l, t, w, h = target.physical
+        px, py = x - client_origin.x, y - client_origin.y
+        return l <= px < l + w and t <= py < t + h
 
     @Slot()
     def leaveFullscreenForLibrary(self):
@@ -932,6 +964,11 @@ class Host(QRasterWindow):
             return False
         if not (origin.x + rc.left <= pt.x < origin.x + rc.right and
                 origin.y + rc.top <= pt.y < origin.y + rc.bottom):
+            return False
+        # An inner mini resize grip intentionally uses the same system
+        # sizing cursors as a native border. Qt owns those hover shapes;
+        # only repair stale handles after the pointer leaves the mini.
+        if self._videoRegionAtPhysicalPoint(pt.x, pt.y, origin):
             return False
         under = _u.WindowFromPoint(pt)
         window = self._pointerWindow(under)

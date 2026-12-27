@@ -434,6 +434,8 @@ class ShowInfo(QObject):
         self._catalog_limit_until = 0.0
         self._catalog_closed = False
         self._catalog_dir = os.path.join(self._dir, "catalog")
+        if hasattr(tracker, "_plan"):
+            tracker._plan.catalog = self._planCatalog
         settings.valueChanged.connect(self._catalog_setting_changed)
         self._done.connect(lambda cb, res: cb(res))
         simkl.changed.connect(self._onSimkl)
@@ -941,6 +943,11 @@ class ShowInfo(QObject):
                     continue
         self._catalog_remember(key, doc)
         return doc
+
+    def _planCatalog(self, sid, kind):
+        # No extra provider requests on display of the Plan button.
+        doc = self._catalog_cached(sid, kind)
+        return doc if self._catalog_valid(doc, sid, kind) else None
 
     def _catalog_store(self, sid, kind, doc):
         self._catalog_remember((sid, kind), doc)

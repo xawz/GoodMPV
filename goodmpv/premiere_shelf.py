@@ -219,6 +219,11 @@ def project(sid, item, rows, doc, precise_meta, now, mal_seen=(), local_pairs=()
     now = now.astimezone()
     watched = watched_pairs(item, mal_seen)
     count = max(integer(item.get("count")), len(watched))
+    # Plan to Watch only promotes a verified premiere before its first
+    # watch. Moving a partially watched show back to Plan must not
+    # immediately restore it to the active backlog based on old dates.
+    if planned and count > 0:
+        return None, 0, False
     total = integer(item.get("total"))
     provider_unwatched = provider_count(item)
     explicit = explicit_available(item)

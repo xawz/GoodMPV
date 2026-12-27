@@ -31,11 +31,17 @@ Poster Wall. Classic is the original Library; each of the others uses the same
 local library and account data. Dropped TV shows and anime appear in a separate
 list, not the current My List or On hold queue. Their saved files and progress
 are retained. Layouts do not send account-status changes.
+The Library header has real Back, Forward and Home buttons and a search field.
+Ctrl+F focuses search; Escape clears it. The Layout chooser remains in Settings.
+Plan to Watch changes an exact supported title's connected provider list status
+only after you choose it; completed/watched movies and uncertain matches are
+not silently reset. Existing watch history and local files are preserved.
 
 Choose Full, Reduced or Off motion in Settings > Library. Full follows Windows'
 reduced-animation preference when system animations are disabled. While a video
 is playing, Back to Library keeps playback in a floating mini-player. Drag its
-picture or title strip to position it and drag an edge or corner to resize it;
+picture or title area to position it and drag an edge or corner to resize it;
+hover or focus the mini-player to see its controls and resize affordances;
 the mini-player stays within the window and saves its size and location. Its
 Expand button restores the full player at the same position; Close stops the
 video. The mini-player uses the existing video decoder, not a second player.
