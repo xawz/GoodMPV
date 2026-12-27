@@ -6,6 +6,7 @@ results come back to the GUI thread through queued signals. Anything that fails
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import datetime as dt
 import json
 import math
@@ -20,7 +21,8 @@ import urllib.request
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from .autosync import ReadBackoff, retry_after
-from .console import log as _log
+from .console import log as _log, redact
+from .simkl_budget import BudgetBlocked, budget
 from .rename_guard import rename_pending, rename_unclassified
 
 API = os.environ.get("GOODMPV_SIMKL_API", "https://api.simkl.com")
@@ -38,7 +40,7 @@ DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 
 
-def _request(method, path, client_id, token="", body=None, params=None, timeout=15, form=None):
+def _request(method, path, client_id, token="", body=None, params=None, timeout=15, form=None, cache=True):
     q = {"client_id": client_id, "app-name": APP_NAME, "app-version": APP_VERSION}
     q.update(params or {})
     url = API + path + "?" + urllib.parse.urlencode(q)
@@ -54,21 +56,41 @@ def _request(method, path, client_id, token="", body=None, params=None, timeout=
     if token:
         req.add_header("Authorization", "Bearer " + token)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-    except urllib.error.HTTPError as e:
-        raw = e.read()
-        try:
-            err = json.loads(raw)
-        except ValueError:
-            err = {}
-        if not isinstance(err, dict):
-            err = {}
-        raise SimklError(err.get("error_description") or err.get("message") or err.get("error") or f"HTTP {e.code}",
-                         str(err.get("error") or ""), e.code, retry_after(e.headers)) from None
-    except (urllib.error.URLError, OSError) as e:
-        raise SimklError(f"Can't reach Simkl ({getattr(e, 'reason', e)})") from None
-    return json.loads(raw) if raw.strip() else None
+        with budget.lease(method, path, client_id, token, q, API, cache=cache) as ticket:
+            if ticket.cached is not None:
+                return json.loads(ticket.cached)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    raw = r.read()
+                    ticket.response(getattr(r, "headers", {}), getattr(r, "status", 200) or 200)
+            except urllib.error.HTTPError as e:
+                try:
+                    err = json.loads(e.read())
+                except (ValueError, OSError):
+                    err = {}
+                if not isinstance(err, dict):
+                    err = {}
+                code = str(err.get("error") or "")[:100]
+                wait = ticket.response(e.headers, e.code, code)
+                if e.code == 429 or e.code == 412 or (e.code == 400 and code == "RATE_LIMIT"):
+                    msg = {"user_limit_exceeded": "Simkl daily account quota reached; waiting for the reset.",
+                           "app_limit_exceeded": "Simkl daily app quota reached; waiting for the reset.",
+                           "rate_limit": "Simkl is temporarily rate limited.",
+                           "RATE_LIMIT": "Simkl is finishing an earlier write; will retry shortly.",
+                           "client_id_failed": "Simkl client temporarily unavailable."}.get(code, "Simkl is temporarily unavailable.")
+                else:
+                    msg = redact(str(err.get("error_description") or err.get("message") or code or f"HTTP {e.code}"))[:300]
+                raise SimklError(msg, code, e.code, wait) from None
+            except (urllib.error.URLError, OSError):
+                raise SimklError("Can't reach Simkl") from None
+            try:
+                parsed = json.loads(raw) if raw.strip() else None
+            except (ValueError, UnicodeError):
+                raise SimklError("Invalid Simkl response", "schema") from None
+            ticket.save(raw, parsed)
+            return parsed
+    except BudgetBlocked as e:
+        raise SimklError(str(e), e.code, e.status, e.retry_after) from None
 
 
 # Official mixed-catalog text search: one request, with the provider's own
@@ -87,6 +109,33 @@ def _catalog_int(value, maximum=2147483647):
         return 0
     n = int(value)
     return n if 0 < n <= maximum else 0
+
+
+def _changed_list_types(previous, activities, have_cache):
+    """Only skip a whole type with a complete, comparable activity baseline.
+
+    A full replacement of each changed type also handles removals and missing
+    episode rows exactly; never merge an unverified partial delta or advance
+    the snapshot over a failed pull. Old/incomplete activity shapes fall back
+    to the existing complete three-type pull.
+    """
+    kinds = ("shows", "anime", "movies")
+    if not have_cache:
+        return kinds
+    try:
+        old = json.loads(previous)
+    except (TypeError, ValueError):
+        return kinds
+    if not isinstance(old, dict) or not isinstance(activities, dict):
+        return kinds
+    a, b = old.get("all"), activities.get("all")
+    if isinstance(a, str) and a and a == b:
+        return ()
+    names = {"shows": "tv_shows", "anime": "anime", "movies": "movies"}
+    if not all(isinstance(doc.get(name), dict) and isinstance(doc[name].get("all"), str) and doc[name]["all"]
+               for doc in (old, activities) for name in names.values()):
+        return kinds
+    return tuple(k for k in kinds if old[names[k]] != activities[names[k]])
 
 
 def _availability_known(item):
@@ -255,7 +304,7 @@ def search_catalog(client_id, token, query, *, request=None):
         status = exc.status if isinstance(exc.status, int) else 0
         if status == 429:
             code = exc.code if exc.code in ("rate_limit", "user_limit_exceeded", "app_limit_exceeded") else "rate_limit"
-            raise SimklError("Simkl search is rate limited", code, status) from None
+            raise SimklError("Simkl search is rate limited", code, status, exc.retry_after) from None
         if status in (401, 403):
             # The controller may explicitly authenticate only when the provider
             # says its AUTH V2 search requires a user token. Never echo other codes.
@@ -304,7 +353,7 @@ def _refresh(client_id, refresh_token):
 class Simkl(QObject):
     changed = Signal()
     readFinished = Signal()
-    READ_PERIOD, READ_GAP = 5 * 60, 60
+    READ_PERIOD, READ_GAP = 30 * 60, 5 * 60
     toast = Signal(str)
     handOver = Signal(object)          # a job about an anime, while MyAnimeList has the anime (tracker.py)
     _done = Signal(object, object)     # (callback, result) back on the GUI thread
@@ -425,6 +474,8 @@ class Simkl(QObject):
         super().__init__(parent)
         self._st = settings
         self._lib = library
+        self._matches, self._asked, self._matchRetry = {}, set(), OrderedDict()
+        budget.bind(self._token(), self._user())
         self._readGate = ReadBackoff(os.path.join(settings.folder, "simkl_read_retry.json"))
         self._readError = ""
         self._syncAt = 0.0
@@ -608,6 +659,8 @@ class Simkl(QObject):
             QTimer.singleShot(1500, self.pullWatched)
 
     def _saveTokens(self, res):
+        if self._state != "waiting":
+            budget.link(self._token(), res["access_token"])
         self._st.set("simklToken", res["access_token"])
         if res.get("refresh_token"):
             self._st.set("simklRefresh", res["refresh_token"])
@@ -617,6 +670,7 @@ class Simkl(QObject):
     def _gotUser(self, res):
         if isinstance(res, dict):
             self._st.set("simklUser", (res.get("user") or {}).get("name", ""))
+            budget.bind(self._token(), self._user())
             self._st.save()
             self._setStatus("ok", "Connected to Simkl as " + self._user())
 
@@ -629,6 +683,8 @@ class Simkl(QObject):
     @Slot()
     def disconnect(self):
         self._matches.clear()
+        self._asked.clear()
+        self._matchRetry.clear()
         self._st.set("simklToken", "")
         self._st.set("simklRefresh", "")
         self._st.set("simklExpires", 0)
@@ -650,6 +706,8 @@ class Simkl(QObject):
         if k == "malOn" and self.remote is not None and self._connected():      # anime moved to the other account, or back
             self._useRemote(self.remote, self._syncAt)
         if k in ("simklToken", "simklUser", "skClient"):
+            if k in ("simklUser", "skClient"):
+                budget.bind(self._token(), self._user())
             # A changed connection can recover from an auth wait, but ordinary
             # UI/folder events never bypass the provider's retry budget.
             if k != "simklToken" or not self._readGate.failures or self._readGate.reason == "Sign-in needs attention":
@@ -761,7 +819,7 @@ class Simkl(QObject):
         if not res or not isinstance(res, dict) or not res.get("type"):
             res = self._byTitle(path)
             if not res:
-                raise SimklError("Simkl didn't recognise " + os.path.basename(path))
+                raise SimklError("Simkl didn't recognise this video", "no_match")
             # Useful for the existing tracking fallback, not exact identity
             # evidence for hiding a separate catalogue result.
             return dict(res, _goodmpv_match="title")
@@ -787,10 +845,15 @@ class Simkl(QObject):
         for kind in kinds:
             try:
                 rs = _request("GET", "/search/" + kind, self._cid(), self._token(), params={"q": name, "limit": 10})
-            except Exception:
-                continue
-            for r in rs if isinstance(rs, list) else []:
-                if norm(r.get("title")) != norm(name) or not r.get("ids"):
+            except SimklError as e:
+                # A quota/network/auth failure is not evidence of absence.
+                # Keep durable writes queued rather than discarding them as
+                # unrecognised when the fallback never got its answer.
+                raise
+            if not isinstance(rs, list):
+                raise SimklError("Invalid Simkl title lookup", "schema")
+            for r in rs:
+                if not isinstance(r, dict) or norm(r.get("title")) != norm(name) or not r.get("ids"):
                     continue
                 if it.get("year") and r.get("year") and abs(int(r["year"]) - int(it["year"])) > 1:
                     continue
@@ -824,6 +887,23 @@ class Simkl(QObject):
     def _revP(self): return self._rev
     rev = Property(int, _revP, notify=curChanged)
 
+    def _canIdentify(self, path):
+        retry = getattr(self, "_matchRetry", {})
+        return (path not in self._asked and time.monotonic() >= retry.get(path, 0) and
+                budget.blocked(self._cid(), self._token())[0] <= 0)
+
+    def _matchFailed(self, path, res):
+        if res.status == 0 and res.code in ("no_match", "no_episode"):
+            self._matches[path] = None
+            return
+        # No busy retry from QML bindings or multiple views. Transient errors
+        # can be retried by a later deliberate lookup after the cooldown.
+        retry = self._matchRetry
+        retry[path] = time.monotonic() + max(5 * 60, res.retry_after or 0)
+        retry.move_to_end(path)
+        while len(retry) > 512:
+            retry.popitem(last=False)
+
     @Slot(str, result=str)
     def matchFor(self, path):
         """'Title (year)' Simkl matched for this file, '' while unknown or with no match. Looks it up once."""
@@ -841,10 +921,11 @@ class Simkl(QObject):
             picked = self._picked(path)
             if picked:
                 self._matches[path] = picked
-            elif path not in self._asked:
+            elif self._canIdentify(path):
                 self._asked.add(path)
 
                 def done(res, p=path):
+                    self._asked.discard(p)
                     if rename_pending(self._lib, p):
                         self._asked.discard(p)
                         self._matches.pop(p, None)
@@ -855,9 +936,9 @@ class Simkl(QObject):
                         self._refreshCur()
                         return
                     if isinstance(res, SimklError):
-                        if "recognise" in str(res) or "not the episode" in str(res):
-                            self._matches[p] = None
+                        self._matchFailed(p, res)
                     else:
+                        self._matchRetry.pop(p, None)
                         self._matches[p] = res
                         if self.remote and self._st.get("skLib") and not self.elsewhere(p):      # tick it if Simkl says you've seen it
                             self._lib.applyRemote(self.remote, dict(self._st.get("simklPicks") or {}), {p: res}, anime=not self._st.get("malOn"))
@@ -911,11 +992,13 @@ class Simkl(QObject):
             picked = self._picked(path)
             if picked:
                 self._matches[path] = picked
-            else:
+            elif self._canIdentify(path):
+                self._asked.add(path)
                 self._curState = "checking"
                 self._bump()
 
                 def done(res, p=path):
+                    self._asked.discard(p)
                     if rename_pending(self._lib, p):
                         self._matches.pop(p, None)
                         self._refreshCur()
@@ -926,9 +1009,9 @@ class Simkl(QObject):
                         self._refreshCur()
                         return
                     if isinstance(res, SimklError):
-                        if "recognise" in str(res) or "not the episode" in str(res):
-                            self._matches[p] = None
+                        self._matchFailed(p, res)
                     else:
+                        self._matchRetry.pop(p, None)
                         self._matches[p] = res
                         if self.remote and self._st.get("skLib") and not self.elsewhere(p):      # tick it if Simkl says you've seen it
                             self._lib.applyRemote(self.remote, dict(self._st.get("simklPicks") or {}), {p: res}, anime=not self._st.get("malOn"))
@@ -1122,7 +1205,7 @@ class Simkl(QObject):
             ep = found["episode"]
             return {"shows": [{"ids": found["show"]["ids"],
                                "seasons": [{"number": ep.get("season", 1), "episodes": [{"number": ep["episode"]}]}]}]}
-        raise SimklError("Simkl matched the show but not the episode")
+        raise SimklError("Simkl matched the show but not the episode", "no_episode")
 
     def _tracks(self, path):
         if rename_pending(self._lib, path) or self.elsewhere(path):
@@ -1153,7 +1236,7 @@ class Simkl(QObject):
             return None
         if self._pulling or self._flushing:
             return 30
-        return self._readGate.next_delay(self.READ_PERIOD)
+        return max(self._readGate.next_delay(self.READ_PERIOD), budget.blocked(self._cid(), self._token())[0])
 
     def readReconnected(self):
         self._readGate.reconnected()
@@ -1167,7 +1250,7 @@ class Simkl(QObject):
             return 30
         if self._pulling:
             return 30
-        wait = self._readGate.delay(self.READ_GAP)
+        wait = max(self._readGate.delay(self.READ_GAP), budget.blocked(self._cid(), self._token())[0])
         if wait > 0:
             return wait
         self.pullWatched(automatic=True)
@@ -1175,8 +1258,11 @@ class Simkl(QObject):
 
     @Slot()
     def refreshAfterWatching(self):
-        """The normal tracking queue handles writes; this is only a list refresh."""
-        self.automaticPull()
+        """Returning from playback needn't repeat an already current read."""
+        if self._queue or self._flushing:
+            self._pullAfterFlush = True
+        elif self._readGate.delay(60) <= 0:
+            self.pullWatched()
 
     _pullAfterFlush = False
     _pullAgain = False
@@ -1189,7 +1275,7 @@ class Simkl(QObject):
             if not automatic:
                 self._pullAgain = True    # an explicit completed mutation may need a newer read
             return
-        if self._readGate.delay(self.READ_GAP if automatic else 0) > 0:
+        if max(self._readGate.delay(self.READ_GAP if automatic else 0), budget.blocked(self._cid(), self._token())[0]) > 0:
             return
         self._pulling = True
         self._readGate.begin()
@@ -1198,6 +1284,7 @@ class Simkl(QObject):
         cid, _, tok = identity
 
         last, have_cache = self._seen, self.remote is not None
+        cached_rows = list(self.remote or [])
 
         def work():
             # a few hundred bytes: when your Simkl list last changed. Same as last time = nothing to download.
@@ -1205,10 +1292,14 @@ class Simkl(QObject):
             if not isinstance(act, dict):
                 raise SimklError("Invalid activity response", "schema")
             mark = json.dumps(act, sort_keys=True) if act else ""
-            if mark and mark == last and have_cache:
+            kinds = _changed_list_types(last, act, have_cache)
+            if (mark and mark == last and have_cache) or (mark and not kinds and have_cache):
+                budget.cache_hit("unchanged")
                 return ("same", mark)
-            out = []
-            for kind in ("shows", "anime", "movies"):
+            # A changed type replaces only its own complete cached list.
+            # This preserves exact removals and avoids a blind full-library pull.
+            out = [it for it in cached_rows if it.get("kind") not in kinds] if have_cache else []
+            for kind in kinds:
                 params = {"extended": "full"}
                 if kind != "movies":
                     params["next_watch_info"] = "yes"
@@ -1223,7 +1314,7 @@ class Simkl(QObject):
                     seen = [[se.get("number") or 1, ep.get("number")] for se in it.get("seasons") or []
                             for ep in se.get("episodes") or [] if ep.get("number")]
                     out.append({"kind": kind, "title": o.get("title", ""), "year": o.get("year"), "ids": o.get("ids") or {},
-                                "status": it.get("status") or "", "last": it.get("last_watched") or "",
+                                "status": "dropped" if it.get("status") == "notinteresting" else it.get("status") or "", "last": it.get("last_watched") or "",
                                 "count": int(it.get("watched_episodes_count") or 0),
                                 **_next_watch_fields(it, kind), "watched": seen, "rating": it.get("user_rating"),
                                 **({"availabilityKnown": _availability_known(it)} if kind != "movies" else {}),
@@ -1258,6 +1349,16 @@ class Simkl(QObject):
                     self._setStatus("ok", "Simkl is up to date")
                 items, mark = res
                 if items == "same":
+                    # Global activity may advance only for an unrelated bucket
+                    # (settings/custom lists). Our cached list remains complete.
+                    if mark and mark != self._seen:
+                        self._seen = mark
+                        try:
+                            with open(self.listPath + ".tmp", "w", encoding="utf-8") as f:
+                                json.dump({"user": identity[1], "activity": mark, "at": time.time(), "items": self.remote or []}, f)
+                            os.replace(self.listPath + ".tmp", self.listPath)
+                        except OSError:
+                            pass
                     self._syncAt = time.time()
                     self._syncLine = f"Last synced {time.strftime('%H:%M')}{self._syncCounts}"
                     self.changed.emit()
@@ -1359,6 +1460,16 @@ class Simkl(QObject):
     def flush(self):
         if self._flushing or self._holdActionBusy or not self._queue or not self._connected() or not self._cid():
             return
+        wait, reason = budget.blocked(self._cid(), self._token())
+        if wait > 0:
+            if reason in ("user_limit_exceeded", "app_limit_exceeded"):
+                self._setStatus("error", "Simkl quota reached; updates remain queued until reset")
+            else:
+                self._setStatus("error", "Simkl temporarily rate limited; updates remain queued")
+            self._retry.start(max(1000, math.ceil(wait * 1000) + 100))
+            return
+        if self._retry.interval() != 5 * 60 * 1000:
+            self._retry.start(5 * 60 * 1000)
         jobs = [j for j in self._queue if not rename_unclassified(self._lib, j.get("path"))]
         if not jobs:
             return
@@ -1375,6 +1486,7 @@ class Simkl(QObject):
                 raise SimklError("Simkl sign-in expired · connect again in Settings", "expired", 401)
             got = _refresh(cid, ref)
             renewed.update(got)
+            budget.link(tok, got["access_token"])
             tok = got["access_token"]
 
         def call(method, path, body):
@@ -1441,7 +1553,7 @@ class Simkl(QObject):
                     if e.code == "rename_pending":
                         done.append(job)
                         ignored += 1
-                    elif "recognise" in str(e) or "not the episode" in str(e):
+                    elif e.status == 0 and e.code in ("no_match", "no_episode"):
                         done.append(job)     # never going to work: don't retry forever
                         msgs.append(str(e))
                     elif e.status == 401:
@@ -1474,7 +1586,7 @@ class Simkl(QObject):
                 self._setStatus("ok", msgs[-1] if msgs else "Simkl is up to date")
             if done and self._queue:          # more arrived while we were busy
                 self.flush()
-            elif self._pullAfterFlush and not self._queue:
+            elif (self._pullAfterFlush or done) and not self._queue:
                 self._pullAfterFlush = False
                 QTimer.singleShot(1500, self.pullWatched)  # give Simkl a moment to count the mark
 

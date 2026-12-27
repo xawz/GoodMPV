@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import math
 
 from PySide6.QtCore import Property, QObject, QStandardPaths, QUrl, Signal, Slot
 
@@ -20,6 +21,38 @@ from .version import VERSION
 
 AUDL = ["Japanese", "English", "Original language", "Arabic", "Spanish", "French", "German", "Korean", "Chinese"]
 SUBL = ["English", "Off", "Arabic", "Spanish", "French", "German", "Japanese", "Korean", "Chinese"]
+LIBRARY_LAYOUTS = ("simkl", "sidebar", "cinematic", "dashboard", "gallery")
+LIBRARY_LAYOUT_LABELS = ("Simkl original", "Sidebar", "Cinema stage", "Control Room", "Poster Wall")
+LIBRARY_MOTIONS = ("full", "reduced", "off")
+
+
+def _library_ui_value(key, value):
+    """Validate persistent display-only preferences; never apply bad geometry."""
+    if key == "libraryLayout":
+        return value if isinstance(value, str) and value in LIBRARY_LAYOUTS else "simkl"
+    if key == "libraryMotion":
+        return value if isinstance(value, str) and value in LIBRARY_MOTIONS else "full"
+    if key == "librarySidebarCollapsed":
+        return value if type(value) is bool else False
+    if key in ("miniWidth", "miniX", "miniY"):
+        default = 360 if key == "miniWidth" else 1.0
+        lo, hi = (240, 840) if key == "miniWidth" else (0.0, 1.0)
+        return value if type(value) in (int, float) and lo <= value <= hi and math.isfinite(value) else default
+    return value
+
+
+def _system_reduced_motion():
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        enabled = ctypes.c_int(1)
+        # SPI_GETCLIENTAREAANIMATION; read the user's Windows preference once.
+        return bool(ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)) and not bool(enabled.value)
+    except (AttributeError, OSError):
+        return False
+
+
 HWDEC = {
     "Auto (recommended)": "auto-safe", "NVIDIA (NVDEC)": "nvdec", "Direct3D 11 (D3D11VA)": "d3d11va",
     "Vulkan": "vulkan", "Copy mode (most compatible)": "auto-copy", "Off (CPU only)": "no",
@@ -237,6 +270,8 @@ def schema():
                 ["imdbRatingsPersonal", "toggle", "IMDb ratings fallback (personal use)", "When a title has an exact IMDb ID but Simkl has no IMDb score, download IMDb's official ratings dataset for local, personal non-commercial use only (about 9 MB initially, refreshed weekly when needed). Data is not shared or bundled. Terms: https://www.imdb.com/interfaces/", False],
             ]),
             _G("Layout", [
+                ["libraryLayout", "layoutpick", "Library layout", "Choose the original shelves, Sidebar, immersive Cinema, episode Control Room, or Poster Wall. All use your same local library and connected account data.", "simkl", list(LIBRARY_LAYOUT_LABELS)],
+                ["libraryMotion", "select", "Navigation motion", "Full animated navigation and player morphs, reduced fades, or immediate navigation. Respects your Windows animation preference.", "full", ["Full", "Reduced", "Off"]],
                 ["secOrder", "order", "Section order", "The order of the sections in your library, top to bottom. Use the arrows to move a section up or down. Empty sections are always hidden.", "TV shows, Movies, Anime"],
             ]),
         ]},
@@ -346,14 +381,17 @@ class Settings(QObject):
         self._defaults = {r["key"]: r["default"] for _, _, r in _rows(self._schema) if r["type"] != "action"}
         self._keyRows = [r for _, _, r in _rows(self._schema) if r["type"] == "key"]
         # values with no row in the window
-        self._defaults.update({"lastVolume": 70, "winW": 1280, "winH": 720, "lastScreen": "", "winX": None, "winY": None, "perShow": {},
+        self._defaults.update({"miniWidth": 360, "miniX": 1.0, "miniY": 1.0, "librarySidebarCollapsed": False, "lastVolume": 70, "winW": 1280, "winH": 720, "lastScreen": "", "winX": None, "winY": None, "perShow": {},
                                "firstRun": True, "seenVersion": "", "a4kShows": {}, "scrollKeys": True, "leftClickKeys": True, "simklToken": "", "simklRefresh": "", "simklExpires": 0, "simklUser": "", "simklPicks": {}, "malOn": False, "malToken": "", "malRefresh": "", "malExpires": 0, "malUser": "", "malClient": "", "malPicks": {}, "wtSaved": [], "lastRoom": "", "skAuto": True, "skClient": "", "ssKey": "", "spPass": ""})
         self._v = copy.deepcopy(self._defaults)
+        self._reducedMotion = _system_reduced_motion()
         plain = False
         try:
             with open(self.path, encoding="utf-8") as f:
                 saved = json.load(f)
             self._v.update({k: v for k, v in saved.items() if k in self._defaults})
+            for key in ("libraryLayout", "libraryMotion", "librarySidebarCollapsed", "miniWidth", "miniX", "miniY"):
+                self._v[key] = _library_ui_value(key, self._v[key])
             if self._v["playbackCloseAction"] not in ("Ask each time", "Close GoodMPV", "Back to Library"):
                 self._v["playbackCloseAction"] = "Ask each time"
             if type(self._v["forceSubStyle"]) is not bool:
@@ -434,7 +472,7 @@ class Settings(QObject):
         and other changes still waiting for Apply aren't saved with it (the zoom keys use this)."""
         if hasattr(value, "toVariant"):
             value = value.toVariant()
-        value = _a4k_value(key, value)
+        value = _library_ui_value(key, _a4k_value(key, value))
         if key == "playbackCloseAction" and (not isinstance(value, str) or value not in ("Ask each time", "Close GoodMPV", "Back to Library")):
             value = "Ask each time"
         if self._snapshot is not None:
@@ -519,11 +557,17 @@ class Settings(QObject):
 
     values = Property("QVariantMap", _values, notify=changed)
 
+    def _motionMode(self):
+        value = self.get("libraryMotion")
+        return "reduced" if value == "full" and getattr(self,"_reducedMotion",False) else value
+
+    motionMode = Property(str, _motionMode, notify=changed)
+
     @Slot(str, "QVariant")
     def set(self, key, value):
         if hasattr(value, "toVariant"):
             value = value.toVariant()
-        value = _a4k_value(key, value)
+        value = _library_ui_value(key, _a4k_value(key, value))
         if key == "playbackCloseAction" and (not isinstance(value, str) or value not in ("Ask each time", "Close GoodMPV", "Back to Library")):
             value = "Ask each time"
         if isinstance(value, float) and value.is_integer() and isinstance(self._defaults.get(key), int):
@@ -627,7 +671,11 @@ class Settings(QObject):
                 rows = []
                 for r in g["rows"]:
                     row = dict(r)
-                    if r["type"] == "device":
+                    if r["key"] == "libraryLayout":
+                        row["optIds"] = list(LIBRARY_LAYOUTS)
+                    elif r["key"] == "libraryMotion":
+                        row["optIds"] = list(LIBRARY_MOTIONS)
+                    elif r["type"] == "device":
                         row["type"] = "select"
                         row["opts"] = [d["name"] for d in self._devices] or ["Autoselect device"]
                         row["optIds"] = [d["id"] for d in self._devices] or ["auto"]

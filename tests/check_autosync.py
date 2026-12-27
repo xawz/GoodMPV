@@ -167,7 +167,7 @@ class ProviderChecks(unittest.TestCase):
             self.assertIn(kind, ("shows", "anime", "movies"))
             return {kind: []}
         with patch.object(simkl, "_request", side_effect=request):
-            self.assertEqual(self.sk.automaticPull(), 300)
+            self.assertEqual(self.sk.automaticPull(), 1800)
             self.assertEqual(self.sk.automaticPull(), 30)
             self.assertEqual(len(self.jobs), 1)
             self.assertFalse(self.sk._pullAgain)
@@ -176,16 +176,43 @@ class ProviderChecks(unittest.TestCase):
             self.assertEqual(self.sk.remote, [])
             self.assertIn("Last synced", self.sk.syncLine)
             self.clock.advance(10)
-            self.assertEqual(self.sk.automaticPull(), 50)
-            self.clock.advance(50)
+            self.assertEqual(self.sk.automaticPull(), 290)
+            self.clock.advance(290)
             self.sk.automaticPull()
             self.finish()
             self.assertEqual(calls.count("/sync/activities"), 2)
             self.assertEqual(len(calls), 5)
-            self.assertEqual(self.sk.nextAutomaticDelay(), 300)
+            self.assertEqual(self.sk.nextAutomaticDelay(), 1800)
             self.sk.reconcileLocal()
             self.assertEqual(len(calls), 5)
             self.assertGreaterEqual(self.lib.reconciled, 2)
+
+    def test_simkl_exact_changed_type_replaces_deletions_only(self):
+        import json
+        snapshot={"all":"before","tv_shows":{"all":"before"},"anime":{"all":"before"},"movies":{"all":"before"}}
+        self.sk._seen=json.dumps(snapshot,sort_keys=True)
+        old=[{"kind":"shows","title":"Removed TV","ids":{"simkl":1},"count":1,"status":"watching"},
+             {"kind":"anime","title":"Unaffected Anime","ids":{"simkl":2},"count":4,"status":"watching"},
+             {"kind":"movies","title":"Unaffected Movie","ids":{"simkl":3},"count":0,"status":"completed"}]
+        self.sk.remote=old
+        changed=json.loads(self.sk._seen);changed["all"]="after";changed["tv_shows"]["all"]="after"
+        changed["tv_shows"]["removed_from_list"]="after"
+        calls=[]
+        def request(method,path,*a,**kw):
+            calls.append(path)
+            if path=="/sync/activities":return changed
+            self.assertEqual(path,"/sync/all-items/shows")
+            return {"shows":[{"show":{"title":"New TV","ids":{"simkl":4}},"status":"notinteresting"}]}
+        with patch.object(simkl,"_request",side_effect=request):
+            self.sk.pullWatched();self.finish()
+        self.assertEqual(calls,["/sync/activities","/sync/all-items/shows"])
+        self.assertEqual({x["ids"]["simkl"] for x in self.sk.remote},{2,3,4})
+        self.assertEqual(next(x for x in self.sk.remote if x["ids"]["simkl"]==4)["status"],"dropped")
+        marker=self.sk._seen;rows=self.sk.remote
+        changed["all"]="later";changed["anime"]["all"]="later"
+        with patch.object(simkl,"_request",side_effect=[changed,simkl.SimklError("fixture error")]):
+            self.sk.pullWatched();self.finish()
+        self.assertEqual(self.sk._seen,marker);self.assertIs(self.sk.remote,rows)
 
     def test_simkl_failure_keeps_cache_and_cooldown(self):
         self.sk.remote = []
@@ -212,6 +239,23 @@ class ProviderChecks(unittest.TestCase):
             self.finish()
         self.assertEqual(self.sk._seen, "saved-marker")
         self.assertIn("Invalid provider response", self.sk.syncLine)
+
+    def test_quota_failure_in_title_fallback_keeps_pending_write(self):
+        self.lib.item=lambda path:{"kind":"episode","show":"Synthetic Show","category":"tv","season":1,"episode":1}
+        job={"op":"watched","path":"synthetic-file.mkv","at":1}
+        self.sk._queue=[job];self.sk._saveQueue()
+        calls=[]
+        def req(method,path,*a,**kw):
+            calls.append(path)
+            if path=="/search/file":return {}
+            self.assertEqual(path,"/search/tv")
+            raise simkl.SimklError("quota blocked", "user_limit_exceeded", 429, 900)
+        with patch.object(simkl,"_request",side_effect=req):
+            self.sk.flush();self.finish()
+        self.assertEqual(self.sk._queue,[job])
+        self.assertEqual(calls,["/search/file","/search/tv"])
+        import json
+        self.assertEqual(json.loads(Path(self.sk.queuePath).read_text(encoding="utf-8")),[job])
 
     def test_simkl_stale_result_and_pending_write_separate(self):
         self.sk._flushing = True
@@ -353,16 +397,35 @@ class SchedulerChecks(unittest.TestCase):
         self.assertEqual((self.sk.calls, self.ma.calls), (3, 2))
         self.clock.advance(1)
         a._accountTick()
-        self.assertEqual((self.sk.calls, self.ma.calls), (4, 3))
+        self.assertEqual((self.sk.calls, self.ma.calls), (3, 3))  # local history only nudges MAL
         a._offlineState, a._onlineState = "offline", "online"
         a._reachabilityChanged("offline")
         a._nudge()
         a._accountTick()
-        self.assertEqual((self.sk.calls, self.ma.calls), (4, 3))
+        self.assertEqual((self.sk.calls, self.ma.calls), (3, 3))
         a._reachabilityChanged("online")
         a._accountTick()
-        self.assertEqual((self.sk.calls, self.ma.calls), (5, 4))
+        self.assertEqual((self.sk.calls, self.ma.calls), (4, 4))
         self.assertEqual((self.sk.reconnects, self.ma.reconnects), (1, 1))
+
+    def test_simkl_idle_stops_and_user_activity_resumes_due_check(self):
+        a = self.auto
+        self.playing = False
+        a._accountTick()  # startup is always one attempt
+        self.assertEqual(self.sk.calls, 1)
+        self.clock.advance(a.SIMKL_ACTIVE_WINDOW + 1)
+        a._accountTick()
+        self.assertEqual(self.sk.calls, 1)
+        self.assertIsNone(a._accountDue["simkl"])
+        for _ in range(10):
+            self.lib.historyChanged.emit()
+            a._accountTick()
+        self.assertEqual(self.sk.calls, 1)
+        self.sk.period = 0  # the real accounted next deadline is already due
+        a._simklWake()
+        self.clock.advance(1)
+        a._accountTick()
+        self.assertEqual(self.sk.calls, 2)
 
     def test_folder_debounce_playback_and_reconnection(self):
         a = self.auto

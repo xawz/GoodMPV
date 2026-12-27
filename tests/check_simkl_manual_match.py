@@ -59,6 +59,8 @@ class Library:
 class SimklFixture:
     find = Simkl.find
     matchFor = Simkl.matchFor
+    _canIdentify = Simkl._canIdentify
+    _matchFailed = Simkl._matchFailed
     choose = Simkl.choose
     _picked = Simkl._picked
     _restoreLegacyIdentities = Simkl._restoreLegacyIdentities
@@ -69,6 +71,8 @@ class SimklFixture:
         self._st = SimpleNamespace(get=self.settings.get)
         self._matches = {}
         self._asked = set()
+        from collections import OrderedDict
+        self._matchRetry = OrderedDict()
         self.remote = None
         self._refreshCur = Mock()
         self._bg = Mock()

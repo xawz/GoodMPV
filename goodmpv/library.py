@@ -2221,9 +2221,12 @@ class Library(QObject):
                         f = next((f for f in eps if (f["season"], f["episode"]) > here and not self._h(f["path"]).get("watched")), None)
                         if f:
                             best = (at["last"], x, f, self._h(f["path"]).get("pos", 0))
+        return self._continueCard(best)
+
+    def _continueCard(self, best):
         if not best:
             return {}
-        _, x, f, pos = best
+        last, x, f, pos = best
         dur = self._dur(f["path"])
         frac = pos / dur if dur else 0
         bg, fg = _posterColor(x["id"])
@@ -2242,9 +2245,72 @@ class Library(QObject):
         still = self.stillFor(f["path"])
         return {**self._arFields(f, "Continue watching"), "id": x["id"], "title": x["title"], "sub": " · ".join(bits), "path": f["path"], "progress": frac, "bg": bg, "fg": fg,
                 "art": self._art(x), "still": ("file:///" + still.replace("\\", "/")) if self._has(still) else "",
-                "left": int(left / 60), "kind": "show" if "eps" in x else "movie"}
+                "left": int(left / 60), "kind": "show" if "eps" in x else "movie",
+                "category": x.get("category", "tv" if "eps" in x else "movie"), "year": x.get("year", 0), "last": last,
+                "code": (f"S{f['season']:02d}E{f['episode']:02d}" if "eps" in x and f["kind"] == "episode" else "Special" if "eps" in x else "Movie"),
+                "timeLeft": left_txt if frac > 0.01 else "Up next", "providerIdentity": x.get("providerIdentity") or {}}
 
     continueItem = Property("QVariantMap", _continue, notify=changed)
+
+    def _continueItems(self):
+        """Distinct recent local resume targets, derived only on alternative pages.
+
+        Use the same exact next-file/history policy as the original single card.
+        Do not request posters, thumbnails, metadata, or provider calls here.
+        """
+        if "continueItems" in self._memo:
+            return self._memo["continueItems"]
+        candidates = []
+        for groups in self._items.values():
+            for group in groups:
+                files = group["eps"] if "eps" in group else group["versions"]
+                best = None
+                for i, media in enumerate(files):
+                    history = self._h(media["path"])
+                    if not history.get("last"):
+                        continue
+                    target, pos = media, history.get("pos", 0)
+                    if history.get("watched") and not self._stopped(history, self._dur(media["path"])):
+                        if "eps" not in group or i + 1 >= len(files):
+                            continue
+                        target = files[i + 1]
+                        target_history = self._h(target["path"])
+                        if target_history.get("watched"):
+                            continue
+                        pos = target_history.get("pos", 0)
+                    if best is None or history["last"] > best[0]:
+                        best = (history["last"], group, target, pos)
+                at = self._hist.get("show:" + group["id"]) if "eps" in group else None
+                if at and (best is None or at["last"] > best[0]):
+                    here = (at["season"], at["episode"])
+                    episodes = [e for e in files if e["kind"] == "episode"]
+                    if not any((e["season"], e["episode"]) == here for e in episodes):
+                        target = next((e for e in episodes if (e["season"], e["episode"]) > here and not self._h(e["path"]).get("watched")), None)
+                        if target:
+                            best = (at["last"], group, target, self._h(target["path"]).get("pos", 0))
+                if best is not None:
+                    candidates.append(best)
+        candidates.sort(key=lambda entry: entry[0], reverse=True)
+        self._memo["continueItems"] = [self._continueCard(entry) for entry in candidates]
+        return self._memo["continueItems"]
+
+    continueItems = Property("QVariantList", _continueItems, notify=changed)
+
+    def _layoutLocalItems(self):
+        """Existing indexed cards with scan-known added dates. No extra disk probes."""
+        if "layoutLocalItems" not in self._memo:
+            groups = {item["id"]: item for values in self._items.values() for item in values}
+            result = []
+            for section in self._sections():
+                for card in section.get("items", []):
+                    group = groups.get(card["id"]) or {}
+                    files = group.get("eps") or group.get("versions") or []
+                    added = max((self._ctimes.get(item["path"], 0) for item in files), default=0)
+                    result.append(dict(card, added=added))
+            self._memo["layoutLocalItems"] = result
+        return self._memo["layoutLocalItems"]
+
+    layoutLocalItems = Property("QVariantList", _layoutLocalItems, notify=changed)
 
     @Slot(str, result="QVariantMap")
     def detail(self, item_id):

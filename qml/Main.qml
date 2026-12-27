@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 import QtQuick.Dialogs
 import QtQuick.Window
 import GoodMPV
+import "MiniGeometry.js" as Mini
 
 ApplicationWindow {
     id: win
@@ -36,15 +37,68 @@ ApplicationWindow {
     property bool consoleOpen: false                 // the ` debug console
     property bool pausedByMinimise: false
     property bool wantHub: true
-    readonly property bool hubShown: video.idle && wantHub
+    // Presentation is independent of the decoder: one native video region
+    // is full-size, moving, or floating over the real Library.
+    readonly property string chosenMotion: typeof settings.motionMode === "string" ? settings.motionMode : "full"
+    readonly property bool nativeMiniAvailable: host.videoRegionAvailable === true && GraphicsInfo.api !== GraphicsInfo.Software
+    property bool miniMode: false
+    property bool stageAnimating: false
+    property bool stageOpening: false
+    property bool stageBatch: false
+    property real stageProgress: 1
+    property rect stageFrom: Qt.rect(0,0,1,1)
+    property real stageFromRadius: 0
+    property real stageChrome: 1
+    property string openingPath: ""
+    property url openingArt: ""
+    property bool pendingStartFullscreen: false
+    property var pendingVideoFit: null
+    property real wantedMiniWidth: Number(cfg.miniWidth)||360
+    property real wantedMiniX: isFinite(Number(cfg.miniX)) ? Number(cfg.miniX) : 1
+    property real wantedMiniY: isFinite(Number(cfg.miniY)) ? Number(cfg.miniY) : 1
+    readonly property rect miniBounds: Mini.bounds(width,height)
+    readonly property rect miniRect: Mini.placed(wantedMiniWidth,wantedMiniX,wantedMiniY,miniBounds)
+    readonly property rect fullVideoRect: Qt.rect(0,0,Math.max(1,width),Math.max(1,height))
+    readonly property rect stageDestination: miniMode ? miniRect : fullVideoRect
+    readonly property rect stageRect: stageAnimating && chosenMotion === "full"
+                                      ? Mini.tween(stageFrom,stageDestination,stageProgress,width,height) : stageDestination
+    readonly property real stageCorner: stageAnimating && chosenMotion === "full"
+                                       ? Math.max(0,stageFromRadius+((miniMode?12:0)-stageFromRadius)*stageProgress)
+                                       : (miniMode?12:0)
+    readonly property bool hubShown: wantHub && (video.idle || miniMode || stageAnimating || stageOpening)
+    readonly property bool stageMaskActive: nativeMiniAvailable && hubShown && (miniMode || stageAnimating || stageOpening)
+    readonly property bool openingReady: stageOpening && !video.idle &&
+                                        (openingPath === "" || sameMedia(video.path,openingPath))
+    onStageRectChanged: if (!stageBatch) applyVideoRegion()
+    onNativeMiniAvailableChanged: {
+        if (!nativeMiniAvailable && (miniMode || stageAnimating || stageOpening)) resetPresentation()
+        applyVideoRegion()
+    }
+    onChosenMotionChanged: {
+        // A setting change during motion completes at the exact current
+        // destination, rather than leaving an interrupted native rectangle.
+        if (stageAnimating && chosenMotion !== "full") finishPresentation()
+    }
+    onOpeningReadyChanged: if (openingReady && !stageAnimating) completeOpening()
     // back in the library after watching something: fresh progress from your accounts
     property bool playedSinceLibrary: false
     readonly property bool nowPlaying: !video.idle
-    onNowPlayingChanged: if (nowPlaying) playedSinceLibrary = true
+    function refreshIdleLibrary() {
+        if (video.idle && hubShown && !stageOpening && playedSinceLibrary) {
+            playedSinceLibrary = false; tracker.refreshAfterWatching()
+        }
+    }
+    onNowPlayingChanged: {
+        if (nowPlaying) playedSinceLibrary = true
+        else if (!stageOpening) {
+            if (miniMode || stageAnimating) resetPresentation()
+            refreshIdleLibrary(); Qt.callLater(maybeReviewUnresolved)
+        }
+    }
     onHubShownChanged: {
         if (hubShown) {
             openMenu = ""
-            if (playedSinceLibrary) { playedSinceLibrary = false; tracker.refreshAfterWatching() }
+            refreshIdleLibrary()
             Qt.callLater(maybeReviewUnresolved)
         }
     }
@@ -61,7 +115,7 @@ ApplicationWindow {
         if (typeof library.renameReviewPending === "undefined" || !library.renameReviewPending) return
         // Never interrupt setup, the welcome splash, an update notice, a video
         // or an open settings/console/menu; the backend retains the pending flag.
-        if (!hubShown || wizardLoader.active || welcome.shown || settingsOpen || consoleOpen ||
+        if (!hubShown || !video.idle || stageOpening || wizardLoader.active || welcome.shown || settingsOpen || consoleOpen ||
                 updatePanel.visible || openMenu !== "" || renameDialog.opened || library.scanning) return
         openRenameReview(library.renameCandidates, true)
     }
@@ -90,7 +144,9 @@ ApplicationWindow {
         else if (c.indexOf("set:") === 0) { var kv = c.slice(4).split("="); st.set(kv[0], isNaN(kv[1]) ? (kv[1] === "true" ? true : kv[1] === "false" ? false : kv[1]) : Number(kv[1])) }
         else if (c === "cancel") settingsLoader.item.cancel()
         else if (c === "done") settingsLoader.item.finish()
-        else if (c === "library") backToLibrary()
+        else if (c === "library" || c === "mini") backToLibrary()
+        else if (c === "expand-mini") expandMini()
+        else if (c === "close-mini") closeMini()
         else if (c.indexOf("show:") === 0) hub.openShow(c.slice(5))
         else if (c === "home") hub.page = "home"
         else if (c.indexOf("peer:") === 0) { var pp = c.slice(5).split(","); together.notice(pp[0] + (pp[1] === "1" ? " joined" : " disconnected")) }
@@ -255,20 +311,27 @@ ApplicationWindow {
         if (settingsOpen) { settingsOpen = false; keys.forceActiveFocus(); return }
         if (openMenu !== "") { openMenu = ""; return }
         var s = fwdStack.slice()
-        if (!video.idle) {
+        if (!video.idle && (!hubShown || (stageAnimating && !miniMode))) {
             s.push({ kind: "player", path: video.path, list: video.playlistPaths() })
-            backToLibrary()
+            backToLibrary(false)
         } else if (!wantHub) {                    // the "open a file" screen
             wantHub = true; return
         } else if (hub.page === "show") {
             var route = hub.detailRoute()
             if (route) s.push({ kind: "show", route: route })
-            hub.page = "home"
-        } else return
+            if (typeof hub.goHome === "function") hub.goHome(); else hub.page = "home"
+        } else {
+            if (hubShown && typeof hub.layoutBack === "function") hub.layoutBack()
+            return
+        }
         fwdStack = s
     }
     function goForward() {
-        if (fwdStack.length === 0 || settingsOpen) return
+        if (settingsOpen) return
+        if (fwdStack.length === 0) {
+            if (hubShown && typeof hub.layoutForward === "function") hub.layoutForward()
+            return
+        }
         var s = fwdStack.slice(), e = s.pop()
         fwdStack = s
         navigating = true
@@ -280,21 +343,168 @@ ApplicationWindow {
         navigating = false
     }
     // opening something new forgets the Forward history, like a web browser
-    Connections { target: hub; function onDetailOpened() { if (!win.navigating) win.fwdStack = [] } }
+    Connections {
+        target: hub
+        function onDetailOpened() { if (!win.navigating) win.fwdStack = [] }
+        function onLayoutNavigated() { if (!win.navigating) win.fwdStack = [] }
+        function onBackRequested() { win.goBack() }
+    }
     readonly property bool videoOn: !video.idle
     onVideoOnChanged: {
         if (videoOn && !navigating) fwdStack = []
         if (!videoOn && playbackCloseDialog.opened) playbackCloseDialog.close()
     }
 
-    function playFrom(path, list) {
+    function sameMedia(a,b) { return String(a||"").replace(/\\/g,"/") === String(b||"").replace(/\\/g,"/") }
+    function applyVideoRegion() {
+        if (!host.videoRegionAvailable) return
+        var r=stageRect
+        host.setVideoRegion(r.x,r.y,r.width,r.height,!miniMode&&!stageAnimating)
+    }
+    function persistMini(r, save) {
+        var state=Mini.fractions(r,miniBounds)
+        // Dragging a viewport-clamped mini must not erase the preferred
+        // width (or a normalized axis with no available travel).
+        if (Math.abs(state.width-miniRect.width)>.01) wantedMiniWidth=state.width
+        if (miniBounds.width-state.width>.01) wantedMiniX=state.x
+        if (miniBounds.height-state.width/(16/9)>.01) wantedMiniY=state.y
+        if (save) {
+            st.setKeep("miniWidth",Math.round(wantedMiniWidth))
+            st.setKeep("miniX",wantedMiniX); st.setKeep("miniY",wantedMiniY)
+        }
+    }
+    function clearOpening() {
+        stageOpening=false; openingPath=""; openingArt=""; openingDeadline.stop()
+    }
+    function resetPresentation() {
+        stageBatch=true; stageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
+        miniMode=false; stageAnimating=false; stageProgress=1; stageChrome=1
+        clearOpening(); pendingStartFullscreen=false; pendingVideoFit=null
+        stageBatch=false; applyVideoRegion()
+    }
+    function afterPresentation() {
+        if (stageAnimating || stageOpening || miniMode || video.idle) return
+        if (pendingStartFullscreen) {
+            pendingStartFullscreen=false; pendingVideoFit=null
+            if (!fullscreen) host.toggleFullscreen()
+            return
+        }
+        if (pendingVideoFit) {
+            var f=pendingVideoFit, expected=video.path; pendingVideoFit=null
+            Qt.callLater(function(){ if(!miniMode && !stageAnimating && !video.idle && sameMedia(video.path,expected) &&
+                 cfg.winSize === "Fit the video" && !fullscreen && !host.maximized) win.fitVideo(f[0],f[1]) })
+        }
+    }
+    function completeOpening() {
+        clearOpening()
+        afterPresentation()
+    }
+    function finishPresentation() {
+        if (!stageAnimating) return
+        stageBatch=true; stageMotion.stop(); reducedStageMotion.stop()
+        stageProgress=1; stageAnimating=false
+        stageBatch=false; applyVideoRegion()
+        if (!miniMode && !video.idle) {
+            uiShown=true; poke()
+            if (chosenMotion === "full") chromeArrival.restart(); else stageChrome=1
+        }
+        if (openingReady) completeOpening()
+        else afterPresentation()
+    }
+    function beginPresentation(toMini, origin, art, first, path) {
+        if (!nativeMiniAvailable) return false
+        var from, radius=stageCorner
+        if (first) {
+            if(origin && isFinite(origin.width) && isFinite(origin.height) && origin.width>=18 && origin.height>=18)
+                { from=Mini.stageClamp(origin,width,height); radius=9 }
+            else { from=Qt.rect(width*.14,height*.14,width*.72,height*.72); radius=20 }
+        } else from=stageRect
+        stageBatch=true
+        stageMotion.stop(); reducedStageMotion.stop(); chromeArrival.stop()
+        openMenu=""; hideTimer.stop(); overBar=false; uiShown=true; zHeld=false
+        stageFrom=from; stageFromRadius=radius; miniMode=toMini
+        stageAnimating=chosenMotion!=="off"; stageProgress=stageAnimating?0:1
+        stageChrome=toMini||chosenMotion!=="full"?1:0
+        if (first && stageAnimating) {
+            openingPath=String(path||""); openingArt=art||""; stageOpening=true; openingDeadline.restart()
+        } else { clearOpening() }
+        if (toMini) { pendingStartFullscreen=false; pendingVideoFit=null }
+        stageBatch=false; applyVideoRegion()
+        if (stageAnimating) {
+            if (chosenMotion==="full") stageMotion.start()
+            else reducedStageMotion.start()
+        } else { stageChrome=1; if (!toMini) { poke(); afterPresentation() } }
+        return true
+    }
+    function playFrom(path, list, origin, art) {
+        if (!path) return
+        if (!video.idle && sameMedia(video.path,path)) { if (miniMode || stageAnimating) expandMini(); keys.forceActiveFocus(); return }
+        if (!navigating) fwdStack=[]
         var i = list.indexOf(path)
         if (i < 0) { list = [path]; i = 0 }
+        if (hubShown && nativeMiniAvailable) {
+            wantHub=true
+            beginPresentation(false,origin,art,true,path)
+        } else resetPresentation()
         video.playList(list, i)
         keys.forceActiveFocus()
     }
+    function openExternal(files) {
+        if (!files || files.length===0) return
+        if (hubShown && nativeMiniAvailable) beginPresentation(false,null,"",true,"")
+        else resetPresentation()
+        video.openMany(files); keys.forceActiveFocus()
+    }
     function saveProgress() { if (!video.idle && video.duration > 0) library.progress(video.path, video.position, video.duration) }
-    function backToLibrary() { saveProgress(); library.saveHistory(); openMenu = ""; wantHub = true; video.stop() }
+    function stopPlaybackAndLibrary() {
+        saveProgress(); library.saveHistory(); openMenu=""; wantHub=true
+        fwdStack=fwdStack.filter(function(e){return e.kind!=="player"})
+        resetPresentation(); video.stop()
+    }
+    function backToLibrary(remember) {
+        saveProgress(); library.saveHistory(); openMenu=""; wantHub=true
+        if (video.idle) return
+        if (!nativeMiniAvailable) { stopPlaybackAndLibrary(); return }
+        if (miniMode && !stageOpening) return
+        if (remember!==false) {
+            var s=fwdStack.slice()
+            if (!s.length || s[s.length-1].kind!=="player" || !sameMedia(s[s.length-1].path,video.path))
+                s.push({kind:"player",path:video.path,list:video.playlistPaths()})
+            fwdStack=s
+        }
+        if (fullscreen) host.leaveFullscreenForLibrary()
+        beginPresentation(true,null,"",false,"")
+        keys.forceActiveFocus()
+    }
+    function expandMini() {
+        if (video.idle || (!miniMode && !stageAnimating)) return
+        if (!miniMode && stageAnimating) return
+        beginPresentation(false,null,"",false,"")
+        keys.forceActiveFocus()
+    }
+    function closeMini() { stopPlaybackAndLibrary(); keys.forceActiveFocus() }
+
+    SequentialAnimation {
+        id: stageMotion
+        NumberAnimation { target: win; property: "stageProgress"; to: 1.01; duration: 365; easing.type: Easing.InOutCubic }
+        NumberAnimation { target: win; property: "stageProgress"; to: 1; duration: 75; easing.type: Easing.OutCubic }
+        onFinished: win.finishPresentation()
+    }
+    NumberAnimation {
+        id: reducedStageMotion; target: win; property: "stageProgress"; to: 1
+        duration: 130; easing.type: Easing.OutQuad
+        onFinished: win.finishPresentation()
+    }
+    NumberAnimation {
+        id: chromeArrival; target: win; property: "stageChrome"; from: 0; to: 1; duration: 150
+    }
+    Timer {
+        id: openingDeadline; interval: 5500
+        onTriggered: {
+            if (!win.stageOpening) return
+            win.clearOpening(); win.afterPresentation(); win.refreshIdleLibrary()
+        }
+    }
     // Only the playback title-bar X asks. Library exit, the OS close event,
     // updater shutdown, end-of-playlist and deliberate delete/close stay direct.
     function requestPlaybackClose() {
@@ -339,13 +549,18 @@ ApplicationWindow {
     Timer { interval: 3000; repeat: true; running: !video.idle; onTriggered: win.saveProgress() }
 
     function toggleFullscreen() {
+        if (!video.idle && (miniMode || stageAnimating || stageOpening)) {
+            pendingStartFullscreen=true
+            if (miniMode) expandMini()
+            return
+        }
         host.toggleFullscreen()
     }
     // double-click and the square button: fullscreen first goes back to a window
     function toggleMaximized() { host.toggleMaximized() }
     function toggleMenu(name) { openMenu = openMenu === name ? "" : name; poke() }
 
-    Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle && !together.startPending && !playbackCloseDialog.opened) win.uiShown = false }
+    Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle && !win.hubShown && !together.startPending && !playbackCloseDialog.opened) win.uiShown = false }
     Timer { id: flashTimer; interval: 1100; onTriggered: flashBox.opacity = 0 }
 
     // playback progress under the GoodMPV button on the taskbar
@@ -358,7 +573,7 @@ ApplicationWindow {
     MpvItem {
         id: video
         // keep subtitles clear of the control bar while it's showing
-        subLift: win.uiShown && !video.idle && win.height > 0 ? bar.height / win.height : 0
+        subLift: win.uiShown && !video.idle && !win.hubShown && win.height > 0 ? bar.height / win.height : 0
         settings: win.st
         Component.onCompleted: if (startFiles.length > 0) video.openMany(startFiles)
         onFinished: host.closeWindow()
@@ -376,7 +591,10 @@ ApplicationWindow {
         }
         property bool wasIdle: true
         onIdleChanged: {
-            if (wasIdle && !idle && win.cfg.startFull && !win.fullscreen) win.toggleFullscreen()
+            if (wasIdle && !idle && win.cfg.startFull && !win.fullscreen) {
+                if (win.stageAnimating || win.stageOpening) win.pendingStartFullscreen=true
+                else win.toggleFullscreen()
+            }
             wasIdle = idle
         }
         onVideoSizeChanged: win.fitVideo()
@@ -389,6 +607,11 @@ ApplicationWindow {
     function fitVideo(w, h) {
         if (cfg.winSize !== "Fit the video" || fullscreen || host.maximized) return
         var vs = (w !== undefined || h !== undefined) ? [w, h] : video.videoSize
+        if (miniMode) return
+        if (stageAnimating || stageOpening) {
+            if(vs && vs.length>=2 && Number(vs[0])>0 && Number(vs[1])>0) pendingVideoFit=[Number(vs[0]),Number(vs[1])]
+            return
+        }
         if (!vs || vs.length < 2) return
         var vw = Number(vs[0]), vh = Number(vs[1])
         if (!isFinite(vw) || !isFinite(vh) || vw <= 0 || vh <= 0) return
@@ -425,6 +648,7 @@ ApplicationWindow {
     MouseArea {
         id: surface
         anchors.fill: parent
+        enabled: !win.hubShown && !win.stageAnimating
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         property double usedAt: 0                            // when scrolling last used the held button: then it isn't a click
@@ -511,7 +735,7 @@ ApplicationWindow {
     DropArea {
         enabled: !playbackCloseDialog.opened
         anchors.fill: parent
-        onDropped: (d) => { if (d.hasUrls) { video.openMany(d.urls); win.forceActiveFocus() } }
+        onDropped: (d) => { if (d.hasUrls) win.openExternal(d.urls) }
     }
 
     FileDialog {
@@ -519,7 +743,7 @@ ApplicationWindow {
         title: "Open a video"
         fileMode: FileDialog.OpenFiles
         nameFilters: ["Videos (*.mkv *.mp4 *.avi *.mov *.webm *.m4v *.ts *.m2ts *.wmv *.flv)", "All files (*)"]
-        onAccepted: video.openMany(selectedFiles)
+        onAccepted: win.openExternal(selectedFiles)
     }
 
     // ------------------------------------------------------------ empty state
@@ -585,7 +809,18 @@ ApplicationWindow {
         visible: win.hubShown && !wizardLoader.active      // not drawn behind the setup
         roomText: win.roomText
         roomTip: together.state === "reconnecting" ? together.status : ""
-        onPlay: (path, playlist) => win.playFrom(path, playlist)
+        // A single analytic texture pass only while the actual video is
+        // floating/moving. Idle/full Library stays on its ordinary path.
+        layer.enabled: win.stageMaskActive
+        layer.effect: ShaderEffect {
+            property vector4d videoRect: Qt.vector4d(win.stageRect.x,win.stageRect.y,win.stageRect.width,win.stageRect.height)
+            property vector2d viewportSize: Qt.vector2d(hub.width,hub.height)
+            property real cornerRadius: win.stageCorner
+            fragmentShader: "shaders/video-hole.frag.qsb"
+        }
+        onPlay: (path, playlist) => win.playFrom(path,playlist,
+            typeof hub.requestedPlayRect === "undefined" ? null : hub.requestedPlayRect,
+            typeof hub.requestedPlayArt === "undefined" ? "" : hub.requestedPlayArt)
         onOpenSettings: win.openSettings()
         onToast: (m) => win.toast(m)
         onRequestRenameReview: folders => win.openRenameReview(folders, false)
@@ -609,6 +844,50 @@ ApplicationWindow {
     }
     property double lastWheelZoom: 0
 
+    // One-time poster bridge for a new title: the real video starts in the
+    // same native region. Its artwork fades as that exact file becomes ready.
+    Rectangle {
+        id: openingBridge
+        objectName: "openingVideoArtwork"
+        z: 18
+        x: win.stageRect.x; y: win.stageRect.y; width: win.stageRect.width; height: win.stageRect.height
+        radius: win.stageCorner
+        color: "#0B0C10"
+        opacity: win.stageOpening ? (win.openingReady ?
+                    Math.max(0,1-Math.max(0,win.stageProgress-.28)/.64) : 1) : 0
+        visible: win.stageOpening && opacity>0
+        clip: true
+        Image { anchors.fill: parent; source: win.openingArt; fillMode: Image.PreserveAspectCrop; asynchronous: true; cache: true }
+    }
+    MiniPlayer {
+        id: miniPlayer
+        z: 20
+        x: win.stageRect.x; y: win.stageRect.y; width: win.stageRect.width; height: win.stageRect.height
+        corner: win.stageCorner
+        visible: win.miniMode && !video.idle && (!win.stageAnimating || win.chosenMotion==="reduced" || win.stageProgress>.70)
+        opacity: win.stageAnimating ? (win.chosenMotion==="reduced" ? win.stageProgress :
+                    Math.max(0,Math.min(1,(win.stageProgress-.70)/.30))) : 1
+        interactionEnabled: !win.stageAnimating || win.stageProgress>.86
+        animateChrome: win.chosenMotion==="full"
+        safeBounds: win.miniBounds
+        // Hidden/full/minimized mini chrome does not subscribe to per-frame
+        // playback progress. Visible progress is sampled from notifications,
+        // not a new timer; seeking still uses the exact duration.
+        readonly property bool feedActive: visible && !host.minimized
+        mediaTitle: feedActive ? (win.cfg.titleFmt==="File name" ? video.fileName : String(video.title||"").split(" · ")[0]) : ""
+        episodeText: feedActive ? (win.cfg.titleFmt==="File name" ? video.title :
+                     (String(video.title||"").split(" · ").slice(1).join(" · ") || (video.paused?"Paused":"Playing"))) : ""
+        paused: feedActive && video.paused
+        position: feedActive ? Math.max(0, Math.floor(Number(video.position||0)*4)/4) : 0
+        duration: feedActive ? video.duration : 0
+        accent: win.accent
+        onGeometryRequested: (r,persist) => win.persistMini(r,persist)
+        onExpandRequested: win.expandMini()
+        onCloseRequested: win.closeMini()
+        onPauseRequested: video.togglePause()
+        onSeekRequested: seconds => video.seekTo(seconds)
+    }
+
     // ------------------------------------------------------------ top bar (title + window buttons, like the mockup)
     Rectangle {
         id: topBar
@@ -616,12 +895,12 @@ ApplicationWindow {
         height: 32
         visible: !win.hubShown
         color: video.idle ? "transparent" : "#8C000000"
-        opacity: win.uiShown || video.idle ? 1 : 0
+        opacity: (win.uiShown || video.idle ? 1 : 0) * win.stageChrome
         Behavior on opacity { NumberAnimation { duration: 180 } }
         MouseArea { anchors.fill: parent; hoverEnabled: true; onDoubleClicked: win.toggleMaximized(); onPositionChanged: win.poke() }
         Row {
             visible: !video.idle
-            anchors { left: parent.left; leftMargin: 14; right: topBtns.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+            anchors { left: parent.left; leftMargin: 14; right: miniTitleBtn.visible ? miniTitleBtn.left : topBtns.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
             spacing: 10
             Text { id: ttl; text: win.shownTitle; color: "#F2F2F2"; font.pixelSize: 13; font.weight: Font.DemiBold; elide: Text.ElideRight
                 width: Math.min(implicitWidth, parent.width - (qTag.visible ? qTag.width + 10 : 0)); anchors.verticalCenter: parent.verticalCenter }
@@ -629,6 +908,13 @@ ApplicationWindow {
                 anchors.verticalCenter: parent.verticalCenter
                 Text { id: qText; anchors.centerIn: parent; color: "#D6D6D6"; font.pixelSize: 11; font.weight: Font.DemiBold
                     text: { var vs = video.videoSize, w = vs[0] || 0; return w >= 3200 ? "4K" : w >= 2400 ? "1440p" : w >= 1800 ? "1080p" : w >= 1200 ? "720p" : w > 0 ? vs[1] + "p" : "" } } }
+        }
+        IconButton {
+            id: miniTitleBtn; objectName: "playbackMiniplayerButton"
+            visible: !video.idle && win.nativeMiniAvailable
+            anchors.right: topBtns.left; anchors.verticalCenter: parent.verticalCenter
+            width: 35; height: 30; glyph: "unfullscreen"; iconSize: 16
+            tip: "Mini-player (keep playing)"; onClicked: win.backToLibrary()
         }
         WinButtons { id: topBtns; objectName: "playbackWindowButtons"; anchors.right: parent.right; btnW: 40; btnH: 32; hover: "#24FFFFFF"; closeAction: function() { win.requestPlaybackClose() } }
     }
@@ -712,9 +998,9 @@ ApplicationWindow {
         anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
         height: 68 * win.k + (controls.twoRows ? controls.rowHeight + controls.rowGap : 0)
         color: "#9E000000"
-        visible: !video.idle
-        opacity: win.uiShown ? 1 : 0
-        enabled: win.uiShown
+        visible: !video.idle && !win.hubShown
+        opacity: (win.uiShown ? 1 : 0) * win.stageChrome
+        enabled: win.uiShown && !win.hubShown
         Behavior on opacity { NumberAnimation { duration: 180 } }
         HoverHandler { onHoveredChanged: { win.overBar = hovered; win.poke() } }
 
@@ -1680,6 +1966,9 @@ ApplicationWindow {
             var a = win.keymap[n]
             if (!a || a === "kZoom") { m.accepted = false; return }
             if (n === "MouseMiddle") {
+                if (win.miniMode && !miniPlayer.contains(miniPlayer.mapFromItem(win.contentItem,m.x,m.y))) {
+                    m.accepted=false; return
+                }
                 // the middle button on the skip buttons skips the other way
                 var over = [backSkip, fwdSkip].find(b => b.visible && b.contains(b.mapFromItem(win.contentItem, m.x, m.y)))
                 if (over && win.uiShown && !video.idle) { over.other(Qt.MiddleButton); return }

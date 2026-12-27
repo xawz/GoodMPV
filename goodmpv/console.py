@@ -25,6 +25,7 @@ from PySide6.QtCore import (Property, QAbstractListModel, QModelIndex, QObject, 
                             Signal, Slot, qInstallMessageHandler, QtMsgType)
 
 from .pace import Pace
+from .simkl_budget import budget as simkl_budget
 
 MAX_LINES = 5000
 SECRET_KEYS = ("simklToken", "simklRefresh", "skClient", "malToken", "malRefresh", "malClient", "ssKey", "spPass", "simklUser", "malUser")
@@ -169,7 +170,10 @@ def _urlopen(url, *a, **kw):
         log(src, f"{method} {where} → {e.code} in {round((time.perf_counter() - t0) * 1000)} ms", "warn")
         raise
     except Exception as e:
-        log(src, f"{method} {where} failed: {getattr(e, 'reason', e)}", "error")
+        # Provider/transport exceptions may themselves contain an entire URL.
+        # Simkl request diagnostics never include a query or raw error body.
+        why = "network unavailable" if p.hostname in ("api.simkl.com", "api.simkl.org") else getattr(e, "reason", e)
+        log(src, f"{method} {where} failed: {why}", "error")
         raise
     size = r.headers.get("Content-Length")
     size = f" · {round(int(size) / 1024)} KB" if size and size.isdigit() else ""
@@ -463,8 +467,37 @@ class Console(QObject):
     def _statsGet(self): return self._stats
     stats = Property("QVariantList", _statsGet, notify=statsChanged)
 
+    def _simklRows(self):
+        """No network work: last reported allowance and separate local counters."""
+        st = self._settings
+        cid = str((st.get("skClient") if st is not None else "") or os.environ.get("GOODMPV_SIMKL_CLIENT", ""))
+        tok = str((st.get("simklToken") if st is not None else "") or "")
+        b = simkl_budget.snapshot(cid, tok)
+        def duration(seconds):
+            seconds = max(0, int(seconds))
+            h, m = divmod(seconds // 60, 60)
+            return f"{h}h {m}m" if h else f"{m}m" if m else f"{seconds}s"
+        def value(n):
+            return str(n) if n is not None else "Unknown"
+        group = "Simkl allowance"
+        rows = [[group, "Remaining", value(b["remaining"])], [group, "Daily limit", value(b["limit"])],
+                [group, "Reset in", duration(b["reset"] - time.time()) if b["reset"] is not None else "Unknown"]]
+        if b["observed"]:
+            rows.append([group, "Reported", duration(time.time() - b["observed"]) + " ago"])
+        if b["blockedFor"] > 0:
+            rows.append([group, "Retry in", duration(b["blockedFor"])])
+        group = "Simkl local session"
+        unchanged = b["cacheReasons"].get("unchanged", 0)
+        rows += [[group, "Sent", str(b["sent"])], [group, "Edge API", str(b["edge"])], [group, "Calendar CDN", str(b["calendar"])],
+                 [group, "Cache hits", str(max(0, b["cached"] - unchanged))],
+                 [group, "Unchanged", str(unchanged)], [group, "Deferred", str(b["blocked"])],
+                 [group, "Activity", str(b["reasons"]["activity"])], [group, "List reads", str(b["reasons"]["lists"])],
+                 [group, "Search", str(b["reasons"]["search"])], [group, "Writes", str(b["reasons"]["writes"])],
+                 [group, "Catalog", str(b["reasons"]["catalog"])], [group, "Auth/other", str(b["reasons"]["auth"] + b["reasons"]["other"])]]
+        return rows
+
     def _updateStats(self):
-        rows = []
+        rows = self._simklRows()
         m = getattr(self._item, "mpv", None)
 
         def g(name):

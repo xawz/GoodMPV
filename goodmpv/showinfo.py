@@ -23,6 +23,7 @@ from . import malpages, premiere_shelf
 from .console import log as _log
 from .anilist import NotAsked, Offline, key as _akey, season_in
 from .simkl import SimklError, _request
+from .simkl_budget import budget as simkl_budget
 from .search_identity import filter_catalog_duplicates
 from .rename_guard import rename_pending
 
@@ -757,7 +758,7 @@ class ShowInfo(QObject):
 
         def work():
             if kind == "movies":
-                mv = _request("GET", f"/movies/{sid}", cid, tok, params={"extended": "full"}, timeout=20)
+                mv = _request("GET", f"/movies/{sid}", cid, tok, params={"extended": "full"}, timeout=20, cache=not strict)
                 if not isinstance(mv, dict) or not mv.get("title"):
                     raise SimklError("Simkl has no details for this movie")
                 doc = {"at": time.time(), "kind": "movies", "show": mv, "eps": []}
@@ -771,8 +772,8 @@ class ShowInfo(QObject):
             last = None
             for k in kinds:
                 try:
-                    show = _request("GET", f"/{k}/{sid}", cid, tok, params={"extended": "full"}, timeout=20)
-                    eps = _request("GET", f"/{k}/episodes/{sid}", cid, tok, params={"extended": "full"}, timeout=20)
+                    show = _request("GET", f"/{k}/{sid}", cid, tok, params={"extended": "full"}, timeout=20, cache=not strict)
+                    eps = _request("GET", f"/{k}/episodes/{sid}", cid, tok, params={"extended": "full"}, timeout=20, cache=not strict)
                 except SimklError as e:
                     last = e
                     continue
@@ -1541,18 +1542,21 @@ class ShowInfo(QObject):
                 if time.time() - os.path.getmtime(calPath) < 6 * 3600:
                     with open(calPath, encoding="utf-8") as f:
                         c = json.load(f)
+                    simkl_budget.cache_hit("catalog")
                     return c["shows"], c["movies"]
             except (OSError, ValueError, KeyError):
                 pass
             out, mv = [], []
             for k in ("tv", "anime"):
                 req = urllib.request.Request(CAL_URL.format(k), headers={"User-Agent": UA})
+                simkl_budget.calendar_fetch()
                 with urllib.request.urlopen(req, timeout=30) as r:
                     for x in json.loads(r.read()):
                         x["_anime"] = k == "anime"
                         out.append(x)
             try:
                 req = urllib.request.Request(CAL_URL.format("movie_release"), headers={"User-Agent": UA})
+                simkl_budget.calendar_fetch()
                 with urllib.request.urlopen(req, timeout=30) as r:
                     mv = json.loads(r.read())
             except (OSError, ValueError):
@@ -2160,8 +2164,16 @@ class ShowInfo(QObject):
         return [r for r in (rows or []) if isinstance(r, dict)
                 and r.get("kind") in ("tv", "anime") and not self._holdFilm(r)]
 
+    @staticmethod
+    def _nativeDropped(it):
+        # Older Simkl client IDs call the same provider state notinteresting.
+        return (it or {}).get("status") in ("dropped", "notinteresting")
+
     def _holdOverlayKeys(self):
-        return {(r.get("sid"), r.get("kind")) for r in self._holdOverlays() if r.get("sid")}
+        def still_held(r):
+            it = self._remote.get(r.get("sid"), {})
+            return not it or self._kind(it) != r.get("kind") or not self._nativeDropped(it)
+        return {(r.get("sid"), r.get("kind")) for r in self._holdOverlays() if r.get("sid") and still_held(r)}
 
     def _holdLocalIndex(self, targets):
         """Resolve only positively identified local groups; no title guesses."""
@@ -2171,7 +2183,7 @@ class ShowInfo(QObject):
         want_mal = any(sid < 0 for sid, _ in targets)
         from .posters import exact_identity
         for category, groups in getattr(self._lib, "_items", {}).items():
-            if category not in ("tv", "anime"):
+            if category not in ("tv", "anime", "movies"):
                 continue
             kind = category
             for group in groups:
@@ -2225,7 +2237,7 @@ class ShowInfo(QObject):
                 continue
             if sid < 0 and (getattr(self._mal, "entries", {}).get(-sid) or {}).get("type") == "movie":
                 continue
-            if sid:
+            if sid and not self._nativeDropped(remote.get((sid, kind), {})):
                 picked[(sid, kind)] = r
         exact_local = self._holdLocalIndex(set(native) | set(picked))
         rows = []
@@ -2276,6 +2288,43 @@ class ShowInfo(QObject):
         rows.sort(key=lambda c: (str(c["title"]).casefold(), c["kind"], c["sid"], c["localId"]))
         return rows
 
+    def _extraListRows(self):
+        """Read-only projections of already-synced identities; no new API work.
+
+        Dropped is the provider's native TV/anime series status, not a local
+        play/rename command. Completed and Added use existing library state and
+        timestamps. Uncertain local matches stay on their exact provider page.
+        """
+        everyone = [(sid, it, self._kind(it)) for sid, it in
+                    list(self._remote.items()) + list(self._movies.items())
+                    if type(sid) is int and sid and it.get("title")]
+        dropped = [(sid, it, kind) for sid, it, kind in everyone
+                   if kind in ("tv", "anime") and not self._holdFilm(it) and self._nativeDropped(it)]
+        completed = [(sid, it, kind) for sid, it, kind in everyone if it.get("status") == "completed"]
+        added = [(sid, it, kind) for sid, it, kind in everyone if _ts(it.get("added")) > 0]
+        exact = self._holdLocalIndex({(sid, kind) for sid, it, kind in dropped + completed + added})
+        def card(sid, it, kind, mode):
+            gid = exact.get((sid, kind), "")
+            group = self._lib._find(gid) if gid else None
+            if not group:
+                gid = ""
+            cap = it.get("title", "") if mode == "dropped" else (
+                str(it.get("year") or "") if kind == "movies" else _short(it.get("last") or "", kind == "anime"))
+            c = self._card(sid, it, kind, cap=cap, localId=gid, localOnly=False,
+                           status="dropped" if self._nativeDropped(it) else it.get("status", ""),
+                           added=_ts(it.get("added")), lastAt=_ts(it.get("lastAt")),
+                           dropped=mode == "dropped", completed=mode == "completed",
+                           tag="DROPPED" if mode == "dropped" else "")
+            if not c["poster"] and gid:
+                c["poster"] = self._lib._art(group) or ""
+            return c
+        dropped.sort(key=lambda x: (str(x[1].get("title", "")).casefold(), x[2], x[0]))
+        completed.sort(key=lambda x: (-_ts(x[1].get("lastAt")), str(x[1].get("title", "")).casefold(), x[0]))
+        added.sort(key=lambda x: (-_ts(x[1].get("added")), str(x[1].get("title", "")).casefold(), x[0]))
+        return {"dropped": [card(*x, "dropped") for x in dropped],
+                "completed": [card(*x, "completed") for x in completed],
+                "added": [card(*x, "added") for x in added]}
+
     def _onHoldChanged(self):
         self._makeLists()
         self._bump()
@@ -2283,15 +2332,16 @@ class ShowInfo(QObject):
     def _holdLocalChanged(self):
         if getattr(self._lib, "scanning", False):
             return
-        rows = self._holdRows()
-        if rows != self._lists.get("hold", []):
-            self._lists = dict(self._lists, hold=rows)
+        extras = self._extraListRows() if self._on() else {"dropped": [], "completed": [], "added": []}
+        extras["hold"] = self._holdRows()
+        if any(rows != self._lists.get(key, []) for key, rows in extras.items()):
+            self._lists = dict(self._lists, **extras)
             self._bump()
 
     def _makeLists(self):
         holds = self._holdRows()
         if not self._on():
-            self._lists = {"hold": holds}
+            self._lists = {"hold": holds, "dropped": [], "completed": [], "added": []}
             self._premiere_needs = []
             timer = getattr(self, "_premiereTimer", None)
             if timer is not None:
@@ -2436,7 +2486,7 @@ class ShowInfo(QObject):
                            released=_ts(m.get("released")) or ((int(it["year"]) - 1970) * 31557600 if it.get("year") else -10 ** 12))
             plan["Movies" if k == "movies" else ("Anime" if k == "anime" else "TV")].append(c)
         self._lists = {"recent": recent, "mylist": mylist, "airing": airing, "plan": plan, "hold": holds,
-                       "today": now.strftime("Today is %A, %B ") + str(now.day)}
+                       **self._extraListRows(), "today": now.strftime("Today is %A, %B ") + str(now.day)}
 
     def _arLocalChanged(self):
         if self._lib.scanning or not self._lists.get("mylist"):

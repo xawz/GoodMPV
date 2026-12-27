@@ -283,6 +283,7 @@ class _Curtain(QRasterWindow):
 class Host(QRasterWindow):
     closing = Signal()
     stateChanged = Signal()
+    videoRegionChanged = Signal()
 
     def __init__(self):
         super().__init__()
@@ -294,6 +295,9 @@ class Host(QRasterWindow):
         self.setFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setMinimumSize(self.minimumSize().expandedTo(self.minimumSize()))
         self._overlay = None
+        self._videoTarget = None
+        self._videoTargetTried = False
+        self._videoRegionFailed = False
         self._ovHwnd = 0
         self._appActive = True
         self._nativeSizing = False
@@ -461,6 +465,56 @@ class Host(QRasterWindow):
             p.drawImage(QRect((self.width() - sz.width()) // 2, (self.height() - sz.height()) // 2, sz.width(), sz.height()), self._still)
         p.end()
 
+    # ------------------------------------------------------------ stable native video region
+    def videoTargetHwnd(self):
+        """Create one nested parent before the single libmpv handle is made."""
+        if not self._videoTargetTried:
+            self._videoTargetTried = True
+            try:
+                from .video_target import VideoTarget
+                self._videoTarget = VideoTarget(self._hwnd())
+                _log("window", "Stable video region ready")
+            except (OSError, ValueError):
+                # Full playback remains available with the original HWND.
+                _log("window", "Mini-player native region unavailable; using full video", "warn")
+                self._videoTarget = None
+            self.videoRegionChanged.emit()
+        target = self._videoTarget
+        return target.handle if target is not None and target.valid() else self._hwnd()
+
+    @Property(bool, notify=videoRegionChanged)
+    def videoRegionAvailable(self):
+        return bool(self._videoTarget is not None and self._videoTarget.valid())
+
+    def _syncVideoRegion(self):
+        target = getattr(self, "_videoTarget", None)
+        if target is not None:
+            ok = target.sync(self.devicePixelRatio())
+            if not ok and not self._videoRegionFailed:
+                self._videoRegionFailed = True
+                _log("window", "Video region placement failed", "warn")
+            elif ok:
+                self._videoRegionFailed = False
+
+    @Slot(float, float, float, float, bool)
+    def setVideoRegion(self, x, y, w, h, full):
+        target = self._videoTarget
+        if target is None:
+            return
+        ok = target.set_region(x, y, w, h, full, self.devicePixelRatio())
+        if not ok and not self._videoRegionFailed:
+            self._videoRegionFailed = True
+            _log("window", "Video region placement failed", "warn")
+        elif ok:
+            self._videoRegionFailed = False
+
+    @Slot()
+    def leaveFullscreenForLibrary(self):
+        # The mini animation owns the visual transition; release all native
+        # fullscreen marks and restore the prior maximized/normal placement.
+        if self._fs():
+            self._leaveFs()
+
     # ------------------------------------------------------------ the interface window
     # One-window mode (Settings > Advanced > Experimental): the interface is a see-through CHILD
     # window inside this one, above mpv's own child. Windows then sees one window with video and
@@ -476,6 +530,7 @@ class Host(QRasterWindow):
         overlay.setFlags(Qt.Tool | Qt.FramelessWindowHint)
         overlay.setTransientParent(self)
         overlay.show()
+        self._syncVideoRegion()
         self._ovHwnd = int(overlay.winId())
         self._myHwnd = int(self.winId())
         # Make it a real Win32 owned window (Qt only does that when the parent is set before the
@@ -612,6 +667,7 @@ class Host(QRasterWindow):
             self._sendPeek(msg.hWnd)
             return True, 0
         if m in (WM_MOVE, WM_SIZE, WM_WINDOWPOSCHANGED):
+            self._syncVideoRegion()
             self._sync()
             if not self._nativeSizing:
                 self._queueResizeCursorRepair()
@@ -669,9 +725,19 @@ class Host(QRasterWindow):
             p.end()                               # nothing playing and the grab came back blank
             return self._shot if self._shot is not None else self._fallback()
         if frame is not None and not frame.isNull():
-            sz = frame.size().scaled(img.size(), Qt.KeepAspectRatio)
+            target_rect = QRect(0, 0, img.width(), img.height())
+            target = self._videoTarget
+            if target is not None and not target.full and target.physical:
+                rc = wintypes.RECT()
+                if _u.GetClientRect(self._hwnd(), ctypes.byref(rc)) and rc.right > 0 and rc.bottom > 0:
+                    x, y, w, h = target.physical
+                    sx, sy = img.width() / rc.right, img.height() / rc.bottom
+                    target_rect = QRect(round(x*sx), round(y*sy), max(1, round(w*sx)), max(1, round(h*sy)))
+            sz = frame.size().scaled(target_rect.size(), Qt.KeepAspectRatio)
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            p.drawImage(QRect((img.width() - sz.width()) // 2, (img.height() - sz.height()) // 2, sz.width(), sz.height()), frame)
+            p.drawImage(QRect(target_rect.x() + (target_rect.width() - sz.width()) // 2,
+                              target_rect.y() + (target_rect.height() - sz.height()) // 2,
+                              sz.width(), sz.height()), frame)
         p.drawImage(0, 0, ui)
         p.end()
         if img.width() > 1600:                    # plenty for a taskbar picture, a third of the memory
@@ -1008,14 +1074,21 @@ class Host(QRasterWindow):
             return
         frame = None
         try:
-            frame = self.grabFrame() if self.grabFrame is not None else None
+            frame = self.grabFrame() if self.grabFrame is not None and (self._videoTarget is None or self._videoTarget.full) else None
         except Exception:
             frame = None
         img = None
         l, t, r, b = target
         w, h = r - l, b - t
         fit = True
-        if frame is not None and not frame.isNull():
+        if self._videoTarget is not None and not self._videoTarget.full:
+            try:
+                img = self._picture()                     # library + floating video, not a full video curtain
+            except Exception:
+                img = None
+            bg = QColor(0x0F, 0x0F, 0x12)
+            fit = False
+        elif frame is not None and not frame.isNull():
             img = frame                                   # playing: the frame, scaled to fit, on black
             bg = QColor(0, 0, 0)
         else:
@@ -1049,7 +1122,10 @@ class Host(QRasterWindow):
             size = self.videoSize() if self.videoSize is not None else None
         except Exception:
             size = None
-        ok = size is None or (abs(size[0] - self._waitWant[0]) <= 2 and abs(size[1] - self._waitWant[1]) <= 2)
+        want = self._waitWant
+        if self._videoTarget is not None and not self._videoTarget.full and self._videoTarget.physical:
+            want = self._videoTarget.physical[2:]
+        ok = size is None or (abs(size[0] - want[0]) <= 2 and abs(size[1] - want[1]) <= 2)
         self._waitOk = self._waitOk + 1 if ok else 0
         if self._waitOk >= 4 or self._waitN >= 40:        # ~4 frames drawn at the new size, at most 0.65 s
             self._waitT.stop()

@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Effects
 import QtQuick.Controls.Basic
 import QtQuick.Dialogs
+import "LibraryModels.js" as LayoutModels
 
 // Library hub (follows the Hub mockup): Continue watching, then TV shows / Movies / Anime
 // (order from Settings), and a page per show or movie with seasons / versions.
@@ -28,6 +29,8 @@ Rectangle {
     signal openSettings()
     signal toast(string msg)
     signal detailOpened()
+    signal layoutNavigated()
+    signal backRequested()
     signal searchFocusReleased()
     signal renameAttempted()
     signal requestRenameReview(var folders)
@@ -48,6 +51,125 @@ Rectangle {
     readonly property color text1: "#F2F2F4"
     readonly property color text2: "#A0A0AA"
     property string page: "home"          // "home" | "show"
+    // The original Classic shelves remain the default and the canonical search
+    // surface. Only one alternative layout is loaded, and only when visible.
+    readonly property string libraryLayout: String(settings.values.libraryLayout || "simkl")
+    readonly property string motionMode: typeof settings.motionMode !== "undefined" ? settings.motionMode : String(settings.values.libraryMotion || "full")
+    readonly property bool alternateHome: libraryLayout !== "simkl" && !searchOpen && query === ""
+    readonly property bool classicActive: !alternateHome
+    property string layoutRoute: "home"
+    property string layoutFilter: "All"
+    property var layoutHistory: ["home"]
+    property int layoutCursor: 0
+    property var layoutScroll: ({})
+    property string activeLayoutScrollKey: ""
+    property bool restoringLayoutScroll: false
+    property int layoutNavSerial: 0
+    readonly property var layoutNames: ({simkl:"Simkl original",sidebar:"Sidebar",cinematic:"Cinema stage",dashboard:"Control Room",gallery:"Poster Wall"})
+    readonly property var layoutFiles: ({sidebar:"LibrarySidebar.qml",cinematic:"LibraryCinema.qml",dashboard:"LibraryDashboard.qml",gallery:"LibraryGallery.qml"})
+    readonly property var layoutShelves: {
+        if (!hub.alternateHome || !hub.visible || hub.page !== "home") return ({})
+        showInfo.rev
+        var locals = typeof library.layoutLocalItems !== "undefined" ? library.layoutLocalItems : []
+        if (typeof library.layoutLocalItems === "undefined") {
+            var secs = library.sections || []
+            for (var i=0;i<secs.length;++i) locals = locals.concat(secs[i].items || [])
+        }
+        var resumes = typeof library.continueItems !== "undefined" ? library.continueItems : (library.continueItem && library.continueItem.title ? [library.continueItem] : [])
+        return LayoutModels.project(locals, resumes, showInfo.lists || ({}), hub.layoutFilter)
+    }
+    function scrollKey() { return libraryLayout+"|"+layoutRoute+"|"+layoutFilter }
+    function saveAltScroll() {
+        if (restoringLayoutScroll || !alternateLoader.item || activeLayoutScrollKey === "") return
+        var y = Number(alternateLoader.item.contentY)
+        if (!isFinite(y)) return
+        var o=Object.assign({},layoutScroll);o[activeLayoutScrollKey]=Math.max(0,y);layoutScroll=o
+    }
+    function restoreAltScroll() {
+        var key=scrollKey();restoringLayoutScroll=true;activeLayoutScrollKey=key
+        Qt.callLater(function(){if(activeLayoutScrollKey!==key)return;if(alternateLoader.item && typeof alternateLoader.item.contentY !== "undefined") alternateLoader.item.contentY=Number(layoutScroll[key]||0);restoringLayoutScroll=false})
+    }
+    function changeLayoutRoute(route, record) {
+        if (["home","library","added","plan","coming","hold","dropped","completed","upnext","recent","continuing","local"].indexOf(route)<0 || route===layoutRoute) return false
+        saveAltScroll();navigationMotion.cancel()
+        if(record!==false){var h=layoutHistory.slice(0,layoutCursor+1);h.push(route);layoutHistory=h;layoutCursor=h.length-1;layoutNavigated()}
+        restoringLayoutScroll=true;var serial=++layoutNavSerial;layoutRoute=route;restoreAltScroll()
+        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home") navigationMotion.reveal(alternateLoader.item,null,null,false)})
+        return true
+    }
+    function layoutBack() { if(!alternateHome || page!=="home" || layoutCursor<=0)return false;--layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false) }
+    function layoutForward() { if(!alternateHome || page!=="home" || layoutCursor>=layoutHistory.length-1)return false;++layoutCursor;return changeLayoutRoute(layoutHistory[layoutCursor],false) }
+    function changeLayoutFilter(filter) {
+        if(["All","Anime","Movies","TV Shows"].indexOf(filter)<0 || filter===layoutFilter)return
+        saveAltScroll();restoringLayoutScroll=true;var serial=++layoutNavSerial;layoutFilter=filter;restoreAltScroll()
+        Qt.callLater(function(){if(serial===layoutNavSerial&&alternateLoader.item&&hub.page==="home")navigationMotion.reveal(alternateLoader.item,null,null,false)})
+    }
+    onLibraryLayoutChanged: { restoringLayoutScroll=true; ++layoutNavSerial; if(navigationMotion)navigationMotion.cancel(); if(page==="home") Qt.callLater(restoreAltScroll) }
+    onVisibleChanged: if(!visible && navigationMotion) navigationMotion.cancel()
+    property rect requestedPlayRect: Qt.rect(0,0,0,0)
+    property url requestedPlayArt: ""
+    function cardArt(card) { return String((card || ({})).art || (card || ({})).poster || "") }
+    function playWithOrigin(path,list,origin,art) {
+        if(!path)return
+        saveAltScroll()
+        var r=origin && origin.visible ? origin.mapToItem(null,0,0,origin.width,origin.height) : Qt.rect(0,0,0,0)
+        requestedPlayRect = r.width>12 && r.height>12 ? r : Qt.rect(0,0,0,0)
+        requestedPlayArt=String(art||"")
+        play(String(path),list || [String(path)])
+    }
+    property var pendingDetailOrigin: null
+    property var lastDetailAnchor: null
+    property string lastDetailIdentity: ""
+    function prepareDetail(card, origin, key) {
+        saveAltScroll();pendingDetailOrigin=navigationMotion.capture(origin,cardArt(card),key||String((card||{}).id||(card||{}).sid||""));if(pendingDetailOrigin)pendingDetailOrigin.layoutKey=scrollKey();navigationMotion.cancel()
+    }
+    function detailIdentity(route) {
+        if(!route)return ""
+        return route.type==="local" ? "local:"+String(route.id||"") : "provider:"+String(route.kind||"")+":"+String(route.sid||"")
+    }
+    function homePageItem() { return hub.alternateHome && alternateLoader.item ? alternateLoader.item : homeFlick }
+    function returnTarget(anchor) {
+        if(!anchor)return null
+        if(alternateLoader.item && typeof alternateLoader.item.artForKey==="function") {
+            var item=alternateLoader.item.artForKey(anchor.key)
+            var current=navigationMotion.capture(item,anchor.art,anchor.key)
+            if(current){current.layoutKey=scrollKey();return current}
+        }
+        if(anchor.layoutKey===scrollKey() && anchor.viewport && Math.abs(anchor.viewport.width-hub.width)<1 && Math.abs(anchor.viewport.height-hub.height)<1)return anchor
+        return null
+    }
+    function goHome() {
+        if(page!=="show")return false
+        var anchor=lastDetailAnchor,source=navigationMotion.capture(bandArt,cardArt(bandArt.card),anchor?anchor.key:"")
+        navigationMotion.cancel();page="home"
+        Qt.callLater(function(){if(page!=="home")return;restoreAltScroll();Qt.callLater(function(){if(page==="home")navigationMotion.reveal(homePageItem(),source,returnTarget(anchor),true)})})
+        return true
+    }
+    function fromAltMyList(card) { return layoutRoute==="upnext" || (layoutRoute==="home" && (libraryLayout==="sidebar" || libraryLayout==="dashboard") && (card.bucket==="upNext" || !!card.arCard)) }
+    function openLayoutCard(card, origin) {
+        if(!card)return false
+        var raw=card.raw||({}),fromMyList=fromAltMyList(card)
+        prepareDetail(card,origin,card.key)
+        if(card.source==="local" && card.localId) return openShow(String(card.localId),fromMyList)
+        if(card.tag==="DROPPED" || card.tag==="ON HOLD") {
+            return card.tag==="DROPPED" ? openDropped(Object.assign({},raw,{localId:card.localId||raw.localId||""})) : openHold(Object.assign({},raw,{localId:card.localId||raw.localId||""}))
+        }
+        if(card.localId && openShow(String(card.localId),fromMyList,true))return true
+        return openSimkl(raw,fromMyList)
+    }
+    function playLayoutCard(card, origin) {
+        if(!card)return
+        var path=String(card.path||""), local=card.localId ? library.detail(String(card.localId)) : ({})
+        if(path && !detailContainsPath(local,path)) local=detailAtPath(path)
+        if(!local || !local.id || (path && !detailContainsPath(local,path))) { openLayoutCard(card,origin);return }
+        if(!path)path=String((local.resume||{}).path||(local.paths||[""])[0]||"")
+        if(!detailContainsPath(local,path)){openLayoutCard(card,origin);return}
+        var originArt = origin && typeof origin.artUrl !== "undefined" && origin.artUrl ? String(origin.artUrl) :
+                        libraryLayout === "cinematic" ? (card.wide || card.art) : (card.art || card.wide)
+        playWithOrigin(path,library.playlistFor(path),origin,originArt)
+    }
+    LibraryMotion { id: navigationMotion; mode: hub.motionMode }
+    Component { id: alternateArBadge; ArBadge {} }
     onPageChanged: {
         // Result selection can change pages before a passive tap completes.
         // Leave the search query/open state intact, but release its typing focus.
@@ -98,6 +220,7 @@ Rectangle {
     // and exact remote de-duplication. No category filters change the normal
     // home screen until a search query is entered.
     readonly property var localSearchSections: {
+        if (!hub.classicActive) return []
         var out = [], secs = library.sections
         var kind = searchOpen && query !== "" ? searchKind : "all"
         for (var i = 0; i < secs.length; i++) {
@@ -194,10 +317,11 @@ Rectangle {
         background: Rectangle { radius: 10; color: sb.hovered ? "#66000000" : "#47000000"; border.color: "#2EFFFFFF" }
     }
     // Simkl-style home (signed-in users): Recently watched | My list, Airing next, Plan to watch, Found Local
-    readonly property bool skHome: (simkl.connected || mal.active) && showInfo.lists.recent !== undefined && query === ""
+    readonly property bool skHome: hub.classicActive && (simkl.connected || mal.active) && showInfo.lists.recent !== undefined && query === ""
     property string planTab: "TV"
     property string planSort: "Rank"
     property string holdTab: "TV"
+    property string droppedTab: "TV"
     property string localTab: ""
     property var exp: ({})
     function toggleExp(k) { var o = Object.assign({}, exp); o[k] = !o[k]; exp = o }
@@ -211,14 +335,20 @@ Rectangle {
                ["tv", "anime", "movies"].indexOf(String(c.kind || "")) >= 0
     }
     function clearInvalidDetail() {
+        navigationMotion.cancel(); pendingDetailOrigin=null; lastDetailAnchor=null; lastDetailIdentity=""
         confirmPop.close(); matchPop.close(); page = "home"
         curId = ""; cur = ({}); myListDetail = false
         seasonIdx = 0; seasonLabel = ""; detailSerial++
     }
     function finishDetailOpen() {
+        var source=pendingDetailOrigin; pendingDetailOrigin=null
+        saveAltScroll(); navigationMotion.cancel()
         confirmPop.close(); matchPop.close(); detailSerial++
         page = "show"; showFlick.contentY = 0
+        lastDetailAnchor=source; lastDetailIdentity=detailIdentity(detailRoute())
+        var serial=detailSerial
         detailOpened()
+        Qt.callLater(function(){if(page==="show" && detailSerial===serial)navigationMotion.reveal(showFlick,source,navigationMotion.capture(bandArt,cardArt(bandArt.card),source?source.key:""),false)})
         return true
     }
 
@@ -256,6 +386,14 @@ Rectangle {
         if (c.localId && openShow(String(c.localId), false, true)) return true
         if (validRemote(c)) return openRemoteDetail(c, false)
         toast("This held title is no longer available. Refresh the Library.")
+        return false
+    }
+
+    function openDropped(c) {
+        if(!c || ["tv","anime"].indexOf(String(c.kind||""))<0)return false
+        if(c.localId && openShow(String(c.localId),false,true))return true
+        if(validRemote(c))return openRemoteDetail(c,false)
+        toast("This dropped title is no longer available. Refresh the Library.")
         return false
     }
 
@@ -320,6 +458,7 @@ Rectangle {
 
     function restoreDetail(route) {
         if (!route) { clearInvalidDetail(); return false }
+        if(page==="home" && lastDetailAnchor && lastDetailIdentity===detailIdentity(route))pendingDetailOrigin=returnTarget(lastDetailAnchor)
         // Replay the original remote identity directly; a newly downloaded
         // title can be resolved on a fresh card click, not via a loose title
         // match that silently changes this history entry.
@@ -339,7 +478,7 @@ Rectangle {
         return true
     }
 
-    function scrollHome(y) { if (page === "home") homeFlick.contentY = y; else showFlick.contentY = y }
+    function scrollHome(y) { if (page === "home") { if(alternateHome&&alternateLoader.item)alternateLoader.item.contentY=y;else homeFlick.contentY=y } else showFlick.contentY = y }
     function refresh() {
         if (page === "show" && !cur.remote) {
             var anchorPath = rematchAnchor || (cur.resume || {}).path || (cur.paths || [""])[0] || ""
@@ -384,7 +523,7 @@ Rectangle {
         readonly property real titleRight: (hub.page === "home" ? homeTitle.x + homeTitle.width : backTitle.x + backTitle.width)
         anchors { left: parent.left; right: parent.right; top: parent.top }
         height: headerActions.stacked ? 56 + headerActions.implicitHeight + 12 : 56
-        color: "#0F0F12"; z: 5
+        color: hub.libraryLayout === "simkl" ? "#0F0F12" : hub.libraryLayout === "dashboard" ? "#14171A" : hub.libraryLayout === "cinematic" ? "#0D1015" : "#121318"; z: 5
         Rectangle { anchors { left: parent.left; right: parent.right; bottom: parent.bottom } height: 1; color: "#1E1E24" }
         MouseArea { anchors.fill: parent; onDoubleClicked: host.toggleMaximized() }
 
@@ -399,7 +538,7 @@ Rectangle {
             Row { id: backRow; anchors.centerIn: parent; anchors.horizontalCenterOffset: -2; spacing: 6
                 Image { source: "icons/back.svg"; width: 16; height: 16; sourceSize: Qt.size(Math.ceil(16 * hub.zk), Math.ceil(16 * hub.zk)); anchors.verticalCenter: parent.verticalCenter }
                 Text { text: "Library"; color: hub.text1; font.pixelSize: 13; font.weight: Font.Medium; anchors.verticalCenter: parent.verticalCenter } }
-            MouseArea { id: backM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hub.page = "home" }
+            MouseArea { id: backM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: hub.backRequested() }
         }
         // logo + title (home)
         Row {
@@ -409,7 +548,7 @@ Rectangle {
             x: 20; y: (56 - height) / 2; spacing: 10
             Rectangle { width: 26; height: 26; radius: 7; color: hub.accent; anchors.verticalCenter: parent.verticalCenter
                 Image { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; source: "icons/play_dark.svg"; width: 11; height: 13; sourceSize: Qt.size(Math.ceil(11 * hub.zk), Math.ceil(13 * hub.zk)) } }
-            Text { text: "Library"; color: hub.text1; font.pixelSize: 16; font.weight: Font.Bold; anchors.verticalCenter: parent.verticalCenter }
+            Text { text: hub.libraryLayout === "simkl" ? "Library" : "GoodMPV"; color: hub.text1; font.pixelSize: 16; font.weight: Font.Bold; anchors.verticalCenter: parent.verticalCenter }
         }
 
         WinButtons { id: hubBtns; objectName: "libraryWindowButtons"; anchors { right: parent.right; top: parent.top } }
@@ -515,7 +654,7 @@ Rectangle {
                 objectName: "librarySearchField"
                 visible: width > 1
                 width: hub.searchOpen ? 220 : 0
-                Behavior on width { NumberAnimation { duration: 120 } }
+                Behavior on width { enabled: hub.motionMode === "full"; NumberAnimation { duration: 120 } }
                 height: 32
                 placeholderText: hub.searchScope === "all" ? "Search Library and Simkl" : "Search your library"; placeholderTextColor: "#5E5E66"
                 color: hub.text1; font.pixelSize: 13; leftPadding: 10; selectByMouse: true
@@ -524,6 +663,13 @@ Rectangle {
                 Keys.onEscapePressed: hub.closeSearch()
             }
             HeadBtn { id: searchToggle; objectName: "librarySearchToggle"; icon: "search"; tip: "Search Library and Simkl"; onClicked: hub.toggleSearch() }
+            Rectangle {
+                objectName: "libraryLayoutChooser"
+                visible: hub.libraryLayout !== "simkl"
+                width: layoutLabel.implicitWidth+22; height: 30; radius: 7; color: "#272019"; border.color: "#523B25"
+                Text { id: layoutLabel; anchors.centerIn: parent; color: hub.accent; font.pixelSize: 12; font.weight: Font.DemiBold; text: hub.layoutNames[hub.libraryLayout] || "Library" }
+                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: hub.openSettings(); ToolTip.visible: containsMouse; ToolTip.text: "Change Library layout in Settings"; hoverEnabled: true }
+            }
             HeadBtn { icon: "settings"; tip: "Settings"; onClicked: hub.openSettings() }
         }
     }
@@ -843,7 +989,7 @@ Rectangle {
             live: { hub.viewY; hub.viewH; homeCol.height; return hub.inView(po) }
             width: 180; height: 270
             y: pm.containsMouse ? -4 : 0
-            Behavior on y { NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: hub.motionMode === "full"; NumberAnimation { duration: 200; easing.type: Easing.OutCubic } }
             Rectangle {
                 visible: po.card.isNew === true
                 x: 10; y: 10; height: 20; radius: 5; color: hub.accent; width: newT.implicitWidth + 14
@@ -862,15 +1008,16 @@ Rectangle {
             Text { width: parent.width; text: po.card.title; color: hub.text1; font.pixelSize: 14; font.weight: Font.DemiBold; elide: Text.ElideRight }
             Text { width: parent.width; text: po.card.sub; color: hub.text2; font.pixelSize: 12; elide: Text.ElideRight }
         }
-        MouseArea { id: pm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: po.open() }
+        MouseArea { id: pm; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: { hub.prepareDetail(po.card,art); po.open() } }
     }
 
     // Simkl-style poster card: count of episodes left, a tag (premiere, ended…), caption under it
     component SkCard: Item {
         id: kc
-        objectName: searchResult ? "libraryGlobalSearchCard" : holdCard ? "libraryOnHoldCard" : "libraryShelfCard"
+        objectName: searchResult ? "libraryGlobalSearchCard" : droppedCard ? "libraryDroppedCard" : holdCard ? "libraryOnHoldCard" : "libraryShelfCard"
         property bool searchResult: false
         property bool holdCard: false
+        property bool droppedCard: false
         property var card: ({})
         property bool local: false
         property bool showAr: false
@@ -901,27 +1048,31 @@ Rectangle {
         readonly property bool hasSimklScore: searchResult && isFinite(searchSimklRating) && searchSimklRating > 0 && searchSimklRating <= 10
         readonly property string searchMeta: (card.year ? String(card.year) + " · " : "") +
                                                 (card.kind === "movies" ? "Movie" : (card.kind === "anime" ? "Anime" : "TV show"))
-        activeFocusOnTab: searchResult || holdCard
-        Accessible.role: searchResult || holdCard ? Accessible.Button : Accessible.NoRole
-        Accessible.name: searchResult || holdCard ? ((card.title || "") + ", " + searchMeta + (holdCard ? (card.localOnly === true ? ", on hold in GoodMPV only" : ", on hold") : "")) : ""
-        Accessible.onPressAction: { if (searchResult) hub.openCatalogResult(card); else if (holdCard) hub.openHold(card) }
+        activeFocusOnTab: searchResult || holdCard || droppedCard
+        Accessible.role: searchResult || holdCard || droppedCard ? Accessible.Button : Accessible.NoRole
+        Accessible.name: searchResult || holdCard || droppedCard ? ((card.title || "") + ", " + searchMeta + (droppedCard ? ", dropped" : holdCard ? (card.localOnly === true ? ", on hold in GoodMPV only" : ", on hold") : "")) : ""
+        function activateCard() {
+            hub.prepareDetail(kc.card,kart)
+            if(kc.searchResult)hub.openCatalogResult(kc.card)
+            else if(kc.droppedCard)hub.openDropped(kc.card)
+            else if(kc.holdCard)hub.openHold(kc.card)
+            else if(kc.local)hub.openShow(kc.card.id,false)
+            else hub.openSimkl(kc.card,kc.showAr)
+        }
+        Accessible.onPressAction: if(searchResult||holdCard||droppedCard)activateCard()
         Keys.onPressed: (e) => {
-            if ((kc.searchResult || kc.holdCard) && (e.key === Qt.Key_Return || e.key === Qt.Key_Enter || e.key === Qt.Key_Space)) {
-                e.accepted = true
-                if (kc.searchResult) hub.openCatalogResult(kc.card)
-                else hub.openHold(kc.card)
-            }
+            if ((kc.searchResult || kc.holdCard || kc.droppedCard) && (e.key === Qt.Key_Return || e.key === Qt.Key_Enter || e.key === Qt.Key_Space)) { e.accepted=true; activateCard() }
         }
         Rectangle {
             id: kart
             objectName: "libraryShelfArt"
             width: 140; height: 210; radius: 8; clip: true; color: "#1C1C22"
-            border.color: (kc.searchResult || kc.holdCard) && kc.activeFocus ? hub.accent : "transparent"
+            border.color: (kc.searchResult || kc.holdCard || kc.droppedCard) && kc.activeFocus ? hub.accent : "transparent"
             // Keep this card's badge over the whole-card MouseArea. The rest of
             // the artwork remains transparent to pointer presses.
             z: kc.arEligible ? 1 : 0
             y: kcM.containsMouse || (shelfBadgeSlot.item && shelfBadgeSlot.item.pointerHovered) ? -3 : 0
-            Behavior on y { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+            Behavior on y { enabled: hub.motionMode === "full"; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
             Text { visible: !kc.local && kimg.status !== Image.Ready; anchors.fill: parent; anchors.margins: 12; text: kc.card.title || ""
                 color: "#C8C8D0"; font.pixelSize: 15; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; maximumLineCount: 4; elide: Text.ElideRight }
             Image { id: kimg; anchors.fill: parent; visible: !kc.local; source: kc.local || !kc.live ? "" : (kc.card.poster || ""); fillMode: Image.PreserveAspectCrop
@@ -936,7 +1087,7 @@ Rectangle {
             }
             Rectangle {
                 objectName: "libraryShelfEpisodeCount"
-                visible: (kc.card.cnt || 0) > 0 && !(kc.holdCard && kc.card.localOnly === true)
+                visible: !kc.droppedCard && (kc.card.cnt || 0) > 0 && !(kc.holdCard && kc.card.localOnly === true)
                 anchors { right: parent.right; bottom: parent.bottom; margins: 7 }
                 height: 22; radius: 11; width: Math.max(22, cntT.implicitWidth + 12); color: "#E5484D"
                 Text { id: cntT; anchors.centerIn: parent; text: kc.card.cnt || ""; color: "#FFFFFF"; font.pixelSize: 11; font.weight: Font.Black }
@@ -990,7 +1141,7 @@ Rectangle {
         MouseArea { id: kcM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
             ToolTip.visible: containsMouse && !kc.local && !(shelfBadgeSlot.item && shelfBadgeSlot.item.isHovered); ToolTip.delay: 600
             ToolTip.text: (kc.card.title || "") + (kc.card.code ? " · " + kc.card.code : "") + (kc.holdCard && kc.card.localOnly === true ? " · On hold in GoodMPV" : "")
-            onClicked: kc.searchResult ? hub.openCatalogResult(kc.card) : (kc.holdCard ? hub.openHold(kc.card) : (kc.local ? hub.openShow(kc.card.id, false) : hub.openSimkl(kc.card, kc.showAr))) }
+            onClicked: kc.activateCard() }
     }
 
     // where the home page is scrolled to, updated a few times a second (posters far off screen let go of their pictures)
@@ -1036,6 +1187,7 @@ Rectangle {
         property bool local: false
         property bool showAr: false
         property bool holdCard: false
+        property bool droppedCard: false
         width: parent ? parent.width : 0
         height: expanded ? flowBox.implicitHeight : 238
         ListView {
@@ -1048,15 +1200,15 @@ Rectangle {
             interactive: true; boundsBehavior: Flickable.StopAtBounds
             flickDeceleration: 2500; maximumFlickVelocity: 4000; pressDelay: 0
             model: sh.expanded ? [] : sh.cards
-            delegate: Item { width: 140; height: 242; SkCard { y: 4; card: modelData; local: sh.local; showAr: sh.showAr; holdCard: sh.holdCard; shelfScroll: lv.contentX } }
-            Behavior on contentX { enabled: !lv.dragging && !lv.flicking; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+            delegate: Item { width: 140; height: 242; SkCard { y: 4; card: modelData; local: sh.local; showAr: sh.showAr; holdCard: sh.holdCard; droppedCard: sh.droppedCard; shelfScroll: lv.contentX } }
+            Behavior on contentX { enabled: hub.motionMode === "full" && !lv.dragging && !lv.flicking; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
         }
         Flow {
             id: flowBox
             visible: sh.expanded; width: parent.width; spacing: 14
             // big libraries: build the cards a screenful at a time as you scroll, not all 400 at once
             property int shown: 42
-            Repeater { model: sh.expanded ? sh.cards.slice(0, flowBox.shown) : []; SkCard { card: modelData; local: sh.local; showAr: sh.showAr; holdCard: sh.holdCard } }
+            Repeater { model: sh.expanded ? sh.cards.slice(0, flowBox.shown) : []; SkCard { card: modelData; local: sh.local; showAr: sh.showAr; holdCard: sh.holdCard; droppedCard: sh.droppedCard } }
             function more() { if (sh.expanded && shown < sh.cards.length && hub.nearEnd(flowBox)) { shown += 42; Qt.callLater(more) } }
             Connections { target: homeFlick; function onContentYChanged() { flowBox.more() } }
             onHeightChanged: Qt.callLater(more)
@@ -1109,11 +1261,43 @@ Rectangle {
     component Divider: Item { width: parent ? parent.width : 0; height: 61
         Rectangle { y: 30; width: parent.width; height: 1; color: "#1E1E24" } }
 
+    // ------------------------------------------------------------------ alternative native Library layouts
+    Loader {
+        id: alternateLoader
+        objectName: "libraryAlternateLayoutLoader"
+        active: hub.visible && hub.page === "home" && hub.alternateHome
+        visible: active
+        x: 0; y: top.height
+        width: hub.width / hub.zoom; height: Math.max(0,(hub.height-top.height)/hub.zoom)
+        scale: hub.zoom; transformOrigin: Item.TopLeft
+        source: hub.layoutFiles[hub.libraryLayout] || ""
+        onLoaded: {
+            item.shelves=Qt.binding(function(){return hub.layoutShelves})
+            item.route=Qt.binding(function(){return hub.layoutRoute})
+            item.filter=Qt.binding(function(){return hub.layoutFilter})
+            item.accent=Qt.binding(function(){return hub.accent})
+            item.motion=Qt.binding(function(){return hub.motionMode})
+            item.sidebarCollapsed=Qt.binding(function(){return settings.values.librarySidebarCollapsed===true})
+            item.arBadgeFactory=alternateArBadge
+            restoreAltScroll()
+        }
+    }
+    Connections {
+        target: alternateLoader.item
+        ignoreUnknownSignals: true
+        function onContentYChanged() { if(alternateLoader.active)hub.saveAltScroll() }
+        function onRouteRequested(route) { hub.changeLayoutRoute(route,true) }
+        function onFilterRequested(filter) { hub.changeLayoutFilter(filter) }
+        function onOpenRequested(card,origin) { hub.openLayoutCard(card,origin) }
+        function onPlayRequested(card,origin) { hub.playLayoutCard(card,origin) }
+        function onCollapseRequested() { settings.setKeep("librarySidebarCollapsed",!(settings.values.librarySidebarCollapsed===true)) }
+    }
+
     // ------------------------------------------------------------------ home
     Flickable {
         id: homeFlick
         objectName: "libraryHomePage"
-        visible: hub.page === "home"
+        visible: hub.page === "home" && hub.classicActive
         x: 0; y: top.height
         width: hub.width / hub.zoom; height: (hub.height - top.height) / hub.zoom
         scale: hub.zoom; transformOrigin: Item.TopLeft
@@ -1201,11 +1385,11 @@ Rectangle {
 
             // continue watching
             Column {
-                visible: library.continueItem.title !== undefined && hub.query === ""
+                visible: hub.classicActive && library.continueItem.title !== undefined && hub.query === ""
                 width: parent.width; spacing: 14; bottomPadding: 34
                 Text { text: "Continue watching"; color: hub.text1; font.pixelSize: hub.skHome ? 19 : 18; font.weight: hub.skHome ? Font.Bold : Font.DemiBold }
                 Rectangle {
-                    readonly property var c: library.continueItem
+                    readonly property var c: hub.classicActive ? library.continueItem : ({})
                     width: Math.min(460, parent.width); height: 110; radius: 12; color: cwM.containsMouse ? "#1C1C22" : "#17171C"; border.color: "#24242C"
                     Rectangle {
                         id: continueArt
@@ -1227,7 +1411,7 @@ Rectangle {
                         Image { anchors.centerIn: parent; anchors.horizontalCenterOffset: 1; source: "icons/play_dark.svg"; width: 13; height: 13; sourceSize: Qt.size(Math.ceil(13 * hub.zk), Math.ceil(13 * hub.zk)) }
                     }
                     MouseArea { id: cwM; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: { var c = library.continueItem; hub.play(c.path, library.playlistFor(c.path)) } }
+                        onClicked: { var c = library.continueItem; hub.playWithOrigin(c.path,library.playlistFor(c.path),continueArt,c.still||c.art) } }
                 }
             }
 
@@ -1239,7 +1423,7 @@ Rectangle {
                 Flow {
                     width: parent.width; spacing: 14
                     Repeater {
-                        model: showInfo.upcoming
+                        model: hub.classicActive ? showInfo.upcoming : []
                         Rectangle {
                             width: Math.min(300, parent.width); height: 92; radius: 12; color: comingUpMouse.containsMouse ? "#1C1C22" : "#17171C"; border.color: "#24242C"
                             Rectangle {
@@ -1277,7 +1461,7 @@ Rectangle {
                 id: skCol
                 visible: hub.skHome
                 width: parent.width
-                readonly property var lst: showInfo.lists
+                readonly property var lst: hub.classicActive ? showInfo.lists : ({})
                 readonly property var recent: lst.recent || []
 
                 Flow {
@@ -1340,7 +1524,7 @@ Rectangle {
                         readonly property bool any: ["TV", "Anime", "Movies"].some(function (k) { return ((skCol.lst.plan || {})[k] || []).length > 0 })
                         readonly property string tab: ((skCol.lst.plan || {})[hub.planTab] || []).length > 0 ? hub.planTab
                             : (["TV", "Anime", "Movies"].filter(function (k) { return ((skCol.lst.plan || {})[k] || []).length > 0 })[0] || "TV")
-                        cards: { showInfo.rev; return showInfo.planList(tab, hub.planSort) }
+                        cards: { if(!hub.classicActive)return []; showInfo.rev; return showInfo.planList(tab, hub.planSort) }
                         expanded: hub.exp.plan === true
                     }
                 }
@@ -1354,7 +1538,7 @@ Rectangle {
                 objectName: "libraryOnHoldSection"
                 visible: hub.query === "" && rows.length > 0
                 width: parent.width; spacing: 14
-                readonly property var rows: ((showInfo.lists || {}).hold || []).filter(function(c) { return c.kind === "tv" || c.kind === "anime" })
+                readonly property var rows: (hub.classicActive ? ((showInfo.lists || {}).hold || []) : []).filter(function(c) { return c.kind === "tv" || c.kind === "anime" })
                 function forTab(tab) {
                     var kind = tab === "TV" ? "tv" : "anime"
                     return rows.filter(function(c) { return c.kind === kind })
@@ -1372,13 +1556,37 @@ Rectangle {
                 Shelf { id: holdShelf; objectName: "libraryOnHoldShelf"; holdCard: true; cards: holdCol.forTab(holdCol.tab); expanded: hub.exp.hold === true }
             }
 
+            Divider { visible: droppedCol.visible }
+            Column {
+                id: droppedCol
+                objectName: "libraryDroppedSection"
+                visible: hub.query === "" && rows.length > 0
+                width: parent.width; spacing: 14
+                readonly property var rows: (hub.classicActive ? ((showInfo.lists || {}).dropped || []) : []).filter(function(c) { return c.kind === "tv" || c.kind === "anime" })
+                function forTab(tab) {
+                    var kind = tab === "TV" ? "tv" : "anime"
+                    return rows.filter(function(c) { return c.kind === kind })
+                }
+                readonly property var tabs: ["TV", "Anime"].filter(function(k) { return droppedCol.forTab(k).length > 0 })
+                readonly property string tab: tabs.indexOf(hub.droppedTab) >= 0 ? hub.droppedTab : (tabs[0] || "TV")
+                Flow {
+                    objectName: "libraryDroppedFilters"
+                    width: parent.width; spacing: 6
+                    SecTitle { anchors.verticalCenter: undefined; text: "Dropped"; rightPadding: 10 }
+                    Repeater { model: ["TV", "Anime"]
+                        Pill { objectName: "libraryDroppedTab-" + modelData; anchors.verticalCenter: undefined; visible: droppedCol.tabs.indexOf(modelData) >= 0; label: modelData; on: droppedCol.tab === modelData; onClicked: hub.droppedTab = modelData } }
+                    SeeAll { anchors.verticalCenter: undefined; visible: droppedShelf.cards.length > 7; open: hub.exp.dropped === true; onClicked: hub.toggleExp("dropped") }
+                }
+                Shelf { id: droppedShelf; objectName: "libraryDroppedShelf"; droppedCard: true; cards: droppedCol.forTab(droppedCol.tab); expanded: hub.exp.dropped === true }
+            }
+
             Divider { visible: hub.skHome && library.sections.length > 0 }
             Column {
                     id: localCol
                     visible: hub.skHome && library.sections.length > 0
                     width: parent.width; spacing: 14
                     readonly property var sec: {
-                        var s = library.sections
+                        var s = hub.classicActive ? library.sections : []
                         for (var i = 0; i < s.length; i++) if (s[i].label === hub.localTab) return s[i]
                         return s.length ? s[0] : ({ items: [] })
                     }
@@ -1386,7 +1594,7 @@ Rectangle {
                         objectName: "libraryLocalFilters"
                         width: parent.width; spacing: 6
                         SecTitle { anchors.verticalCenter: undefined; text: "Found Local"; rightPadding: 10 }
-                        Repeater { model: library.sections
+                        Repeater { model: hub.classicActive ? library.sections : []
                             Pill { anchors.verticalCenter: undefined; label: modelData.label + " · " + modelData.items.length; on: localCol.sec.label === modelData.label; onClicked: hub.localTab = modelData.label } }
                         SeeAll { anchors.verticalCenter: undefined; visible: localCol.sec.items.length > 7; open: hub.exp.local === true; onClicked: hub.toggleExp("local") }
                     }
@@ -1779,7 +1987,7 @@ Rectangle {
                         visible: showFlick.localValid && !!(hub.cur.resume && hub.cur.resume.path)
                         height: 42
                         text: hub.cur.resume ? hub.cur.resume.label : ""
-                        onClicked: hub.play(hub.cur.resume.path, showFlick.isMovie ? [hub.cur.resume.path] : hub.cur.paths)
+                        onClicked: hub.playWithOrigin(hub.cur.resume.path,showFlick.isMovie ? [hub.cur.resume.path] : hub.cur.paths,bandArt,cardArt(bandArt.card))
                         contentItem: Row { spacing: 8
                             Image { source: "icons/play_dark.svg"; width: 14; height: 14; sourceSize: Qt.size(Math.ceil(14 * hub.zk), Math.ceil(14 * hub.zk)); anchors.verticalCenter: parent.verticalCenter }
                             Text { text: resumeBtn.text; color: "#1A1206"; font.pixelSize: 14; font.weight: Font.Bold; anchors.verticalCenter: parent.verticalCenter } }
@@ -2061,7 +2269,7 @@ Rectangle {
                         readonly property bool canMark: !showFlick.isMovie && !modelData.watched && modelData.future !== true && (modelData.season || 0) > 0 && (modelData.episode || 0) > 0 &&
                             (sk ? (hub.si.remoteWatchEnabled !== false && ((hub.si.sid || 0) > 0 ? simkl.connected : (hub.si.sid || 0) < 0)) : !!modelData.path)
                         MouseArea { id: rowM; anchors.fill: parent; hoverEnabled: true; cursorShape: parent.sk ? Qt.ArrowCursor : Qt.PointingHandCursor
-                            onClicked: if (!parent.sk) hub.play(modelData.path, showFlick.isMovie ? [modelData.path] : hub.cur.paths) }
+                            onClicked: if (!parent.sk) hub.playWithOrigin(modelData.path,showFlick.isMovie ? [modelData.path] : hub.cur.paths,still,modelData.still||cardArt(bandArt.card)) }
                         Rectangle {
                             id: still
                             objectName: "libraryEpisodeStill"

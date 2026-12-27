@@ -75,7 +75,7 @@ class MpvItem(QObject):
         self.syncDisrupt = None
         self.syncSeek = None
         self.mpv = mpv.MPV(
-            **({"wid": str(int(HOST.winId()))} if HOST is not None else {}),
+            **({"wid": str(int(HOST.videoTargetHwnd() if hasattr(HOST, "videoTargetHwnd") else HOST.winId()))} if HOST is not None else {}),
             vo="gpu-next",
             hwdec="auto-safe",
             force_window="no",                    # mpv's video renderer exists only while something plays (see _keepRenderer)

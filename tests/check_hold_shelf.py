@@ -68,6 +68,31 @@ class HoldShelfTests(unittest.TestCase):
         self.assertEqual([c["sid"] for c in s.lists["plan"]["Movies"]],[20])
         self.assertEqual({c["sid"] for c in s.lists["plan"]["TV"]},{11,13})
 
+    def test_dropped_completed_added_are_exact_cached_projections(self):
+        s=Fixture()
+        s._remote[10]["status"]="notinteresting"
+        s._remote[-30]["status"]="dropped"
+        s._remote[-31]["status"]="dropped"  # anime film excluded
+        s._movies[20]["status"]="dropped"  # movie excluded
+        s._remote[11]["status"]="completed"
+        s._remote[11]["lastAt"]="2026-01-03T12:00:00Z"
+        s._remote[10]["added"]="2026-01-02T12:00:00Z"
+        s._remote[11]["added"]="2026-01-01T12:00:00Z"
+        s.overlays=[{"sid":10,"kind":"tv","title":"Namesake","year":1998,"local":True}]
+        s._makeLists()
+        dropped={c["sid"]:c for c in s.lists["dropped"]}
+        self.assertEqual(set(dropped),{10,-30})
+        self.assertEqual(dropped[10]["localId"],"tv:namesake:simkl:10")
+        self.assertEqual(dropped[-30]["localId"],"anime:held")
+        self.assertEqual(dropped[10]["tag"],"DROPPED")
+        self.assertTrue(all(c["dropped"] and not c["localOnly"] for c in dropped.values()))
+        self.assertFalse(s.lists["hold"])
+        self.assertEqual([c["sid"] for c in s.lists["mylist"]],[12])
+        self.assertEqual([c["sid"] for c in s.lists["completed"]],[11])
+        self.assertEqual([c["sid"] for c in s.lists["added"]],[10,11])
+        self.assertEqual(s._remote[10]["status"],"notinteresting")
+        self.assertEqual(s._remote[10]["watched"],[[1,1]])
+
     def test_multi_part_anime_uses_exact_remote_route(self):
         s=Fixture()
         s._lib._items["anime"][0]["eps"].append({"path":"anime-season2.mkv"})

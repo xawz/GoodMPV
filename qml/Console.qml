@@ -107,6 +107,7 @@ Item {
         // ---- left: live stats
         Flickable {
             id: statsBox
+            objectName: "consoleStatsPane"
             anchors { left: parent.left; top: headLine.bottom; bottom: footLine.top }
             width: 236
             clip: true
@@ -127,9 +128,10 @@ Item {
                         }
                         Item {
                             width: parent.width; height: 19
-                            Text { text: modelData[1]; color: "#8E8E98"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
-                            Text { text: modelData[2]; color: "#F2F2F4"; font.pixelSize: 12; anchors { right: parent.right; verticalCenter: parent.verticalCenter }
-                                   width: Math.min(implicitWidth, parent.width - 70); elide: Text.ElideLeft; horizontalAlignment: Text.AlignRight }
+                            Text { objectName: "consoleStatLabel"; text: modelData[1]; color: "#8E8E98"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter
+                                   width: Math.min(implicitWidth, parent.width * 0.52); elide: Text.ElideRight }
+                            Text { objectName: "consoleStatValue"; text: modelData[2]; color: "#F2F2F4"; font.pixelSize: 12; anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+                                   width: Math.min(implicitWidth, parent.width * 0.46); elide: Text.ElideLeft; horizontalAlignment: Text.AlignRight }
                         }
                     }
                 }

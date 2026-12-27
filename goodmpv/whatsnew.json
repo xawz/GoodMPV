@@ -1,4 +1,11 @@
 [
+ {"version": "1.3.0", "date": "2026-12-27", "items": [
+  "Choose five native Library layouts in Settings > Library: the original Simkl-style shelves, Sidebar, Cinema stage, Control Room, and Poster Wall. All use the same existing local library and connected account data.",
+  "Dropped TV shows and anime have their own list below On hold or their own destination in the alternate layouts. They do not create active My List entries; no account status changes are made by viewing a list.",
+  "Browse the Library while the same video continues in a draggable, resizable 16:9 mini-player. Restore the full player without reopening the file. The mini-player remembers its size and position; Close stops playback.",
+  "Added native poster, first-play and full/mini player transitions, with Full, Reduced and Off motion settings. The layout picker and mini-player do not require a web engine.",
+  "Simkl requests share a bounded rate and quota controller. The console reports actual known allowance headers or Unknown rather than inventing a remaining quota."
+ ]},
  {"version": "1.2.15", "date": "2026-12-27", "items": [
   "Fixed My List showing undated next-season placeholders or not-yet-released episodes as unwatched. Verified released episodes and genuine newly aired premieres remain eligible."
  ]},

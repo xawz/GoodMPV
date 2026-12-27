@@ -509,7 +509,7 @@ Item {
         property var row
         property bool last: false
         readonly property var value: root.vals[row.key]
-        implicitHeight: row.type === "text" ? 104 : row.type === "order" ? 150 : row.type === "server" && root.customServer(sr.value) ? 96
+        implicitHeight: row.type === "layoutpick" ? (ctl.item ? ctl.item.implicitHeight + 54 : 280) : row.type === "text" ? 104 : row.type === "order" ? 150 : row.type === "server" && root.customServer(sr.value) ? 96
                         : row.type === "key" && ctl.item ? Math.max(54, ctl.item.height + 28)
                         : (row.type === "simkl" && (simkl.state !== "idle" || !simkl.connected) ? (simkl.pin !== "" ? 112 : 72) : 54)
         height: implicitHeight
@@ -518,7 +518,7 @@ Item {
         Rectangle { visible: !sr.last; anchors { left: parent.left; right: parent.right; bottom: parent.bottom; leftMargin: 14; rightMargin: 14 } height: 1; color: "#26262E" }
         Row {
             id: labelRow
-            x: 16; y: row.type === "text" || row.type === "order" ? 14 : row.type === "server" && root.customServer(sr.value) ? 18 : (sr.height - height) / 2
+            x: 16; y: row.type === "text" || row.type === "order" || row.type === "layoutpick" ? 14 : row.type === "server" && root.customServer(sr.value) ? 18 : (sr.height - height) / 2
             spacing: 6
             Text { text: row.label; color: root.text1; font.pixelSize: 13; anchors.verticalCenter: parent.verticalCenter }
             Rectangle {
@@ -544,13 +544,17 @@ Item {
         }
         Loader {
             id: ctl
-            anchors { right: parent.right; rightMargin: 14 }
-            y: row.type === "text" ? 40 : row.type === "order" ? 12 : row.type === "server" && root.customServer(sr.value) ? 10 : (sr.height - height) / 2
+            anchors { right: parent.right; rightMargin: 14; left: row.type === "layoutpick" ? parent.left : undefined; leftMargin: 14 }
+            y: row.type === "text" || row.type === "layoutpick" ? 40 : row.type === "order" ? 12 : row.type === "server" && root.customServer(sr.value) ? 10 : (sr.height - height) / 2
             sourceComponent: ({ toggle: toggleC, select: selectC, seg: segC, slider: sliderC, swatch: swatchC,
                                 path: pathC, text: textC, key: keyC, action: actionC, line: lineC, simkl: simklC,
-                                order: orderC, server: serverC })[row.type]
+                                order: orderC, server: serverC, layoutpick: layoutPickC })[row.type]
         }
 
+        Component {
+            id: layoutPickC
+            LibraryLayoutPicker { width: Math.max(0,sr.width-28); selected: String(sr.value||"simkl"); accent: root.accent; onChosen: (layout)=>sr.setv(layout) }
+        }
         Component {
             id: orderC
             Column {
@@ -631,8 +635,9 @@ Item {
             id: selectC
             ComboBox {
                 id: cbx
+                objectName: row.key === "libraryLayout" ? "libraryLayoutSetting" : row.key === "libraryMotion" ? "libraryMotionSetting" : ""
                 width: 280; height: 34
-                focusPolicy: Qt.NoFocus
+                focusPolicy: row.key === "libraryLayout" || row.key === "libraryMotion" ? Qt.StrongFocus : Qt.NoFocus
                 model: row.opts
                 readonly property var ids: row.optIds || row.opts
                 currentIndex: Math.max(0, ids.indexOf(sr.value))

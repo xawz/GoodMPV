@@ -12,7 +12,7 @@ import threading
 import time
 from ctypes import wintypes
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal, Slot
 
 from .library import VIDEO_EXT
 from .console import log as _log
@@ -118,7 +118,7 @@ class ReadBackoff:
                     data = json.load(f)
                 wait = float(data["until"]) - time.time()
                 reason = data["reason"]
-                if math.isfinite(wait) and 0 < wait <= 86400 and reason in (
+                if math.isfinite(wait) and 0 < wait <= 26 * 3600 and reason in (
                         "Rate limited", "Provider unavailable", "Sign-in needs attention", "Invalid provider response"):
                     self.until = time.monotonic() + wait
                     self.reason, self.failures = reason, 1
@@ -169,7 +169,15 @@ class ReadBackoff:
         if status in (401, 403):
             self.reason, wait = "Sign-in needs attention", 3600
         elif status == 429:
-            self.reason, wait = "Rate limited", 15 * 60
+            self.reason = "Rate limited"
+            if code in ("user_limit_exceeded", "app_limit_exceeded"):
+                # _request distinguishes the explicit daily response and passes
+                # its real reset delay, which may be 25 hours across DST.
+                wait = 1 if getattr(error, "retry_after", 0) else 15 * 60
+            elif code == "rate_limit":
+                wait = min(60, 2 ** self.failures)
+            else:
+                wait = 15 * 60
         elif code == "schema":
             self.reason, wait = "Invalid provider response", 15 * 60
         else:
@@ -178,7 +186,9 @@ class ReadBackoff:
         self.reconnectable = status == 0 and not code and not server_wait
         wait = max(wait, server_wait)
         self.until = now + wait
-        if status == 429 or server_wait:
+        if (status == 429 or server_wait) and code != "user_limit_exceeded":
+            # Per-user V2 daily blocks are retained by the shared account
+            # budget, not a single generic file that could block another user.
             self._persist(wait)
         return self.reason
 
@@ -195,7 +205,8 @@ class AutoSync(QObject):
     _gone = Signal(object)
     _checked = Signal(object, str, bool)
     SOON, QUIET, LATEST = 3.0, 15.0, 300.0
-    SIMKL, MAL = 5 * 60, 15 * 60
+    SIMKL, MAL = 30 * 60, 15 * 60
+    SIMKL_ACTIVE_WINDOW = 30 * 60
     FRONT = 60
     ROOT_CHECK = 30
     WATCH_FALLBACK = 5 * 60
@@ -203,7 +214,12 @@ class AutoSync(QObject):
     def __init__(self, app, settings, library, simkl, mal, playing, shown):
         super().__init__(app)
         self._st, self._lib, self._sk, self._mal = settings, library, simkl, mal
+        self._app = app
         self._playing = playing
+        self._simklInput = time.monotonic()
+        self._simklExplicit = True  # startup refresh, even if initially minimized
+        if hasattr(app, "installEventFilter"):
+            app.installEventFilter(self)
         self._w = None
         self._root = ""
         self._present = None
@@ -260,6 +276,7 @@ class AutoSync(QObject):
             if k == "autoScan" and v:
                 self._scheduleScan(time.monotonic())
         elif k in ("simklToken", "simklUser", "skClient"):
+            self._simklExplicit = True
             self._nudge("simkl", delay=1)
         elif k in ("malToken", "malUser", "malClient", "malOn"):
             self._nudge("mal", delay=1)
@@ -384,7 +401,7 @@ class AutoSync(QObject):
         # Simkl's unchanged activity token must not prevent this local update.
         if self._lib.scanState == "ready":
             self._sk.reconcileLocal()
-            self._nudge(delay=1)
+            self._nudge("mal", delay=1)
         elif self._root and self._lib.scanState == "offline":
             self._present = False
             self._scheduleScan(time.monotonic())
@@ -394,7 +411,9 @@ class AutoSync(QObject):
             self._scheduleScan(time.monotonic() + self.WATCH_FALLBACK)
 
     def _historyChanged(self):
-        self._nudge(delay=5)
+        # Simkl writes schedule a single gated read after their durable queue
+        # drains. Local history/scan changes alone need no account request.
+        self._nudge("mal", delay=5)
 
     # ------------------------------------------------------------ accounts
     def _armAccounts(self):
@@ -416,16 +435,46 @@ class AutoSync(QObject):
             self._accountDue[k] = now if old is None else min(old, now)
         self._armAccounts()
 
+    def _simklAwake(self, now=None):
+        now = time.monotonic() if now is None else now
+        try:
+            active = self._app.applicationState() == Qt.ApplicationActive
+        except (AttributeError, RuntimeError):
+            active = True
+        return bool(self._playing() or (active and now - self._simklInput < self.SIMKL_ACTIVE_WINDOW))
+
+    def _simklWake(self):
+        if getattr(self, "_stopped", False) or not hasattr(self, "_accountDue"):
+            return
+        self._simklInput = time.monotonic()
+        if self._accountDue.get("simkl") is None:
+            delay = self._sk.nextAutomaticDelay()
+            if delay is not None:
+                self._accountDue["simkl"] = time.monotonic() + max(1, delay)
+                self._armAccounts()
+
+    def eventFilter(self, obj, event):
+        # Actual key/button/wheel/touch activity, not layout selection or view
+        # construction, resumes a dormant polling deadline when due.
+        if event.type() in (QEvent.MouseButtonPress, QEvent.KeyPress, QEvent.Wheel, QEvent.TouchBegin):
+            self._simklWake()
+        return False
+
     def _accountTick(self):
         if self._stopped:
             return
         now = time.monotonic()
         for k, due in tuple(self._accountDue.items()):
             if due is not None and now >= due:
+                if k == "simkl" and not (self._simklExplicit or self._simklAwake(now)):
+                    self._accountDue[k] = None
+                    continue
                 if self._wasOffline:
                     # Keep cached progress; a real reconnect nudges immediately.
                     self._accountDue[k] = now + (self.SIMKL if k == "simkl" else self.MAL)
                     continue
+                if k == "simkl":
+                    self._simklExplicit = False
                 delay = self._services[k].automaticPull()
                 self._accountDue[k] = None if delay is None else now + max(1, delay)
         self._armAccounts()
@@ -434,12 +483,17 @@ class AutoSync(QObject):
         if self._stopped:
             return
         delay = self._services[name].nextAutomaticDelay()
+        if name == "simkl" and not (self._simklExplicit or self._simklAwake()):
+            delay = None
         self._accountDue[name] = None if delay is None else time.monotonic() + max(1, delay)
         self._armAccounts()
 
     def _onFront(self, state):
         if state == Qt.ApplicationActive:
-            self._nudge(delay=1)
+            # Foreground flips may happen many times per minute. Respect the
+            # regular Simkl deadline; do not spend one request per window flip.
+            self._simklWake()
+            self._nudge("mal", delay=1)
 
     def _reachabilityChanged(self, state):
         if state == self._offlineState:
@@ -449,10 +503,14 @@ class AutoSync(QObject):
             if state == self._onlineState:
                 for service in self._services.values():
                     service.readReconnected()
-                self._nudge()
+                self._nudge("mal")
+                if self._simklExplicit or self._simklAwake():
+                    self._nudge("simkl")
 
     def stop(self):
         self._stopped = True
+        if hasattr(self._app, "removeEventFilter"):
+            self._app.removeEventFilter(self)
         self._t.stop()
         self._accountTimer.stop()
         if self._w is not None:

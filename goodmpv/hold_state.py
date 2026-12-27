@@ -125,16 +125,22 @@ class HoldState:
         if any((row or {}).get(k) == "movie" for k in ("type", "animeType", "anime_type")):
             return None
         status = (row or {}).get("status") or ""
+        if provider == "simkl" and status == "notinteresting":
+            status = "dropped"
         native = bool(row and status in NATIVE[provider] and kind != "movies")
         key = f"{provider}:{account or 'profile'}:{kind}:{sid}"
         # A local-only mark made before signing in is still local to this
         # profile and must remain resumable after a subsequent connection.
         profile_key = f"{provider}:profile:{kind}:{sid}"
-        if self.records.get(profile_key, {}).get("mode") == "local":
-            key, account = profile_key, ""
-            native = False
-        elif self.records.get(key, {}).get("mode") == "local":
-            native = False
+        # A verified provider drop is authoritative for active shelves and
+        # the detail status. A dormant local hold is not erased, but cannot
+        # silently turn a dropped title into another active status.
+        if status != "dropped":
+            if self.records.get(profile_key, {}).get("mode") == "local":
+                key, account = profile_key, ""
+                native = False
+            elif self.records.get(key, {}).get("mode") == "local":
+                native = False
         item = self.lib._byPath.get(path, {})
         label = _text((row or {}).get("title") or (row or {}).get("name") or title
                       or item.get("show") or item.get("title"))
@@ -203,6 +209,8 @@ class HoldState:
         return [local] if local else []
 
     def _held(self, t):
+        if t["native"] and t["status"] == "dropped":
+            return False
         return (bool(t["native"] and t["status"] == HELD[t["provider"]]) or
                 (self.records.get(t["key"], {}).get("mode") == "local" and
                  (bool(t["sid"]) or self._validLocal(self.records[t["key"]]))))

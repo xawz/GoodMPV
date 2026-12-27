@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
 from .console import log as _log
+from .simkl_budget import budget, next_reset
 
 _DEBOUNCE_MS = 400
 _MIN_QUERY = 2
@@ -81,14 +82,10 @@ def _cards(rows):
 
 
 def _daily_retry():
-    """Simkl daily quotas reset at midnight Eastern; conservative fallback."""
-    try:
-        now = datetime.now(timezone.utc)
-        eastern = now.astimezone(ZoneInfo("America/New_York"))
-        reset = (eastern + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        return max(60, reset.timestamp() - now.timestamp() + 10)
-    except (ZoneInfoNotFoundError, OSError, ValueError):
-        return 12 * 60 * 60
+    """Simkl's named-zone midnight, including Windows without tzdata."""
+    now = time.time()
+    reset = next_reset(now)
+    return max(1, reset - now + 1) if reset is not None else 26 * 60 * 60
 
 
 def _failure(exc):
@@ -99,8 +96,10 @@ def _failure(exc):
         status = 0
     if status == 429:
         if getattr(exc, "code", "") in ("user_limit_exceeded", "app_limit_exceeded"):
-            return ("rate-limit", "Simkl's daily search limit is reached. Try again after it resets.", _daily_retry())
-        return ("rate-limit", "Simkl search is temporarily rate limited. Try again shortly.", _RATE_LIMIT_BACKOFF)
+            wait = getattr(exc, "retry_after", 0) or _daily_retry()
+            return ("rate-limit", "Simkl's daily search limit is reached. Try again after it resets.", max(1, wait))
+        return ("rate-limit", "Simkl search is temporarily rate limited. Try again shortly.",
+                max(_RATE_LIMIT_BACKOFF, getattr(exc, "retry_after", 0) or 0))
     if status in (401, 403):
         if getattr(exc, "code", "") == "user_token_required":
             return ("token-required", "This Simkl client requires a connected account for catalogue search.", _AUTH_BACKOFF)
@@ -286,6 +285,7 @@ class GlobalSearch(QObject):
         now = time.monotonic()
         cached = self._fresh(self._cache, key, now)
         if cached is not None:
+            budget.cache_hit("search")
             self._waiting = False
             self._display(cached[0])
             return

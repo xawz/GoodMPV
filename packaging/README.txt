@@ -20,8 +20,27 @@ Library search defaults to All: local matches first, followed by the Simkl
 online catalog of TV shows, movies and anime. Choose Library for local-only
 results. Online browsing requires a configured Simkl client ID.
 Signing in is not required for catalog browsing, but it is for account actions.
-The Library checks your folder on startup and keeps account lists current with
-rate-limited background checks. Unavailable drives retain the cached Library.
+The Library checks your folder on startup and refreshes Simkl on activity rather
+than repeatedly polling while idle. Unavailable drives retain the cached Library.
+The Console reports Simkl's allowance only when the service actually returns it;
+Unknown means it has not provided a current allowance. Local request/cache counts
+are separate. Queued writes wait safely when a provider is rate-limiting them.
+
+In Settings > Library > Layout, choose Classic, Sidebar, Cinema, Control Room or
+Poster Wall. Classic is the original Library; each of the others uses the same
+local library and account data. Dropped TV shows and anime appear in a separate
+list, not the current My List or On hold queue. Their saved files and progress
+are retained. Layouts do not send account-status changes.
+
+Choose Full, Reduced or Off motion in Settings > Library. Full follows Windows'
+reduced-animation preference when system animations are disabled. While a video
+is playing, Back to Library keeps playback in a floating mini-player. Drag its
+picture or title strip to position it and drag an edge or corner to resize it;
+the mini-player stays within the window and saves its size and location. Its
+Expand button restores the full player at the same position; Close stops the
+video. The mini-player uses the existing video decoder, not a second player.
+The floating video requires the native Windows video target and GPU Qt rendering;
+without them, Back to Library retains the normal stop-and-return behavior.
 
 In Settings > Library, open Rescan & Rename to review unidentified videos or
 browse a local folder. Numbered episode groups appear first; individual videos
