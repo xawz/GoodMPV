@@ -1,4 +1,7 @@
 [
+ {"version": "1.3.3", "date": "2026-12-28", "items": [
+  "Avoid unnecessary synchronous video-engine queries during idle startup while preserving exact media-selection and playback history guards."
+ ]},
  {"version": "1.3.2", "date": "2026-12-28", "items": [
   "Full Library motion now follows the selected Shared element design: slower exact poster expansion and return with independently staggered title, controls and content, and a prominent artwork-to-player entrance.",
   "Selecting another video while the mini-player is active moves that same player from its current floating position into the main view and loads the selected video, retaining the previous video's watch progress."

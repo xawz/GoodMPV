@@ -103,6 +103,9 @@ class MpvItem(QObject):
         self._extra = {}
         self._loadedPath = ""
         self._pendingSelection = None
+        # Fresh idle notifications have no previous media generation to
+        # validate. Avoid any native command/getter until an actual request.
+        self._hadMediaRequest = False
         self._eventEntryId = 0
         self._fileLoaded.connect(self._fitLoadedVideo, Qt.QueuedConnection)
         self._fileEnded.connect(self._selectionEnded, Qt.QueuedConnection)
@@ -374,6 +377,7 @@ class MpvItem(QObject):
             if self._entryId() != entry:
                 self.fileStateChanged.emit()
                 return
+        self._hadMediaRequest = True
         self._loadedPath = path
         self.fileStateChanged.emit()
         if w > 0 and h > 0:
@@ -459,6 +463,7 @@ class MpvItem(QObject):
         self._syncDisruption()
         if self._settings is not None and self._settings.get("resume") and self.progressSnapshot():
             self.mpv.command("write-watch-later-config")
+        self._hadMediaRequest = True
         self._keepRenderer(True)
         pending = {"path": target, "files": files, "start": start, "entry": 0}
         self._pendingSelection = pending
@@ -517,6 +522,25 @@ class MpvItem(QObject):
     # -------- mpv -> Qt
     @Slot(str, object)
     def _applyProp(self, name, value):
+        prev = self._v.get(name)
+        if prev == value and name != "eof-reached":
+            return
+        # On a newly created idle core force-window is already "no".
+        # There cannot be a stale earlier media generation, and a needless
+        # synchronous native property query/renderer command can stall the
+        # GUI during Windows renderer/window initialization. Publish only
+        # the observed initial idle state. Once ANY real request begins,
+        # preserve all existing authoritative stale-idle/EOF safeguards,
+        # including after a failed or canceled first load.
+        fresh_idle = (not self._hadMediaRequest and self._pendingSelection is None
+                      and not self._loadedPath)
+        if fresh_idle and value:
+            if name == "idle-active":
+                self._v[name] = value
+                self.changed.emit()
+                return
+            if name == "eof-reached":
+                return
         # A delayed old idle notification must not turn off the renderer
         # under a new explicit load.
         if name == "idle-active" and value:
@@ -533,9 +557,6 @@ class MpvItem(QObject):
                     return
             except Exception:
                 pass
-        prev = self._v.get(name)
-        if prev == value and name != "eof-reached":
-            return
         self._v[name] = value
         if name == "video-params" and self._displaySize(prev) != self._displaySize(value):
             self.videoSizeChanged.emit()
