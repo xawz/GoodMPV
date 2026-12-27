@@ -15,6 +15,7 @@ Row {
             color: m.containsMouse ? wb.hover : "transparent"
             Image { anchors.centerIn: parent; source: "icons/win_" + modelData + ".svg"; sourceSize: Qt.size(11, 11) }
             MouseArea {
+                objectName: modelData === "min" ? "windowMinimize" : modelData === "close" ? "windowClose" : "windowMaximize"
                 id: m; anchors.fill: parent; hoverEnabled: true
                 objectName: modelData === "close" ? (wb.objectName || "windowButtons") + "Close" : ""
                 onClicked: {

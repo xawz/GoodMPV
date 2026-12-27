@@ -889,7 +889,7 @@ ApplicationWindow {
                     active: win.openMenu === "simkl"; onClicked: win.toggleMenu("simkl") }
                 IconButton { id: binBtn; glyph: "bin"; tip: "Delete"; active: win.openMenu === "bin"; onClicked: win.toggleMenu("bin") }
                 IconButton { id: infoBtn; glyph: "info"; tip: "File info"; active: win.openMenu === "info"; onClicked: { infoPanel.rows = video.info().rows; win.toggleMenu("info") } }
-                IconButton { glyph: win.fullscreen ? "unfullscreen" : "fullscreen"; tip: "Fullscreen" + win.keyTip("kFull"); onClicked: win.toggleFullscreen() }
+                IconButton { objectName: "playbackFullscreen"; glyph: win.fullscreen ? "unfullscreen" : "fullscreen"; tip: "Fullscreen" + win.keyTip("kFull"); onClicked: win.toggleFullscreen() }
             }
         }
     }

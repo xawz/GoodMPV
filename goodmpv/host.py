@@ -91,6 +91,9 @@ _u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 _u.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
 _u.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 _u.IsZoomed.argtypes = (wintypes.HWND,)
+_u.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+_u.ShowWindow.restype = wintypes.BOOL
+SW_SHOWNOACTIVATE = 4
 _u.GetForegroundWindow.restype = wintypes.HWND
 _u.GetDesktopWindow.restype = wintypes.HWND
 _u.GetShellWindow.restype = wintypes.HWND
@@ -141,6 +144,16 @@ class _NCCALCSIZE_PARAMS(ctypes.Structure):
 class _MONITORINFO(ctypes.Structure):
     _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
 
+
+class _WINDOWPLACEMENT(ctypes.Structure):
+    _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+                ("ptMin", wintypes.POINT), ("ptMax", wintypes.POINT), ("rc", wintypes.RECT)]
+
+
+_u.GetWindowPlacement.argtypes = (wintypes.HWND, ctypes.POINTER(_WINDOWPLACEMENT))
+_u.GetWindowPlacement.restype = wintypes.BOOL
+_u.SetWindowPlacement.argtypes = (wintypes.HWND, ctypes.POINTER(_WINDOWPLACEMENT))
+_u.SetWindowPlacement.restype = wintypes.BOOL
 
 _u.MonitorFromWindow.restype = wintypes.HANDLE
 _u.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
@@ -314,6 +327,10 @@ class Host(QRasterWindow):
         self._fsMarkBusy = False
         self._fsSettleGeneration = 0
         self._fsSettlePending = False
+        self._fsTransition = False
+        self._fsWasMaximized = False
+        self._fsNormalRect = None
+        self._fsPlacement = None
         self._taskbarExecutable = None
         self._taskbarIdentityHwnd = 0
         self._taskbarIdentityBusy = False
@@ -567,12 +584,13 @@ class Host(QRasterWindow):
         if m == WM_NCCALCSIZE and msg.wParam:
             # Whole window is client area. Maximised windows hang their invisible frame off the
             # screen edges, so clip to the monitor's work area then.
-            # In fullscreen (ours: the window just covers the monitor) clip to the monitor itself.
+            # Fullscreen uses an unmaximized native window covering the monitor;
+            # a zoomed outer HWND still belongs to the maximized work area.
             if _u.IsZoomed(msg.hWnd):
                 p = _NCCALCSIZE_PARAMS.from_address(msg.lParam)
                 mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
                 _u.GetMonitorInfoW(_u.MonitorFromWindow(msg.hWnd, 2), ctypes.byref(mi))
-                p.rgrc[0] = mi.rcMonitor if self._fsOn else mi.rcWork
+                p.rgrc[0] = mi.rcWork
             return True, 0
         if m == WM_NCHITTEST:
             return True, self._hit(msg.lParam)
@@ -922,13 +940,15 @@ class Host(QRasterWindow):
     @Slot()
     def toggleMaximized(self):
         """The square button and double-click. From fullscreen it goes back to a normal window."""
+        if self._fsTransition:
+            return
         h = self._hwnd()
         mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
         _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
         if self._max() and not self._fs():
             target = self._normalRect(mi)                 # restoring: back to its normal size and spot
         elif self._fs():
-            target = self._normalRect(mi) if self._max() else self._fsRect
+            target = self._fsNormalRect if self._fsWasMaximized else self._fsRect
         else:
             w = mi.rcWork; target = (w.left, w.top, w.right, w.bottom)
         # Windows' own grow/shrink animation would play over the curtain: off for this one change
@@ -945,12 +965,28 @@ class Host(QRasterWindow):
         except Exception:
             pass
 
+    def _placement(self):
+        wp = _WINDOWPLACEMENT(); wp.length = ctypes.sizeof(wp)
+        return wp if _u.GetWindowPlacement(self._hwnd(), ctypes.byref(wp)) else None
+
+    @staticmethod
+    def _rectTuple(r):
+        return r.left, r.top, r.right, r.bottom
+
+    def _nativeRect(self):
+        rc = wintypes.RECT()
+        return self._rectTuple(rc) if _u.GetWindowRect(self._hwnd(), ctypes.byref(rc)) else None
+
+    def _nativeClientRect(self):
+        h = self._hwnd()
+        rc, pt = wintypes.RECT(), wintypes.POINT(0, 0)
+        if not _u.GetClientRect(h, ctypes.byref(rc)) or not _u.ClientToScreen(h, ctypes.byref(pt)):
+            return None
+        return pt.x + rc.left, pt.y + rc.top, pt.x + rc.right, pt.y + rc.bottom
+
     def _normalRect(self, mi):
-        class WP(ctypes.Structure):
-            _fields_ = [("length", ctypes.c_uint), ("flags", ctypes.c_uint), ("showCmd", ctypes.c_uint),
-                        ("ptMin", wintypes.POINT), ("ptMax", wintypes.POINT), ("rc", wintypes.RECT)]
-        wp = WP(); wp.length = ctypes.sizeof(WP)
-        if not _u.GetWindowPlacement(self._hwnd(), ctypes.byref(wp)):
+        wp = self._placement()
+        if wp is None:
             return None
         dx, dy = mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top   # workspace -> screen
         r = wp.rc
@@ -1071,6 +1107,12 @@ class Host(QRasterWindow):
 
     # ------------------------------------------------------------ for QML
     def _stateChanged(self):
+        if self._fsTransition:
+            # Restoring from native maximize and moving to/from the monitor
+            # produces intermediate Qt state signals. Keep the overlay in sync
+            # but do not publish/mark an unfinished fullscreen transition.
+            self._sync()
+            return
         st = "fullscreen" if self._fs() else ("minimised" if self._min() else ("maximised" if self._max() else "normal"))
         if st != getattr(self, "_lastLogged", None):
             self._lastLogged = st
@@ -1087,10 +1129,11 @@ class Host(QRasterWindow):
         if self._fsOn and not self._min():
             self._queueFullscreenZOrder()
 
-    # Fullscreen is done by hand: the window keeps its style and Windows state (normal or
-    # maximised) and is simply placed over the whole monitor, then put back. Qt's own fullscreen
-    # changes the frame style, which makes Windows animate it, and on the way back to a
-    # maximised window it passes through the small window for a moment.
+    # Fullscreen is done by hand on the same mpv host HWND. A native
+    # maximized window is forced to the work
+    # area by Windows even when its client claims monitor-sized geometry. Leave
+    # WS_MAXIMIZE before placing it over the whole monitor. The curtain covers
+    # the intermediate normal rect; preserve the original placement/state.
     _fsOn = False
     _fsRect = None
 
@@ -1103,10 +1146,12 @@ class Host(QRasterWindow):
 
     @Slot()
     def toggleFullscreen(self):
+        if self._fsTransition:
+            return
         h = self._hwnd()
         if self._fsOn:
             r = self._fsRect
-            if r is not None and _u.IsZoomed(h):          # back to maximised: the work area
+            if r is not None and self._fsWasMaximized:    # back to maximised: the work area
                 mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
                 _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
                 w = mi.rcWork; r = (w.left, w.top, w.right, w.bottom)
@@ -1121,34 +1166,99 @@ class Host(QRasterWindow):
             self._smooth(self._enterFs, (m.left, m.top, m.right, m.bottom))
 
     def _place(self, l, t, r, b):
-        _u.SetWindowPos(self._hwnd(), None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0020)  # FRAMECHANGED
+        return bool(_u.SetWindowPos(self._hwnd(), None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | 0x0020))  # FRAMECHANGED
+
+    def _restoreFsRect(self):
+        if not self._fsWasMaximized:
+            if self._fsRect is not None:
+                return self._place(*self._fsRect) and self._nativeRect() == self._fsRect
+            return False
+        # Maximizing directly from a monitor-sized normal window would leave
+        # fullscreen as its restore-down geometry. Reinstall the actual old
+        # normal rect first, then maximize on the native monitor as before.
+        if self._fsNormalRect is not None:
+            self._place(*self._fsNormalRect)
+        self.showMaximized()
+        # Preserve the exact native restore-placement (including workspace
+        # coordinates for taskbars at any edge). Qt's maximize call usually
+        # restores it already; correct only a genuine difference.
+        original = self._fsPlacement
+        current = self._placement()
+        if original is not None and (current is None or not _u.IsZoomed(self._hwnd()) or
+                                     self._rectTuple(current.rc) != self._rectTuple(original.rc)):
+            original.showCmd = 3                           # SW_SHOWMAXIMIZED
+            _u.SetWindowPlacement(self._hwnd(), ctypes.byref(original))
+        return bool(_u.IsZoomed(self._hwnd()) and self._max())
 
     def _enterFs(self):
-        if self._fsOn:
+        if self._fsOn or self._fsTransition:
             return
         h = self._hwnd()
-        rc = wintypes.RECT(); _u.GetWindowRect(h, ctypes.byref(rc))
-        self._fsRect = (rc.left, rc.top, rc.right, rc.bottom)
         mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
-        _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi))
-        m = mi.rcMonitor
+        previous = self._nativeRect()
+        if previous is None or not _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi)):
+            return
+        target = self._rectTuple(mi.rcMonitor)
+        self._fsRect = previous
+        self._fsWasMaximized = bool(self._max() or _u.IsZoomed(h))
+        self._fsPlacement = self._placement() if self._fsWasMaximized else None
+        self._fsNormalRect = self._normalRect(mi) if self._fsWasMaximized else None
+        self._fsTransition = True
         self._fsOn = True
-        # Give both normal and maximized outer windows the physical monitor
-        # rect. For a zoomed window NCCALCSIZE also sets its client to rcMonitor.
-        # The previous native window rect is still restored on exit.
-        self._place(m.left, m.top, m.right, m.bottom)
+        was_maximized = self._fsWasMaximized
+        if was_maximized:
+            self._noAnim(True)
+        try:
+            if self._fsWasMaximized:
+                # Unlike SW_RESTORE, this normalizes without foreground
+                # activation (e.g. auto-fullscreen while another monitor
+                # has focus). Qt observes the synchronous native state change.
+                _u.ShowWindow(h, SW_SHOWNOACTIVATE)
+                if _u.IsZoomed(h) or self._max():
+                    raise RuntimeError("native maximize was not restored")
+                # Read the real restored normal rectangle (screen pixels),
+                # instead of guessing its workspace/DPI conversion.
+                restored = self._nativeRect()
+                if restored is not None:
+                    self._fsNormalRect = restored
+            if not self._place(*target) or self._nativeRect() != target or self._nativeClientRect() != target:
+                raise RuntimeError("native fullscreen monitor bounds were not applied")
+        except Exception:
+            self._fsOn = False
+            try:
+                restored = self._restoreFsRect()
+            except Exception:
+                restored = False
+            self._fsWasMaximized = False
+            self._fsNormalRect = self._fsPlacement = None
+            _log("window", "Fullscreen entry could not cover the complete monitor; " +
+                 ("previous state restored." if restored else "could not verify previous window state."), "warn")
+        finally:
+            if was_maximized:
+                self._noAnim(False)
+            self._fsTransition = False
         self._stateChanged()
 
     def _leaveFs(self):
-        if not self._fsOn:
+        if not self._fsOn or self._fsTransition:
             return
+        self._fsTransition = True
         self._fsOn = False
         self._cancelFullscreenSettle()
         self._unwatchFullscreen()
         self._markFs(False)             # remove the explicit Shell marks before moving
-        r = self._fsRect
-        if r is not None:
-            self._place(*r)
+        was_maximized = self._fsWasMaximized
+        if was_maximized:
+            self._noAnim(True)
+        try:
+            if not self._restoreFsRect():
+                _log("window", "Fullscreen ended; previous window state could not be verified.", "warn")
+        finally:
+            if was_maximized:
+                self._noAnim(False)
+            self._fsWasMaximized = False
+            self._fsNormalRect = self._fsPlacement = None
+            self._fsTransition = False
         self._stateChanged()
 
     @staticmethod
@@ -1163,15 +1273,14 @@ class Host(QRasterWindow):
         h = self._myHwnd
         if self._fullscreenPriorityMode() != "active" or not self._ownNativeWindow(h):
             return {}
-        mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
-        if not _u.GetMonitorInfoW(_u.MonitorFromWindow(h, 2), ctypes.byref(mi)):
+        screen = self._fullscreenMonitorBounds()
+        if screen is None:
             return {}
-        m = mi.rcMonitor
+        _, bounds = screen
         def covers(hwnd):
             rc = wintypes.RECT()
             return (_u.IsWindowVisible(hwnd) and _u.GetWindowRect(hwnd, ctypes.byref(rc)) and
-                    abs(rc.left - m.left) <= 1 and abs(rc.top - m.top) <= 1 and
-                    abs(rc.right - m.right) <= 1 and abs(rc.bottom - m.bottom) <= 1)
+                    all(abs(a - b) <= 1 for a, b in zip(bounds, self._rectTuple(rc))))
         if _u.GetWindowLongPtrW(h, GWL_STYLE) & WS_CHILD or not covers(h):
             return {}
         targets = {h: "host"}
@@ -1268,16 +1377,19 @@ class Host(QRasterWindow):
         mon = _u.MonitorFromWindow(h, 2)
         mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
         rc = wintypes.RECT()
+        outer = wintypes.RECT()
         pt = wintypes.POINT(0, 0)
-        # Our WM_NCCALCSIZE explicitly gives a maximized fullscreen window
-        # the full-monitor CLIENT area. Its outer resize frame can retain
-        # the maximized work-area geometry; use the actual video/UI area.
-        if (not mon or not _u.GetMonitorInfoW(mon, ctypes.byref(mi)) or
+        # A client rectangle alone is not a coverage proof: Windows clips
+        # painting to a zoomed outer HWND, irrespective of custom NCCALCSIZE.
+        # Require the real unmaximized outer *and* client monitor rectangle.
+        if (_u.IsZoomed(h) or not mon or not _u.GetMonitorInfoW(mon, ctypes.byref(mi)) or
+                not _u.GetWindowRect(h, ctypes.byref(outer)) or
                 not _u.GetClientRect(h, ctypes.byref(rc)) or not _u.ClientToScreen(h, ctypes.byref(pt))):
             return None
         bounds = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
         rect = (pt.x + rc.left, pt.y + rc.top, pt.x + rc.right, pt.y + rc.bottom)
-        if any(abs(a - b) > 1 for a, b in zip(bounds, rect)):
+        if (any(abs(a - b) > 1 for a, b in zip(bounds, rect)) or
+                any(abs(a - b) > 1 for a, b in zip(bounds, self._rectTuple(outer)))):
             return None
         return mon, bounds
 
@@ -1334,7 +1446,7 @@ class Host(QRasterWindow):
                 max(r[2] for r in rects), max(r[3] for r in rects))
 
     def _fullscreenPriorityMode(self):
-        if (not self._fsOn or self._zClosing or not self.isVisible() or
+        if (not self._fsOn or self._fsTransition or self._zClosing or not self.isVisible() or
                 self._min() or not self._fullscreenHostVisible()):
             return ""
         # The actual foreground can always use the previous active fullscreen
@@ -1377,7 +1489,7 @@ class Host(QRasterWindow):
         return bool(self._fullscreenPriorityMode())
 
     def _watchFullscreen(self):
-        if not self._fsOn or self._zClosing or self._min() or not self.isVisible():
+        if not self._fsOn or self._fsTransition or self._zClosing or self._min() or not self.isVisible():
             return
         if self._fsWatchCb is None:
             self._fsWatchCb = _WinEventProc(self._onFullscreenWinEvent)
