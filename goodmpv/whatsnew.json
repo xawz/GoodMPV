@@ -1,4 +1,12 @@
 [
+ {"version": "1.2.14", "date": "2026-12-27", "items": [
+  "Fixed the Windows taskbar remaining on top when entering fullscreen directly from a maximized player; leaving fullscreen restores the previous window state.",
+  "Rescan & Rename recognizes explicit season/episode filenames with revision suffixes such as S02E1v2 and groups coherent episode sequences rather than treating each file as a movie.",
+  "Recently premiered, unwatched TV and anime episodes can appear in My List using verified provider evidence; Airing Next shows future episodes.",
+  "Anime detail pages show the exact MyAnimeList rating/link alongside other ratings when an exact identity is known.",
+  "The playback X can close GoodMPV or return to the Library. Remember your choice, or set it back to Ask each time in Settings > General.",
+  "Manual Mark watched outside playback offers explicit catch-up choices when older episodes are unwatched, without marking unknown or future episodes."
+ ]},
  {"version": "1.2.13", "date": "2026-12-27", "items": [
   "Fixed the configured debug console shortcut sometimes failing when GoodMPV was focused but a different Library control had keyboard focus. The shortcut remains within GoodMPV and respects typing, shortcut capture and modal dialogs."
  ]},
