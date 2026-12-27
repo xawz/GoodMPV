@@ -6,6 +6,8 @@ Row {
     property int btnW: 44
     property int btnH: 56
     property color hover: "#1AFFFFFF"
+    // By default only the app closes. Playback may supply its own X action.
+    property var closeAction: null
     Repeater {
         model: ["min", host.maximized ? "restore" : "max", "close"]
         Rectangle {
@@ -14,7 +16,14 @@ Row {
             Image { anchors.centerIn: parent; source: "icons/win_" + modelData + ".svg"; sourceSize: Qt.size(11, 11) }
             MouseArea {
                 id: m; anchors.fill: parent; hoverEnabled: true
-                onClicked: modelData === "min" ? host.minimize() : modelData === "close" ? host.closeWindow() : host.toggleMaximized()
+                objectName: modelData === "close" ? (wb.objectName || "windowButtons") + "Close" : ""
+                onClicked: {
+                    if (modelData === "min") host.minimize()
+                    else if (modelData === "close") {
+                        if (wb.closeAction) wb.closeAction()
+                        else host.closeWindow()
+                    } else host.toggleMaximized()
+                }
             }
         }
     }

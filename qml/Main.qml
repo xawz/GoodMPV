@@ -21,7 +21,7 @@ ApplicationWindow {
     // ---- settings (everything below follows them live)
     readonly property var st: settings
     readonly property var cfg: settings.values
-    readonly property bool noWindowDrag: zHeld || keyCapture   // pan or capture a shortcut, not a window drag
+    readonly property bool noWindowDrag: zHeld || keyCapture || playbackCloseDialog.opened   // pan or capture a shortcut, not a window drag
     readonly property color accent: cfg.accent || "#F59A23"
     readonly property color panel: "#1A1A20"
     readonly property color line: "#26262E"
@@ -69,7 +69,7 @@ ApplicationWindow {
 
     property bool uiShown: true
     // pointer hides with the controls while a video plays (not over the library, menus or while zooming)
-    readonly property bool pointerHidden: !uiShown && !video.idle && !hubShown && !zHeld && openMenu === "" && !settingsOpen && !wizardLoader.active && !consoleOpen
+    readonly property bool pointerHidden: !uiShown && !video.idle && !hubShown && !zHeld && openMenu === "" && !settingsOpen && !wizardLoader.active && !consoleOpen && !playbackCloseDialog.opened
     onPointerHiddenChanged: host.setCursorHidden(pointerHidden)
     // developer self-test hook (main.py, GOODMPV_SELFTEST)
     property string selftestCmd: ""
@@ -174,7 +174,7 @@ ApplicationWindow {
         return false
     }
     readonly property bool consoleKeyboardContext: !settingsOpen && !keyCapture &&
-        !wizardLoader.active && !updatePanel.visible && !renameDialog.visible &&
+        !wizardLoader.active && !updatePanel.visible && !renameDialog.visible && !playbackCloseDialog.opened &&
         !fileDialog.visible && openMenu === "" && (!hub.visible || !hub.keyboardPopupOpen)
     readonly property bool consoleShortcutAllowed: (win.active || host.active) && !consoleOpen &&
         consoleKeyboardContext && !textHasKeyboardFocus()
@@ -282,7 +282,10 @@ ApplicationWindow {
     // opening something new forgets the Forward history, like a web browser
     Connections { target: hub; function onDetailOpened() { if (!win.navigating) win.fwdStack = [] } }
     readonly property bool videoOn: !video.idle
-    onVideoOnChanged: if (videoOn && !navigating) fwdStack = []
+    onVideoOnChanged: {
+        if (videoOn && !navigating) fwdStack = []
+        if (!videoOn && playbackCloseDialog.opened) playbackCloseDialog.close()
+    }
 
     function playFrom(path, list) {
         var i = list.indexOf(path)
@@ -292,6 +295,24 @@ ApplicationWindow {
     }
     function saveProgress() { if (!video.idle && video.duration > 0) library.progress(video.path, video.position, video.duration) }
     function backToLibrary() { saveProgress(); library.saveHistory(); openMenu = ""; wantHub = true; video.stop() }
+    // Only the playback title-bar X asks. Library exit, the OS close event,
+    // updater shutdown, end-of-playlist and deliberate delete/close stay direct.
+    function requestPlaybackClose() {
+        if (video.idle) { host.closeWindow(); return }
+        if (playbackCloseDialog.opened) return
+        var action = cfg.playbackCloseAction
+        if (action === "Close GoodMPV") { host.closeWindow(); return }
+        if (action === "Back to Library") { backToLibrary(); return }
+        clickAction.stop(); surface.pendingClickAction = ""
+        openMenu = ""; poke()
+        playbackCloseDialog.ask()
+    }
+    function choosePlaybackClose(action, remember) {
+        if (video.idle || (action !== "Close GoodMPV" && action !== "Back to Library")) return
+        if (remember) st.setKeep("playbackCloseAction", action)
+        if (action === "Back to Library") backToLibrary()
+        else host.closeWindow()
+    }
     // mode: "next" = play the next file, "library" = back to the library, "close" = close GoodMPV
     function deleteCurrent(mode) {
         var p = video.path, t = video.title
@@ -324,7 +345,7 @@ ApplicationWindow {
     function toggleMaximized() { host.toggleMaximized() }
     function toggleMenu(name) { openMenu = openMenu === name ? "" : name; poke() }
 
-    Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle && !together.startPending) win.uiShown = false }
+    Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle && !together.startPending && !playbackCloseDialog.opened) win.uiShown = false }
     Timer { id: flashTimer; interval: 1100; onTriggered: flashBox.opacity = 0 }
 
     // playback progress under the GoodMPV button on the taskbar
@@ -441,7 +462,7 @@ ApplicationWindow {
             var a = pendingClickAction
             pendingClickAction = ""
             if (a !== "" && !video.idle && !win.settingsOpen && !win.zHeld &&
-                    win.openMenu === "" && win.keymap["MouseLeft"] === a) win.doAction(a)
+                    win.openMenu === "" && !playbackCloseDialog.opened && win.keymap["MouseLeft"] === a) win.doAction(a)
         }
         Timer {
             id: clickAction
@@ -483,11 +504,12 @@ ApplicationWindow {
     MouseArea {                                    // a button held on the video: scrolling belongs to it, also over the controls
         anchors.fill: parent; z: 100001
         acceptedButtons: Qt.NoButton
-        enabled: surface.pressed && !win.hubShown && !win.settingsOpen && win.openMenu === ""
+        enabled: surface.pressed && !win.hubShown && !win.settingsOpen && !playbackCloseDialog.opened && win.openMenu === ""
         onWheel: (w) => win.scrollVideo(w, surface.pressedButtons)
     }
 
     DropArea {
+        enabled: !playbackCloseDialog.opened
         anchors.fill: parent
         onDropped: (d) => { if (d.hasUrls) { video.openMany(d.urls); win.forceActiveFocus() } }
     }
@@ -608,7 +630,7 @@ ApplicationWindow {
                 Text { id: qText; anchors.centerIn: parent; color: "#D6D6D6"; font.pixelSize: 11; font.weight: Font.DemiBold
                     text: { var vs = video.videoSize, w = vs[0] || 0; return w >= 3200 ? "4K" : w >= 2400 ? "1440p" : w >= 1800 ? "1080p" : w >= 1200 ? "720p" : w > 0 ? vs[1] + "p" : "" } } }
         }
-        WinButtons { id: topBtns; anchors.right: parent.right; btnW: 40; btnH: 32; hover: "#24FFFFFF" }
+        WinButtons { id: topBtns; objectName: "playbackWindowButtons"; anchors.right: parent.right; btnW: 40; btnH: 32; hover: "#24FFFFFF"; closeAction: function() { win.requestPlaybackClose() } }
     }
 
     // ------------------------------------------------------------ flash / zoom pill
@@ -1643,7 +1665,7 @@ ApplicationWindow {
         anchors.fill: parent
         z: 100000
         acceptedButtons: Qt.BackButton | Qt.ForwardButton | Qt.MiddleButton
-        enabled: !win.keyCapture                      // Settings is waiting for a key: let it have the button
+        enabled: !win.keyCapture && !playbackCloseDialog.opened // A focused modal owns its input
         onPressed: (m) => {
             // The global middle-mouse shortcut must not steal the SubSource
             // badge's explicit open-title action. Only its visible hit area
@@ -1681,6 +1703,7 @@ ApplicationWindow {
         focus: true
         Component.onCompleted: forceActiveFocus()
         Keys.onPressed: (e) => {
+            if (playbackCloseDialog.opened) { if (e.key === Qt.Key_Escape) playbackCloseDialog.close(); e.accepted = true; return }
             var a = win.keymap[settings.keyName(e.key, e.modifiers)]
             if (!a) { e.accepted = false; return }
             if (a === "kConsole") {
@@ -1745,6 +1768,14 @@ ApplicationWindow {
         Connections { target: settingsLoader.item; function onClosed() { win.settingsOpen = false; keys.forceActiveFocus() }
                       function onZoomNote(m) { win.toast(m) }
                       function onRenameReviewRequested() { win.openRenameReview(null, false) } }
+    }
+
+    PlaybackCloseDialog {
+        id: playbackCloseDialog
+        parent: win.contentItem
+        accent: win.accent
+        onChosen: (action, remember) => win.choosePlaybackClose(action, remember)
+        onClosed: { if (!video.idle) win.poke(); keys.forceActiveFocus() }
     }
 
     RenameEpisodes {

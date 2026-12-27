@@ -111,6 +111,7 @@ def schema():
                 ["monitor", "monitor", "Open on monitor", "Which screen GoodMPV opens on. “Where it was closed” reopens on the monitor you last used it on.", "last"],
                 ["winSize", "select", "Window size", "How big the window is when the player opens a video.", "Remember last size", ["Remember last size", "Fit the video", "50% of screen", "75% of screen"]],
                 ["startFull", "toggle", "Start in fullscreen", "Every video opens straight into fullscreen.", False],
+                ["playbackCloseAction", "select", "Playback close button", "What the X in playback does. Choose Ask each time to show the choice again.", "Ask each time", ["Ask each time", "Close GoodMPV", "Back to Library"]],
             ]),
             _G("Screenshots", [
                 ["shotFmt", "seg", "Format", "PNG keeps full quality. JPG and WebP make much smaller files.", "PNG", ["PNG", "JPG", "WebP"]],
@@ -353,6 +354,8 @@ class Settings(QObject):
             with open(self.path, encoding="utf-8") as f:
                 saved = json.load(f)
             self._v.update({k: v for k, v in saved.items() if k in self._defaults})
+            if self._v["playbackCloseAction"] not in ("Ask each time", "Close GoodMPV", "Back to Library"):
+                self._v["playbackCloseAction"] = "Ask each time"
             if type(self._v["forceSubStyle"]) is not bool:
                 self._v["forceSubStyle"] = self._defaults["forceSubStyle"]
             for key in (*_A4K_CHOICES, "a4kShows"):
@@ -432,6 +435,8 @@ class Settings(QObject):
         if hasattr(value, "toVariant"):
             value = value.toVariant()
         value = _a4k_value(key, value)
+        if key == "playbackCloseAction" and (not isinstance(value, str) or value not in ("Ask each time", "Close GoodMPV", "Back to Library")):
+            value = "Ask each time"
         if self._snapshot is not None:
             self._snapshot[key] = value
             self.set(key, value)
@@ -519,6 +524,8 @@ class Settings(QObject):
         if hasattr(value, "toVariant"):
             value = value.toVariant()
         value = _a4k_value(key, value)
+        if key == "playbackCloseAction" and (not isinstance(value, str) or value not in ("Ask each time", "Close GoodMPV", "Back to Library")):
+            value = "Ask each time"
         if isinstance(value, float) and value.is_integer() and isinstance(self._defaults.get(key), int):
             value = int(value)
         if self._v.get(key) == value:
