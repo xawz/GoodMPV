@@ -19,7 +19,7 @@ import unicodedata
 
 from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
-from . import malpages
+from . import malpages, premiere_shelf
 from .console import log as _log
 from .anilist import NotAsked, Offline, key as _akey, season_in
 from .simkl import SimklError, _request
@@ -343,6 +343,14 @@ class ShowInfo(QObject):
         self._meta = self._loadMeta()   # simkl id -> {rank, rating, status, released, at} for list badges/sorting
         self._metaBusy = False
         self._calAt = 0
+        self._premiere_cache_checked = set()
+        self._premiere_needs = []
+        self._premiere_fetch_at = {}
+        # Re-evaluate at the next tracked airing instant, not on each frame.
+        # The existing three-hour calendar refresh handles farther-out dates.
+        self._premiereTimer = QTimer(self)
+        self._premiereTimer.setSingleShot(True)
+        self._premiereTimer.timeout.connect(self._premiereTick)
         self._rev = 0
         self._rating_links = frozenset()
         self._rating_sources = None
@@ -1382,6 +1390,8 @@ class ShowInfo(QObject):
         if local_only or time.time() - self._calAt < 2 * 3600:
             self._makeUpcoming()
             self._makeLists()
+            if not local_only:
+                self._requestPremiereDetails()
             return
         self._calAt = time.time()
 
@@ -1424,8 +1434,73 @@ class ShowInfo(QObject):
                 return
             self._calSk, self._calMovies = res
             self._joinCal()
+            self._requestPremiereDetails()
             self._bump()
         self._bg(work, done)
+
+    def _premiereDoc(self, sid, item, rows, now):
+        """One local cache read for plausible premieres; no API I/O here."""
+        if sid <= 0:
+            return None
+        kind = premiere_shelf.entry_kind(item)
+        doc = getattr(self, "_mem", {}).get(sid)
+        checked = self.__dict__.setdefault("_premiere_cache_checked", set())
+        # An already-known detail is useful even for an older tracking entry.
+        # Only inspect a disk cache for genuinely plausible/due releases.
+        due = any(when <= now and now - when <= premiere_shelf.DUE for when, _, _ in rows)
+        planned = item.get("status") == "plantowatch" and premiere_shelf.plausible(item, now)
+        if doc is None and (planned or due) and sid not in checked and hasattr(self, "_dir"):
+            checked.add(sid)
+            doc = self._load(sid)
+        return _verified_selected_doc(doc, sid, kind, premiere_shelf.integer(item.get("year")))
+
+    def _requestPremiereDetails(self):
+        """Ordinary read-only exact detail fetch, bounded across list refreshes.
+        It cannot chain from a fetch completion or pull/mutate account state.
+        """
+        if not self._skOn() or not hasattr(self, "_busy"):
+            return
+        t = time.time()
+        budget = {sid: at for sid, at in self.__dict__.get("_premiere_fetch_at", {}).items()
+                  if 0 <= t - at < STALE}
+        self._premiere_fetch_at = budget
+        # At most three additional exact detail fetches (six small API GETs)
+        # across six hours, using the existing background fetch/cache pathway.
+        for sid, kind, year in getattr(self, "_premiere_needs", ()):
+            if len(budget) >= 3 or len(self._busy) >= 3:
+                break
+            if sid <= 0 or sid in budget or sid in self._busy:
+                continue
+            budget[sid] = t
+            self._fetch(sid, kind, strict=True, year=year)
+        # Generic counts only; do not log account titles or private IDs.
+        # Normal list/detail failures keep the existing cache intact.
+
+    def _schedulePremiere(self, now, follow, calendar):
+        timer = getattr(self, "_premiereTimer", None)
+        if timer is None:
+            return
+        dates = [when for sid, rows in calendar.items() if sid in follow
+                 for when, _, _ in rows if when > now]
+        if not dates:
+            timer.stop()
+            return
+        secs = (min(dates) - now).total_seconds()
+        if secs > 3 * 3600:
+            timer.stop()
+        else:
+            timer.start(max(1000, int(secs * 1000) + 1000))
+
+    def _premiereTick(self):
+        if not self._on():
+            return
+        # MAL's projected episode counts also depend on the current time.
+        if self._malOn():
+            self._fillMal()
+            self._wantAir()
+        self._makeLists()
+        self._requestPremiereDetails()
+        self._bump()
 
     def _makeUpcoming(self):
         raw = getattr(self, "_calRaw", [])
@@ -1664,6 +1739,16 @@ class ShowInfo(QObject):
         rt = ((x.get("ratings") or {}).get("simkl") or {}).get("rating")
         self._meta[sid] = {"rank": x.get("rank") or 0, "rating": rt or 0, "status": (x.get("status") or "").lower(),
                            "released": x.get("released") or x.get("first_aired") or "", "at": time.time()}
+        # New metadata records carry the exact provider identity for the first
+        # airing. Old rank/release caches without provenance are not evidence.
+        account = self._remote.get(sid) or {}
+        kind = premiere_shelf.entry_kind(account)
+        year = premiere_shelf.integer(account.get("year"))
+        d = _verified_selected_doc({"kind": kind, "show": x, "eps": []}, sid, kind, year) if kind else None
+        released = x.get("first_aired") or x.get("released")
+        if (sid > 0 and premiere_shelf.exact_entry(sid, account) and d and
+                premiere_shelf.timestamp(released) is not None):
+            self._meta[sid].update(premiereAt=released, premiereIdentity=[sid, kind, year])
 
     def _wantMeta(self):
         """Fetch details (rank, rating, ended or airing) for titles on your plan-to-watch list, a few at a time."""
@@ -1733,6 +1818,8 @@ class ShowInfo(QObject):
 
     def _nextCode(self, sid, it):
         """Exact episode code behind My List's next-to-watch caption."""
+        if "_premiere_next" in it:
+            return str(it["_premiere_next"] or "")
         if it.get("next"):
             return str(it["next"])
         seen = {tuple(w) for w in it.get("watched") or []}
@@ -2003,6 +2090,10 @@ class ShowInfo(QObject):
         holds = self._holdRows()
         if not self._on():
             self._lists = {"hold": holds}
+            self._premiere_needs = []
+            timer = getattr(self, "_premiereTimer", None)
+            if timer is not None:
+                timer.stop()
             return
         now = dt.datetime.now().astimezone()
         held_keys = self._holdOverlayKeys()
@@ -2021,15 +2112,35 @@ class ShowInfo(QObject):
             cap = str(it.get("year") or "") if k == "movies" else _short(it.get("last") or "", k == "anime")
             recent.append(self._card(sid, it, k, cap=cap, cnt=self._unwatched(it) if k != "movies" else 0))
 
-        # my list: shows you're watching, newest episodes first
-        latest = {}
-        for x in getattr(self, "_calRaw", []):
-            sid = (x.get("ids") or {}).get("simkl_id")
-            w = _when(x.get("date"))
-            if sid in self._remote and w and w <= now and (now - w).days < 14:
-                latest[sid] = max(latest.get(sid, 0), w.timestamp())
-        watching = [(sid, it) for sid, it in remote.items() if it.get("status") == "watching" and self._unwatched(it) > 0]
-        watching.sort(key=lambda x: (self._unwatched(x[1]) == 0, -latest.get(x[0], 0), -_ts(x[1].get("lastAt"))))
+        # My List includes tracked, now-aired premieres before the first watch.
+        # Keep this a display projection; never promote the account's status.
+        calendar = premiere_shelf.calendar_index(getattr(self, "_calRaw", []), remote)
+        latest, watching, needs = {}, [], []
+        for sid, it in remote.items():
+            if it.get("status") not in ("watching", "plantowatch"):
+                continue
+            if not premiere_shelf.eligible_status(it):
+                # Preserve pre-existing watching anime-film behavior; films
+                # are not a new episodic premiere candidate.
+                if it.get("status") == "watching" and self._unwatched(it) > 0:
+                    watching.append((sid, it))
+                continue
+            rows = calendar.get(sid, ())
+            kind = premiere_shelf.entry_kind(it)
+            year = premiere_shelf.integer(it.get("year"))
+            doc = self._premiereDoc(sid, it, rows, now)
+            meta = premiere_shelf.verified_meta_date(self._meta.get(sid), sid, kind, year)
+            watched_of = getattr(self._mal, "watchedOf", None)
+            mal_seen = watched_of(-sid) if sid < 0 and self._malOn() and callable(watched_of) else ()
+            entry, at, need = premiere_shelf.project(sid, it, rows, doc, meta, now, mal_seen)
+            if entry is not None:
+                watching.append((sid, entry))
+                latest[sid] = at
+            if need and sid > 0:
+                due = any(when <= now and now - when <= premiere_shelf.DUE for when, _, _ in rows)
+                needs.append((not due, sid, kind, year))
+        self._premiere_needs = [(sid, kind, year) for _, sid, kind, year in sorted(needs)]
+        watching.sort(key=lambda x: (-latest.get(x[0], 0), -_ts(x[1].get("lastAt"))))
         # Index just the already parsed show groups (never touch video files here).
         groups = {}
         for kind in ("tv", "anime"):
@@ -2041,17 +2152,23 @@ class ShowInfo(QObject):
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         follow = {sid: it for sid, it in remote.items() if it.get("status") in ("watching", "plantowatch")}
         best = {}
-        for x in getattr(self, "_calRaw", []):
-            sid = (x.get("ids") or {}).get("simkl_id")
-            w = _when(x.get("date"))
-            if sid in follow and w and w >= today and (sid not in best or w < best[sid][0]):
-                best[sid] = (w, x)
+        for sid, rows in calendar.items():
+            if sid not in follow:
+                continue
+            for w, pair, x in rows:
+                # An earlier episode aired today must not block the next
+                # actual future episode. Compare absolute time, not midnight.
+                if w > now and (sid not in best or w < best[sid][0]):
+                    best[sid] = (w.astimezone(), pair, x)
+        self._schedulePremiere(now, follow, calendar)
         air = []
-        for sid, (w, x) in best.items():
-            ep = x.get("episode") or {}
-            air.append((w, sid, follow[sid], ep.get("season"), ep.get("episode"), x.get("poster")))
+        for sid, (w, pair, x) in best.items():
+            se, ep = pair
+            # Preserve the existing entry-relative anime caption.
+            se = se if (x.get("episode") or {}).get("season") is not None else None
+            air.append((w, sid, follow[sid], se, ep, x.get("poster")))
         for r in getattr(self, "_ret", []):
-            if r["sid"] not in best and r["sid"] in follow:
+            if r["sid"] not in best and r["sid"] in follow and r["w"] > now:
                 d = self._mem.get(r["sid"]) or {}
                 e = next((e for e in d.get("eps") or [] if not e.get("aired") and _when(e.get("date")) == r["w"]), {})
                 air.append((r["w"], r["sid"], follow[r["sid"]], e.get("season"), e.get("episode"), None))
