@@ -812,6 +812,10 @@ class Mal(QObject):
             row = self.entries.get(i) or {}
             if row.get("total") and n > row["total"]:
                 return 0
+        # MAL stores one count per entry. Advance once to the highest
+        # chosen episode, then clear only the selected lower local holes.
+        # The existing step() preserves unselected gaps without extra PUTs.
+        targets.sort(key=lambda target: (target[0], -target[1]))
         stamp = time.time()
         jobs = [{"op": "watched", "at": stamp, "mal": i, "ep": n, "title": self.nameOf(i), "manual": True}
                 for i, n in targets]

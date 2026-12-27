@@ -126,6 +126,32 @@ class TestManualWatch(unittest.TestCase):
         self.o._mal.jobs.clear();self.o.docs["-41"]["eps"][2]["airKnown"]=False
         r=self.m.request("",-41,"anime","",2,2)
         self.assertFalse(self.m.apply(r["token"],"only"));self.assertEqual(self.o._mal.jobs,[])
+    def test_real_mal_batch_advances_each_entry_once_and_preserves_holes(self):
+        from goodmpv.mal import Mal,step
+        from types import SimpleNamespace
+        entries={41:{"count":1,"total":10,"status":"watching","again":False},
+                 42:{"count":0,"total":3,"status":"watching","again":False}}
+        holes={41:set(),42:set()};puts=[];saves=[];flushed=[]
+        fake=SimpleNamespace(entries=entries,_queue=[],_holdActionBusy=False,
+            _active=lambda:True,_signedIn=lambda:True,
+            watchedOf=lambda i:set(range(1,entries[i]["count"]+1))-holes[i],
+            nameOf=lambda i:"Fixture",_write=lambda k,v:saves.append((k,list(v))),
+            _overlay=lambda:None,changed=SimpleNamespace(emit=lambda:None))
+        def flush():
+            flushed.append(True)
+            for job in fake._queue:
+                i,n=job["mal"],job["ep"]
+                entries[i],holes[i],send=step(entries[i],holes[i],"watched",n)
+                if send:puts.append((i,send["num_watched_episodes"]))
+        fake.flush=flush
+        self.assertEqual(Mal.sendManualEpisodes(fake,[(41,3),(41,5),(42,1),(42,2),(42,3)]),5)
+        self.assertEqual(puts,[(41,5),(42,3)])
+        self.assertEqual(holes,{41:{2,4},42:set()})
+        self.assertEqual(fake.watchedOf(41),{1,3,5})
+        self.assertEqual(len(saves),1);self.assertEqual(len(flushed),1)
+        self.assertEqual(Mal.sendManualEpisodes(fake,[(41,3),(41,6)]),0)
+        self.assertEqual(len(saves),1)
+
     def test_response_and_release_flags_strict(self):
         self.assertFalse(confirmed_simkl({"added":{"episodes":2},"not_found":{"shows":[{}]}},2))
         self.assertFalse(confirmed_simkl({"added":{"episodes":True}},1))
