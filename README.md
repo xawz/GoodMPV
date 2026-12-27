@@ -13,6 +13,18 @@ GoodMPV checks for updates and can install them in place. To check manually, go 
 
 Your settings, accounts and history stay in the `data` folder next to GoodMPV.exe. Keep that folder when updating or moving your installation; share the original download, not your personal app folder.
 
+## What's new in 1.2.13
+
+- **Rescan & Rename:** Open Settings > Library to identify individual videos or numbered episode groups using exact Simkl results. Preview every proposed filename and matched subtitle file before confirming. New Library setups offer to review clearly unidentified files after the first successful scan. Supported local NTFS renames keep episode numbers and extensions, preserve watch history and playback positions, and offer Undo for the most recent rename in the current session.
+- **Ignore and restore:** Exclude individual non-catalog videos without deleting or moving them. Restore ignored files in Settings; replacing an ignored file does not automatically ignore the replacement.
+- **On hold:** Put TV shows and anime On hold or Resume them from their detail pages. Find held titles below Plan to watch. Supported account status changes require provider confirmation; unlisted/unmatched titles or unsupported native statuses can use a clearly labeled local-only hold. Movies are unchanged.
+- **Exact title matching:** Corrected same-name movie, TV and anime matches so the selected Simkl identity determines category, year, details and artwork across rescans and restarts.
+- **Subtitles:** Turn off Forced subtitle font in the subtitle menu to retain author styling when the text subtitle format supplies it.
+- **Watch Together:** Retries after connection timeouts, with cancellation available. A filename info button shows the original shared filename when available.
+- **Windows fixes:** Recovered the normal cursor after window resizing and fixed intermittent configured console shortcuts when the app is focused, while respecting text fields and shortcut capture.
+
+See the [1.2.13 release notes](../../releases/tag/v1.2.13) for the cumulative update since 1.2.5.
+
 ## What's new in 1.2.1
 
 - **Anime4K:** Upscaling presets for anime, automatic quality fallback, configurable shortcuts and remembered preferences for each show. Find the controls in Settings > Video.

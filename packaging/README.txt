@@ -13,6 +13,8 @@ Anime4K upscaling controls are in Settings > Video; upscaling and preset modes
 can also be chosen with configurable shortcuts. The subtitle menu shows your preferred
 language, English and active/external tracks first, with other languages
 expandable. Supported RAR and 7z subtitle downloads can be opened.
+Turn off Forced subtitle font in the subtitle menu to use the translator's
+original styling on text tracks that provide their own style.
 
 Library search defaults to All: local matches first, followed by the Simkl
 online catalog of TV shows, movies and anime. Choose Library for local-only
@@ -21,21 +23,31 @@ Signing in is not required for catalog browsing, but it is for account actions.
 The Library checks your folder on startup and keeps account lists current with
 rate-limited background checks. Unavailable drives retain the cached Library.
 
-Rescan & Rename (Library) can identify episodes named 1, 01, (1), (01), 0 (1),
-S01 (1), S01E01, A (1), A01, E01, Ep 01, Episode 1 and similar supported numbered names.
-Obvious consistent sequences wait for identification instead of getting wrong
-movie artwork. Numeric or letter-number movie titles remain supported; confirm
-that manually selected numbered videos really are episodes before clicking
-Rename. Letter-only names with no number require explicit episode assignment
-first; GoodMPV never guesses an order from the alphabet. Choose the exact folder, enter the show
-title and season, review each original/new filename and confirm. The episode
-number and original extension stay unchanged; matching subtitle files keep their
-language suffixes. Already named or unrelated files are not renamed. Conflicts
-and changed files stop the operation rather than overwriting anything. Safe
-batch rename supports local Windows NTFS media and profile folders, one season
-folder at a time; network shares and linked folders are not supported.
-Undo last rename is available for the last successful rename in the current
-session, provided files and original names are still safe to restore.
+In Settings > Library, open Rescan & Rename to review unidentified videos or
+browse a local folder. Numbered episode groups appear first; individual videos
+can also be selected. Search Simkl and choose the exact TV show, anime or movie.
+For an episode, confirm the season and episode number; a reliable existing
+number is retained, and letter-only names need an explicit episode assignment.
+No order is guessed from letters. New Library setups offer a one-time review
+of clearly unidentified videos after the first successful scan; other files
+can be selected manually in Settings.
+
+Preview all proposed names and their matched subtitle sidecars, then confirm
+before anything is renamed. Original extensions and matching subtitle suffixes
+are kept. Watch history and saved playback positions follow renamed videos.
+Conflicts and changed files stop the operation instead of overwriting anything.
+Safe rename is supported for ordinary files in configured local Windows NTFS
+folders, with bounded batches. Network shares and linked folders are not
+supported. Undo last rename restores the last successful rename in the current
+session when the files and original names are still safe to restore.
+Ignore an individual non-catalog video to exclude it without moving or deleting
+the file. Restore it in Settings. A replacement file is not ignored automatically.
+
+TV shows and anime can be put On hold and resumed from their detail pages.
+On hold appears below Plan to watch. Supported Simkl and MyAnimeList list
+status changes require provider confirmation. Unlisted/unmatched titles or
+unsupported native statuses can use a clearly labeled local-only hold. Movies
+remain unchanged; existing watch progress and local files are retained.
 
 If an interruption reports a recovery transaction ID, or leaves a
 .goodmpv-rename-*.tmp file, stop applications/downloads touching that folder.
@@ -65,6 +77,9 @@ Information courtesy of IMDb (https://www.imdb.com). Used with permission.
 Watch together coordinates playback starts with compatible GoodMPV clients on
 the same confirmed media. Older or mixed clients use standard Syncplay behavior.
 Network and buffering differences may still affect synchronization.
+Watch Together retries after a connection timeout; Leave/Cancel stops retrying.
+The info button next to a video title shows its original filename when available
+and shared; private or unavailable filenames are not exposed.
 
 Windows may say "Windows protected your PC" because the app isn't signed:
 press "More info", then "Run anyway".
