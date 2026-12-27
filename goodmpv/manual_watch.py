@@ -70,6 +70,7 @@ def known_aired(raw, *, mal=False, entry=None, now=None):
     """A contradictory future date wins over a flag. MAL's old synthesized
     rows without reliable airing evidence must not authorize a bulk write."""
     from .showinfo import _when
+    from .premiere_shelf import placeholder_title
     now = now or dt.datetime.now().astimezone()
     date = raw.get("date")
     if date and not isinstance(date, str):
@@ -78,11 +79,14 @@ def known_aired(raw, *, mal=False, entry=None, now=None):
     if date and when is None:
         return False
     if when is not None:
-        return when <= now
+        return when <= now and (mal or raw.get("aired") is not False)
     if raw.get("aired") is not True:
         return False
     if not mal:
-        return True
+        # The provider can flag a future, undated TBA episode as aired.
+        # Keep legitimate historical no-date rows, but never send this
+        # known placeholder in an explicit/bulk watch-history request.
+        return not placeholder_title(raw)
     if raw.get("airKnown") is True:
         return True
     if not entry or entry.get("air") != "finished_airing":
@@ -228,7 +232,7 @@ class ManualWatch:
             raise ValueError("This episode is no longer in the selected library group.")
         if not season or not episode:
             raise ValueError("Only regular episodes can be marked here.")
-        rows, future, duplicates = {}, set(), set()
+        rows, future, duplicates, placeholders = {}, set(), set(), set()
         if sid < 0:
             md = self._mal_doc(item, anchor, sid)
             if md:
@@ -269,6 +273,9 @@ class ManualWatch:
                         duplicates.add(k)
                         continue
                     if not known_aired(raw):
+                        from .premiere_shelf import placeholder_title
+                        if not raw.get("date") and placeholder_title(raw):
+                            placeholders.add(k)
                         future.add(k)
                         continue
                     rows[k] = Episode(sn, en, "simkl", sid, sk, en, (), (sk, en) in seen)
@@ -290,7 +297,17 @@ class ManualWatch:
         for f in files:
             p = f["path"]
             k = number(f["season"]), number(f["episode"])
-            if k in future or k in duplicates:
+            if k in duplicates:
+                continue
+            if k in future:
+                # The remote placeholder is not an aired episode. An actual
+                # indexed local file is still an explicit local-watch target,
+                # never a reason to write the unverified remote history.
+                if k in placeholders and local_counts[k] == 1:
+                    rows[k] = Episode(k[0],k[1],paths=(p,),watched=self.lib.isWatched(p))
+                elif k in placeholders and p == path and not self.lib.isWatched(p):
+                    only = Episode(k[0],k[1],paths=(p,))
+                    return [only],only
                 continue
             row = rows.get(k)
             matched = False

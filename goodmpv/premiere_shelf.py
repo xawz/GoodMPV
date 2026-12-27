@@ -42,6 +42,31 @@ def timestamp(value):
         return None
 
 
+def placeholder_title(row):
+    """An explicit provider placeholder, not merely an empty episode title."""
+    value = row.get("title") if isinstance(row, dict) else None
+    if not isinstance(value, str):
+        return False
+    clean = " ".join(re.sub(r"[^a-z0-9]+", " ", value.casefold()).split())
+    return clean in {"tba", "tbd", "tbc", "t b a", "t b d", "t b c",
+                     "to be announced", "to be determined", "to be confirmed",
+                     "coming soon", "unknown", "not announced", "date not announced"}
+
+
+def episode_released(row, now, scheduled=()):
+    """New remote availability needs a passed exact release timestamp and
+    the provider explicitly affirming it aired. An undated aired:TBA row
+    (or an old generated MAL guess) is not positive release evidence.
+    """
+    if not isinstance(row, dict) or row.get("aired") is not True or row.get("airKnown") is False:
+        return False
+    dates = [d for d in scheduled if isinstance(d, dt.datetime) and d.tzinfo is not None]
+    own = timestamp(row.get("date"))
+    if own is not None:
+        dates.append(own)
+    return bool(dates) and all(d <= now for d in dates)
+
+
 def _added(value):
     # A date-only watch-list addition says only that it was added on that day.
     # Use the end of that UTC day to avoid deeming it pre-release too early.
@@ -148,6 +173,17 @@ def provider_count(item):
     return max(0, integer(item.get("total")) - integer(item.get("notAired")) - integer(item.get("count")))
 
 
+def explicit_available(item):
+    """None for absent/invalid account availability fields. Do not infer all
+    episodes aired from a total or a missing notAired field."""
+    if item.get("availabilityKnown") is False:
+        return None
+    total, not_aired, count = (integer(item.get(k), -1) for k in ("total", "notAired", "count"))
+    if min(total, not_aired, count) < 0 or not_aired > total or count > total:
+        return None
+    return max(0, total-not_aired-count)
+
+
 def plausible(item, now):
     """Limit additional cache/detail work to plausible tracked premieres."""
     year = integer(item.get("year"))
@@ -168,103 +204,163 @@ def verified_meta_date(meta, sid, kind, year):
     return timestamp(meta.get("premiereAt"))
 
 
-def project(sid, item, rows, doc, precise_meta, now, mal_seen=()):
-    """Return (display-only account row or None, latest timestamp, needs exact
-    confirmation). 'doc' must already be identity/type/year verified by caller.
-    Existing watching rows retain their trusted provider count.
+def project(sid, item, rows, doc, precise_meta, now, mal_seen=(), local_pairs=()):
+    """Display-only account projection with explicit release proof.
+
+    Simkl's next_to_watch null means caught up; total/notAired arithmetic
+    alone may be stale. Exact aired dated rows can establish real missing
+    episodes, while a positive account count plus an uncontradicted exact
+    next marker preserves backlog when detail has not been fetched.
     """
-    if not eligible_status(item):
+    if not eligible_status(item) or not exact_entry(sid, item):
         return None, 0, False
     kind = entry_kind(item)
     planned = item.get("status") == "plantowatch"
-    # Do not invent a new path/source identity for malformed account records.
-    if not exact_entry(sid, item):
-        return (None if planned or provider_count(item) == 0 else item), 0, False
     now = now.astimezone()
     watched = watched_pairs(item, mal_seen)
     count = max(integer(item.get("count")), len(watched))
     total = integer(item.get("total"))
-    account_aired = max(0, total - integer(item.get("notAired")))
     provider_unwatched = provider_count(item)
-    account_unwatched = max(0, account_aired - count)
-    # Exact provider-reported dates, newest actual release, and explicit aired
-    # episode evidence. Never count a future date even if 'aired' is stale true.
-    dates = {}
-    confirmed = set()
-    detailed_pairs = set()
+    explicit = explicit_available(item)
+    account_aired = max(0, total - integer(item.get("notAired"))) if explicit is not None else 0
+    account_unwatched = max(0, account_aired-count)
+    picked = next_key(item.get("next"), kind)
+    # MAL intentionally omits next for one-episode non-film entries even
+    # when its finished/known-aired accounting proves that sole episode.
+    if sid < 0 and picked is None and total == 1 and explicit == 1 and not watched:
+        picked = (1, 1)
+
+    dates, detail = {}, {}
     for when, ep, _ in rows or ():
         dates.setdefault(ep, set()).add(when)
     for e in (doc or {}).get("eps") or ():
         ep = episode_key(e, kind)
         if ep is None:
             continue
-        detailed_pairs.add(ep)
-        raw_date = e.get("date")
-        when = timestamp(raw_date)
+        detail.setdefault(ep, []).append(e)
+        when = timestamp(e.get("date"))
         if when is not None:
             dates.setdefault(ep, set()).add(when)
-        if e.get("aired") is True and ((when is None and not raw_date) or (when is not None and when <= now)):
-            confirmed.add(ep)
     if precise_meta is not None:
         dates.setdefault((1, 1), set()).add(precise_meta)
-    # Conflicting future scheduling overrides any cached affirmative flag.
+
+    # New optional exact next_watch_info comes from the same account
+    # endpoint. A present null/invalid date is explicitly unannounced,
+    # not permission to infer an aired episode from counts.
+    next_info_blocked = False
+    next_info_undated = False
+    if sid > 0 and "nextInfo" in item:
+        info = item.get("nextInfo")
+        key = episode_key(info, kind)
+        when = timestamp(info.get("date")) if isinstance(info, dict) else None
+        if picked is None or key != picked or when is None:
+            next_info_blocked = True
+            next_info_undated = (picked is not None and key == picked and isinstance(info, dict)
+                                 and "date" in info and info["date"] is None)
+        else:
+            dates.setdefault(picked, set()).add(when)
+
     future = {ep for ep, times in dates.items() if any(t > now for t in times)}
-    confirmed.difference_update(future)
-    # A complete exact episode document can disprove stale available counts.
-    # Never subtract a partial calendar's future episodes from a different
-    # total, which might omit older seasons.
-    if total and len(detailed_pairs) == total:
-        account_aired = min(account_aired, total - len(future & detailed_pairs))
-        account_unwatched = max(0, account_aired - count)
-    first_dates = dates.get((1, 1), ())
+    confirmed = {ep for ep, candidates in detail.items()
+                 if ep not in future and all(episode_released(e, now, dates.get(ep, ())) for e in candidates)}
+    # A normal old episode can have missing/legacy air dates despite a valid
+    # account next-to-watch. That uncertainty must never raise the account's
+    # available count, but is not the same as a known TBA, negative flag, or
+    # date that is explicitly still in the future.
+    hard = set(future)
+    for ep, candidates in detail.items():
+        passed = bool(dates.get(ep)) and ep not in future
+        if any(e.get("aired") is False or e.get("airKnown") is False or
+               placeholder_title(e) and not passed for e in candidates):
+            hard.add(ep)
+    confirmed.difference_update(hard)
+    # An independently existing, exactly assigned local file can keep the
+    # account's already-claimed next episode playable despite a missing
+    # date. It may never create extra remote availability, bypass a known
+    # future schedule, or override a provider next_info contradiction.
+    if (picked is not None and account_unwatched > 0 and not next_info_blocked and
+            picked in local_pairs and picked not in future):
+        # Local proof may preserve an unannounced account-claimed episode,
+        # but not one explicitly marked unaired/unknown or still in future.
+        if not any(e.get("aired") is False or e.get("airKnown") is False
+                   for e in detail.get(picked, ())):
+            confirmed.add(picked)
+            hard.discard(picked)
+    blocked = set(hard)
+    if next_info_blocked and picked is not None:
+        blocked.add(picked)
+        # Explicit next info cannot make a separately confirmed dated row
+        # unavailable merely because that optional account field is stale.
+        # For that row, choose actual dated evidence instead of its bad marker.
+    usable_next = picked is not None and picked not in watched and picked not in blocked
+    detailed_pairs = set(detail)
+    unknown_seen = max(0, count - len(watched))
+    missing = confirmed - watched
+    lower = max(0, len(missing) - unknown_seen)
+
+    # Only an actual exact next marker plus explicit provider availability
+    # may contribute unknown backlog. Legacy fixtures/caches with genuinely
+    # absent next field keep a count-only card, never an invented episode.
+    legacy_no_marker = ("next" not in item and item.get("nextKnown") is not True and
+                        "nextInfo" not in item and not detailed_pairs and not dates)
+    # A newly requested optional next-info field may say date=null for
+    # genuine old catalog episodes with missing historical dates. A
+    # positively named legacy aired row plus the same exact account next
+    # and explicit count can preserve count-only backlog, not an episode
+    # target. Never apply this to a new premiere, TBA, mismatched/invalid
+    # next info, or an explicitly future/unaired episode.
+    added = _added(item.get("added"))
+    history_known = integer(item.get("year")) in range(1,now.year) or (
+        count > 0 and added is not None and now-added > RECENT)
+    historical_null = (not planned and history_known and next_info_undated and
+                       picked in detail and picked not in hard and
+                       all(e.get("aired") is True and e.get("airKnown") is not False and
+                           isinstance(e.get("title"), str) and e["title"].strip() and
+                           not placeholder_title(e) for e in detail[picked]))
+    account_bound = account_unwatched if usable_next or legacy_no_marker or historical_null else 0
+    if detailed_pairs and account_bound:
+        # Known future/placeholder/explicitly unaired rows limit what
+        # aggregate count can contribute. Omitted and normal legacy
+        # undated rows retain capacity only behind the authoritative next;
+        # neither can independently create a new available count.
+        unknown_capacity = max(0,total-len(detailed_pairs))
+        legacy_unknown = detailed_pairs-confirmed-hard
+        proven_known = (confirmed | watched | legacy_unknown) & detailed_pairs
+        cap = max(0, len(proven_known)+unknown_capacity-count)
+        account_bound = min(account_bound, cap)
+    available = max(account_bound, lower)
+
+    first_dates = dates.get((1,1), ())
     first = max(first_dates) if first_dates else None
     added = _added(item.get("added"))
     tracked = first is not None and first <= now and (now-first <= RECENT or added is not None and added <= first)
     latest = max((max(times).timestamp() for ep,times in dates.items()
                   if ep not in future and now-max(times) <= RECENT), default=0)
-    # Count only verified regular unwatched episode identities. Where an old
-    # count has less precise watched identities, subtract that unknown watched
-    # count rather than overstate the number of new episodes.
-    unknown_seen = max(0, count - len(watched))
-    missing = confirmed - watched
-    lower = max(0, len(missing) - unknown_seen)
-    available = max(account_unwatched, lower)
     due_unconfirmed = any(ep not in watched and ep not in future and ep not in confirmed and
                           0 <= (now-max(times)).total_seconds() <= DUE.total_seconds()
                           for ep,times in dates.items())
-    needs = bool(due_unconfirmed and account_unwatched == 0) or (
+    needs = bool(due_unconfirmed and available == 0) or (
         planned and account_unwatched > 0 and plausible(item, now) and first is None)
+
     if planned:
-        # Exact first premiere time plus available-account evidence or the
-        # explicitly aired first regular episode. Historical Plan backlog
-        # added long after its premiere never leaks into My List.
         first_confirmed = first is not None and first <= now and (
-            account_aired > 0 or (1, 1) in confirmed)
+            (1,1) in confirmed or (1,1) not in blocked and account_bound > 0)
         if not (tracked and first_confirmed and available > 0):
             return None, 0, needs
     elif available <= 0:
         return None, 0, needs
 
-    picked = next_key(item.get("next"), kind)
-    need_next = picked is None or picked in watched or picked in future
-    if available == provider_unwatched and count == integer(item.get("count")) and not planned and not need_next:
-        return item, latest, False
+    # Never let _nextCode fall back to an undated or future cached episode,
+    # even when genuine backlog elsewhere still warrants a count-only card.
+    selected = picked if usable_next and (account_bound > 0 or picked in missing) else None
+    if selected is None and missing and unknown_seen == 0:
+        selected = min(missing)
+    if selected is None and planned and count == 0 and first is not None and (1,1) not in blocked and (1,1) not in watched and account_bound > 0:
+        selected = (1,1)
     projected = dict(item)
-    # If the provider's account count has not refreshed at the moment an
-    # episode releases, only the lower bound from exact aired rows may add to
-    # the display. No changes to the actual account snapshot or watch history.
     if available != provider_unwatched or count != integer(item.get("count")):
-        new_total = max(total, count + available)
-        projected.update(total=new_total, count=count, notAired=max(0, new_total-count-available))
-    if need_next:
-        if missing and unknown_seen == 0:
-            projected["next"] = code(min(missing), kind)
-        elif planned and count == 0 and first is not None and (1, 1) not in future and (1, 1) not in watched:
-            projected["next"] = code((1, 1), kind)
-        elif planned or picked in watched or picked in future:
-            projected["next"] = ""
-        # A deliberately cleared projected code must not be re-filled from
-        # the old _nextCode fallback (which could select a stale future row).
-        if planned or picked in watched or picked in future or missing and unknown_seen == 0:
-            projected["_premiere_next"] = projected.get("next") or ""
+        new_total = max(total,count+available)
+        projected.update(total=new_total,count=count,notAired=max(0,new_total-count-available))
+    projected["next"] = code(selected,kind) if selected else ""
+    projected["_premiere_next"] = projected["next"]
     return projected, latest, False

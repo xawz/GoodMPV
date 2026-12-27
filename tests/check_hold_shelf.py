@@ -12,7 +12,7 @@ app=QCoreApplication.instance() or QCoreApplication([])
 
 def entry(sid, kind, status, title, year):
     return {"ids":{"simkl":sid}, "kind":kind, "status":status, "title":title,
-            "year":year,"total":10,"count":1,"next":"S01E02","watched":[[1,1]]}
+            "year":year,"total":10,"notAired":0,"count":1,"next":"S01E02","watched":[[1,1]]}
 
 
 class Fixture(ShowInfo):

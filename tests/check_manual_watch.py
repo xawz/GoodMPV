@@ -152,6 +152,36 @@ class TestManualWatch(unittest.TestCase):
         self.assertEqual(Mal.sendManualEpisodes(fake,[(41,3),(41,6)]),0)
         self.assertEqual(len(saves),1)
 
+    def test_undated_false_aired_placeholder_is_not_a_remote_watch_target(self):
+        # Provider regression: future season's placeholder can incorrectly
+        # claim aired=True; legitimate undated historical title stays usable.
+        self.o.docs[SID]["eps"]=[e for e in self.o.docs[SID]["eps"] if not (e.get("season")==3 and e.get("episode")==1)]
+        self.o.docs[SID]["eps"].extend([ep(3,1,title="TBA"),ep(1,3,title="A real historical episode")])
+        r=self.request()
+        self.assertEqual({x["id"]:x["count"] for x in r["options"]},
+            {"only":1,"previous":4,"season":2,"all":4})
+        with patch("goodmpv.showinfo._request",return_value={"added":{"episodes":4}}) as req:
+            self.assertTrue(self.m.apply(r["token"],"all"))
+            self.assertNotIn(3,[s["number"] for show in req.call_args.args[-1]["shows"] for s in show["seasons"]])
+            self.assertIn("error",self.request(3,1))
+        self.assertFalse(known_aired({"aired":True,"title":"To Be Announced"}))
+        self.assertTrue(known_aired({"aired":True,"title":"A real historical episode"}))
+        self.assertTrue(known_aired({"aired":True,"title":"TBA","date":"2020-01-01T10:00:00Z"}))
+        self.assertFalse(known_aired({"aired":False,"title":"TBA","date":"2020-01-01T10:00:00Z"}))
+        self.assertTrue(known_aired({"aired":True,"title":"TBA","airKnown":True},mal=True))
+
+    def test_actual_local_file_for_unverified_remote_placeholder_is_local_only(self):
+        self.o.docs[SID]["eps"]=[e for e in self.o.docs[SID]["eps"] if not (e.get("season")==3 and e.get("episode")==1)]
+        self.o.docs[SID]["eps"].append(ep(3,1,title="TBA"))
+        self.o._lib.files=[dict(kind="episode",path="local-file",season=3,episode=1)]
+        r=self.m.request("g",SID,"tv","local-file",3,1)
+        self.assertTrue(r["hasLocalOnly"])
+        with patch("goodmpv.showinfo._request") as req:
+            self.assertTrue(self.m.apply(r["token"],"only"))
+            req.assert_not_called()
+        self.assertIn("local-file",self.o._lib.seen)
+        self.assertNotIn([3,1],self.o._remote[SID]["watched"])
+
     def test_response_and_release_flags_strict(self):
         self.assertFalse(confirmed_simkl({"added":{"episodes":2},"not_found":{"shows":[{}]}},2))
         self.assertFalse(confirmed_simkl({"added":{"episodes":True}},1))

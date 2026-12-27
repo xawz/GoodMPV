@@ -141,10 +141,102 @@ class PremiereProjectionTests(unittest.TestCase):
 
     def test_watching_unchanged_and_exact_new_episode(self):
         watching=item(status="watching",count=1,watched=[[1,1]],next="S01E02")
-        self.assertEqual(p.project(SID,watching,[],None,None,NOW)[0],watching)
+        unchanged=p.project(SID,watching,[],None,None,NOW)[0]
+        self.assertEqual(unchanged["_premiere_next"],"S01E02")
+        self.assertEqual({k:v for k,v in unchanged.items() if k!="_premiere_next"},watching)
         stale=item(status="watching",count=1,notAired=7,watched=[[1,1]],next="S01E03")
         got,_,_=p.project(SID,stale,[],doc(),None,NOW)
         self.assertEqual((p.provider_count(got),got["next"]),(1,"S01E02"))
+
+    def test_caught_up_season3_undated_true_placeholder_never_promoted(self):
+        seen=[[season,n] for season in (1,2) for n in range(1,11)]
+        eps=[dict(type="episode",season=s,episode=n,date=FIRST,aired=True) for s,n in seen]
+        eps.append(dict(type="episode",season=3,episode=1,title="TBA",date=None,aired=True))
+        detail=doc(eps=eps)
+        for d in (item(status="watching",total=21,notAired=1,count=20,watched=seen,next=""),
+                  item(status="watching",total=21,notAired=0,count=20,watched=seen,next="S03E01"),
+                  item(status="watching",total=21,notAired=0,count=20,watched=seen,next="")):
+            self.assertIsNone(p.project(SID,d,[],detail,None,NOW)[0])
+        self.assertTrue(p.placeholder_title(eps[-1]))
+        self.assertFalse(p.episode_released(eps[-1],NOW))
+        self.assertIsNone(p.project(SID,item(status="watching",next="",nextKnown=True),[],None,None,NOW)[0])
+
+    def test_no_count_only_official_or_missing_not_aired_fallback(self):
+        self.assertIsNone(p.project(SID,item(status="watching",next=""),[],None,None,NOW)[0])
+        it=item(status="watching",next="S01E01")
+        it.pop("notAired")
+        self.assertIsNone(p.project(SID,it,[],None,None,NOW)[0])
+        self.assertIsNone(p.project(SID,item(status="watching",availabilityKnown=False),[],None,None,NOW)[0])
+        legacy=item(status="watching");legacy.pop("next")
+        got,_,_=p.project(SID,legacy,[],None,None,NOW)
+        self.assertEqual((p.provider_count(got),got["_premiere_next"]),(2,""))
+        actual,_,_=p.project(SID,item(status="watching"),[],None,None,NOW)
+        self.assertEqual((p.provider_count(actual),actual["_premiere_next"]),(2,"S01E01"))
+
+    def test_next_info_requires_exact_passed_timestamp(self):
+        for info in ({"season":1,"episode":1,"date":None},
+                     {"season":1,"episode":1,"date":NEXT},
+                     {"season":1,"episode":2,"date":FIRST},
+                     {"invalid":True}):
+            self.assertIsNone(p.project(SID,item(status="watching",nextInfo=info),[],None,None,NOW)[0])
+        valid={"season":1,"episode":1,"date":FIRST}
+        out,_,_=p.project(SID,item(status="watching",nextInfo=valid),[],None,None,NOW)
+        self.assertEqual((p.provider_count(out),out["_premiere_next"]),(2,"S01E01"))
+
+    def test_known_undated_never_counts_except_exact_playable_account_next(self):
+        d=doc(eps=[dict(type="episode",season=1,episode=1,title="TBA",date=None,aired=True)])
+        it=item(status="watching",total=1,notAired=0)
+        self.assertIsNone(p.project(SID,it,[],d,None,NOW)[0])
+        playable,_,_=p.project(SID,it,[],d,None,NOW,local_pairs={(1,1)})
+        self.assertEqual((p.provider_count(playable),playable["_premiere_next"]),(1,"S01E01"))
+        d["eps"][0]["date"]=NEXT
+        self.assertIsNone(p.project(SID,it,[],d,None,NOW,local_pairs={(1,1)})[0])
+        self.assertIsNone(p.project(SID,item(status="watching",total=1,notAired=1,next=""),[],d,None,NOW,local_pairs={(1,1)})[0])
+
+    def test_historical_named_undated_legacy_detail_preserves_authoritative_backlog(self):
+        seen=[[1,n] for n in range(1,11)]
+        d=doc(eps=[dict(type="episode",season=1,episode=n,title=f"Historic episode {n}",date=None,aired=True)
+                   for n in range(1,31)])
+        it=item(status="watching",total=30,notAired=0,count=10,watched=seen,next="S01E11")
+        got,_,_=p.project(SID,it,[],d,None,NOW)
+        self.assertEqual((p.provider_count(got),got["_premiere_next"]),(20,"S01E11"))
+        # No independent dates, so null next or no available count cannot
+        # be revived by the old undated flags.
+        self.assertIsNone(p.project(SID,dict(it,next=""),[],d,None,NOW)[0])
+        self.assertIsNone(p.project(SID,dict(it,notAired=20),[],d,None,NOW)[0])
+        history,_,_=p.project(SID,dict(it,nextInfo={"season":1,"episode":11,"date":None}),[],d,None,NOW)
+        self.assertEqual((p.provider_count(history),history["_premiere_next"]),(20,""))
+        d["eps"][10]["title"]="TBA"
+        self.assertIsNone(p.project(SID,dict(it,nextInfo={"season":1,"episode":11,"date":None}),[],d,None,NOW)[0])
+
+    def test_partial_unknown_backlog_preserves_proven_next_but_blocks_bad_next(self):
+        d=doc(eps=[dict(type="episode",season=1,episode=3,date=None,aired=True,title="TBD")])
+        good,_,_=p.project(SID,item(status="watching",total=3,notAired=0,next="S01E01"),[],d,None,NOW)
+        self.assertEqual((p.provider_count(good),good["_premiere_next"]),(2,"S01E01"))
+        self.assertIsNone(p.project(SID,item(status="watching",total=3,notAired=0,next="S01E03"),[],d,None,NOW)[0])
+        d["eps"].append(dict(type="episode",season=1,episode=1,date=FIRST,aired=True))
+        one,_,_=p.project(SID,item(status="watching",total=3,notAired=0,next="S01E03"),[],d,None,NOW)
+        self.assertEqual((p.provider_count(one),one["_premiere_next"]),(1,"S01E01"))
+
+    def test_conflicting_duplicate_future_or_unaired_and_mal_unknown(self):
+        it=item(status="watching",total=1,notAired=0)
+        true=dict(type="episode",season=1,episode=1,date=FIRST,aired=True)
+        for bad in (dict(true,date=NEXT),dict(true,aired=False),dict(true,airKnown=False)):
+            d=doc(eps=[true,bad])
+            self.assertIsNone(p.project(SID,it,[],d,None,NOW)[0])
+        mal=item(-123,kind="anime",ids={"simkl":-123,"mal":123},status="watching",
+                 total=1,notAired=0,next="")
+        one,_,_=p.project(-123,mal,[],None,None,NOW)
+        self.assertEqual((p.provider_count(one),one["_premiere_next"]),(1,"E01"))
+        self.assertIsNone(p.project(-123,dict(mal,notAired=1),[],None,None,NOW)[0])
+
+    def test_watching_cache_checked_at_startup_only_once(self):
+        f=Fixture();f._dir="synthetic";f._mem={};calls=[]
+        f._load=lambda sid:calls.append(sid)
+        it=item(status="watching")
+        self.assertIsNone(f._premiereDoc(SID,it,[],NOW))
+        self.assertIsNone(f._premiereDoc(SID,it,[],NOW))
+        self.assertEqual(calls,[SID])
 
     def test_showinfo_home_exact_mylist_airing_and_account_plan(self):
         f=Fixture();now=dt.datetime.now().astimezone()

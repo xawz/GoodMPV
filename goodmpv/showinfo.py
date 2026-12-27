@@ -1292,7 +1292,13 @@ class ShowInfo(QObject):
             s = remap.get(sk, sk)                 # the one your folder uses
             n = int(e["episode"])
             when = _when(e.get("date"))
+            # A scheduled future row or an undated provider TBA placeholder
+            # is not an aired episode even if a cached flag incorrectly says
+            # so. Local indexed playback is merged independently below.
             aired = bool(e.get("aired")) or (when is not None and when <= now)
+            if (when is not None and when > now or
+                    when is None and (sid > 0 and premiere_shelf.placeholder_title(e) or e.get("airKnown") is False)):
+                aired = False
             rows.append({"season": s, "sk": sk, "episode": n, "code": _code(s, n), "title": e.get("title") or "",
                          "malWatch": (-int(e["mal"]), int(e["malEp"])) if sid < 0 else None,
                          "aired": aired, "watched": (sk, n) in seen, "when": when,
@@ -1581,10 +1587,72 @@ class ShowInfo(QObject):
         # Only inspect a disk cache for genuinely plausible/due releases.
         due = any(when <= now and now - when <= premiere_shelf.DUE for when, _, _ in rows)
         planned = item.get("status") == "plantowatch" and premiere_shelf.plausible(item, now)
-        if doc is None and (planned or due) and sid not in checked and hasattr(self, "_dir"):
+        # A watching account's aggregate can be stale even on startup.
+        # Reconcile the existing exact local cache once, not merely after
+        # opening its detail page or discovering a calendar entry.
+        watching = item.get("status") == "watching" and (
+            (premiere_shelf.explicit_available(item) or 0) > 0 or
+            premiere_shelf.next_key(item.get("next"), kind) is not None)
+        if doc is None and (planned or due or watching) and sid not in checked and hasattr(self, "_dir"):
             checked.add(sid)
             doc = self._load(sid)
         return _verified_selected_doc(doc, sid, kind, premiere_shelf.integer(item.get("year")))
+
+    def _premiereLocalPairs(self, sid, item, doc):
+        """Only an exact already-assigned and currently indexed video can
+        support an existing account next episode with an unannounced date.
+        No title matching, API calls, or new count solely from local files.
+        """
+        kind = premiere_shelf.entry_kind(item)
+        picked = premiere_shelf.next_key(item.get("next"), kind)
+        if sid <= 0 or picked is None or not doc or (premiere_shelf.explicit_available(item) or 0) <= 0:
+            return ()
+        if not any(premiere_shelf.episode_key(e, kind) == picked and
+                   premiere_shelf.timestamp(e.get("date")) is None for e in doc.get("eps") or ()):
+            return ()
+        from .posters import exact_identity
+        groups = getattr(self._lib, "_items", {}).get(kind, [])
+        for group in groups:
+            identity = exact_identity(group.get("providerIdentity"))
+            group_exact = bool(identity and identity[0] == kind and identity[1] == sid and
+                               (not item.get("year") or not identity[2] or
+                                str(item["year"]) == str(identity[2])))
+            for e in group.get("eps") or ():
+                path = e.get("path", "")
+                if not path or rename_pending(self._lib, path):
+                    continue
+                current = getattr(self._lib, "_byPath", {}).get(path)
+                if (not current or current.get("kind") != "episode" or
+                        premiere_shelf.episode_key(current, kind) != picked):
+                    continue
+                # A cached group choice can outlive a replaced file. Recheck
+                # the per-file exact provider selection (including its native
+                # rename stamp) rather than trusting the group wholesale.
+                selected = _selected_for(self._lib, path)
+                if selected:
+                    if (selected["kind"] != kind or selected["id"] != sid or
+                        item.get("year") and selected.get("year") and str(item["year"]) != str(selected["year"])):
+                        continue
+                    pair = premiere_shelf.episode_key(current, kind)
+                elif group_exact:
+                    # Exact group identity without a current selected file
+                    # record is not sufficient to inherit stale proof.
+                    continue
+                else:
+                    m = getattr(self._sk, "_matches", {}).get(path) or {}
+                    if m.get("_goodmpv_match") not in ("file", "manual"):
+                        continue
+                    node = m.get("show") or {}
+                    if not _ids_match(_provider_ids(node), str(sid), require=True) or (
+                        node.get("type") and _catalog_kind(node["type"]) != kind):
+                        continue
+                    pair = premiere_shelf.episode_key(m.get("episode"), kind)
+                if pair != picked:
+                    continue
+                watched = getattr(self._lib, "isWatched", None)
+                if callable(watched) and not watched(path) and os.path.isfile(path):
+                    return (picked,)
+        return ()
 
     def _requestPremiereDetails(self):
         """Ordinary read-only exact detail fetch, bounded across list refreshes.
@@ -1957,8 +2025,10 @@ class ShowInfo(QObject):
         seen = {tuple(w) for w in it.get("watched") or []}
         if seen:
             d = self._get(sid, self._kind(it)) or {}
+            now = dt.datetime.now().astimezone()
             todo = sorted((int(e.get("season") or 1), int(e["episode"])) for e in d.get("eps") or []
-                          if e.get("type") == "episode" and e.get("aired") and e.get("episode"))
+                          if e.get("type") == "episode" and e.get("episode") and
+                          premiere_shelf.episode_released(e, now))
             todo = [k for k in todo if k not in seen]
             if todo:
                 return "S%02dE%02d" % todo[0]
@@ -2264,7 +2334,8 @@ class ShowInfo(QObject):
             meta = premiere_shelf.verified_meta_date(self._meta.get(sid), sid, kind, year)
             watched_of = getattr(self._mal, "watchedOf", None)
             mal_seen = watched_of(-sid) if sid < 0 and self._malOn() and callable(watched_of) else ()
-            entry, at, need = premiere_shelf.project(sid, it, rows, doc, meta, now, mal_seen)
+            local_pairs = self._premiereLocalPairs(sid, it, doc)
+            entry, at, need = premiere_shelf.project(sid, it, rows, doc, meta, now, mal_seen, local_pairs)
             if entry is not None:
                 watching.append((sid, entry))
                 latest[sid] = at

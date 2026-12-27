@@ -1,4 +1,7 @@
 [
+ {"version": "1.2.15", "date": "2026-12-27", "items": [
+  "Fixed My List showing undated next-season placeholders or not-yet-released episodes as unwatched. Verified released episodes and genuine newly aired premieres remain eligible."
+ ]},
  {"version": "1.2.14", "date": "2026-12-27", "items": [
   "Fixed the Windows taskbar remaining on top when entering fullscreen directly from a maximized player; leaving fullscreen restores the previous window state.",
   "Rescan & Rename recognizes explicit season/episode filenames with revision suffixes such as S02E1v2 and groups coherent episode sequences rather than treating each file as a movie.",

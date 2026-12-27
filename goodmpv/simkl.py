@@ -6,6 +6,7 @@ results come back to the GUI thread through queued signals. Anything that fails
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
 import os
@@ -86,6 +87,63 @@ def _catalog_int(value, maximum=2147483647):
         return 0
     n = int(value)
     return n if 0 < n <= maximum else 0
+
+
+def _availability_known(item):
+    """Distinguish explicit aggregate counts from the legacy zero defaults."""
+    for key in ("total_episodes_count", "not_aired_episodes_count", "watched_episodes_count"):
+        value = item.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            return False
+        if not re.fullmatch(r"[0-9]{1,10}", str(value)) or int(value) > 2147483647:
+            return False
+    return True
+
+
+def _next_watch_fields(item, kind):
+    """Keep exact optional next-to-watch airing evidence in the list cache.
+
+    Simkl's aggregate counts may lag airing or include unknown placeholders.
+    next_watch_info=yes enriches the existing pull, not a new request. An
+    absent optional info field (older response/cache) is different from a
+    returned undated or contradictory next-episode record. Never attach the
+    date from a different episode/season, or guess an anime numbering scheme.
+    """
+    marker = item.get("next_to_watch")
+    marker = marker.strip() if isinstance(marker, str) else ""
+    fields = {"next": marker}
+    if kind not in ("shows", "anime"):
+        return fields
+    if "next_to_watch" in item:
+        fields["nextKnown"] = True
+    if "next_to_watch_info" not in item:
+        return fields
+    raw = item.get("next_to_watch_info")
+    # Some servers explicitly emit null when there is no next episode.
+    # The marker is still authoritatively empty, not a fabricated row.
+    if raw is None and not marker:
+        return fields
+    fields["nextInfo"] = {"invalid": True}
+    m = re.fullmatch(r"(?:S([0-9]{1,4}))?E([0-9]{1,5})", marker.upper())
+    if not isinstance(raw, dict) or not m or (m.group(1) is None and kind != "anime"):
+        return fields
+    se = _catalog_int(m.group(1) or "1", 9999)
+    ep = _catalog_int(m.group(2), 99999)
+    actual_se = 1 if kind == "anime" and raw.get("season") is None else _catalog_int(raw.get("season"), 9999)
+    actual_ep = _catalog_int(raw.get("episode"), 99999)
+    if not se or not ep or (se, ep) != (actual_se, actual_ep):
+        return fields
+    date = raw.get("date")
+    precise = None
+    if isinstance(date, str) and len(date) <= 80 and "T" in date:
+        try:
+            parsed = dt.datetime.fromisoformat(date.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                precise = date
+        except (ValueError, OverflowError):
+            pass
+    fields["nextInfo"] = {"season": se, "episode": ep, "date": precise}
+    return fields
 
 
 def _catalog_text(value, limit=300):
@@ -1151,7 +1209,10 @@ class Simkl(QObject):
                 return ("same", mark)
             out = []
             for kind in ("shows", "anime", "movies"):
-                r = _request("GET", f"/sync/all-items/{kind}", cid, tok, params={"extended": "full"}, timeout=30)
+                params = {"extended": "full"}
+                if kind != "movies":
+                    params["next_watch_info"] = "yes"
+                r = _request("GET", f"/sync/all-items/{kind}", cid, tok, params=params, timeout=30)
                 if not isinstance(r, dict) or (kind in r and not isinstance(r[kind], list)):
                     raise SimklError("Invalid list response", "schema")
                 rows = r.get(kind, [])
@@ -1164,7 +1225,8 @@ class Simkl(QObject):
                     out.append({"kind": kind, "title": o.get("title", ""), "year": o.get("year"), "ids": o.get("ids") or {},
                                 "status": it.get("status") or "", "last": it.get("last_watched") or "",
                                 "count": int(it.get("watched_episodes_count") or 0),
-                                "next": it.get("next_to_watch") or "", "watched": seen, "rating": it.get("user_rating"),
+                                **_next_watch_fields(it, kind), "watched": seen, "rating": it.get("user_rating"),
+                                **({"availabilityKnown": _availability_known(it)} if kind != "movies" else {}),
                                 "added": it.get("added_to_watchlist_at") or "", "notAired": int(it.get("not_aired_episodes_count") or 0),
                                 "poster": o.get("poster") or "", "lastAt": it.get("last_watched_at") or "",
                                 "total": int(it.get("total_episodes_count") or 0), "animeType": it.get("anime_type") or "",
