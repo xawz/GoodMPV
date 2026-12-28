@@ -1,4 +1,7 @@
 [
+ {"version": "1.3.5", "date": "2026-12-28", "items": [
+  "On returning from a detail page, only the selected poster travels to its original Library card. The rest of the Library stays in place and fades in together, without shifting other posters or controls."
+ ]},
  {"version": "1.3.4", "date": "2026-12-28", "items": [
   "Refine the Library Shared Element transition to retain the exact selected shelf card, avoid late poster flashes, and reveal visible rows cohesively.",
   "Use a transient in-memory video-frame bridge for player handoffs to avoid cropping or tiny pinned video while the same native renderer resizes."

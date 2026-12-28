@@ -235,7 +235,7 @@ Item {
     }
     function cancel() {
         settleSent=true;++artEpoch
-        artWait.stop();geometry.stop();reducedArrival.stop();fallbackArrival.stop()
+        artWait.stop();geometry.stop();reducedArrival.stop();fallbackArrival.stop();backArrival.stop()
         revealing=false;moving=false;waitingForArt=false;fallbackPage=false;prepared=false
         removeLayers()
         pageItem=null;targetItem=null
@@ -403,9 +403,19 @@ Item {
                  Math.abs(origin.rect.width-target.rect.width)+Math.abs(origin.rect.height-target.rect.height)<3))
                 shared=false
         }
-        // Exclude the exact destination card, its ancestors and descendants:
-        // nothing can translate/dim the poster independently of the bridge.
-        buildLayers(page,shared?target:null,reverse,String(kind||"navigation"),detailCopy)
+        // On detail Back only the selected poster travels. The incoming
+        // library has its settled geometry from the first visible frame;
+        // fade the stationary page as a single surface, including every
+        // shelf/header/row, with the opaque ghost above it. This also covers
+        // an unavailable shared-art target without sliding the library.
+        if(kind==="detail-back") {
+            fallbackPage=true;pageOpacity=.20;offsetX=0;offsetY=0
+            backArrival.restart()
+        } else {
+            // Exclude the exact destination card, its ancestors and descendants:
+            // nothing can translate/dim the poster independently of the bridge.
+            buildLayers(page,shared?target:null,reverse,String(kind||"navigation"),detailCopy)
+        }
         if(!shared){
             if(ready){sourceArt="";sourceKey="";decodeSize=Qt.size(0,0)}
             maybeSettle();return
@@ -537,6 +547,12 @@ Item {
         NumberAnimation {target:motion;property:"offsetX";to:0;duration:413;easing.type:Easing.BezierSpline;easing.bezierCurve:[.24,.30,.25,1,1,1]}
         NumberAnimation {target:motion;property:"offsetY";to:0;duration:413;easing.type:Easing.BezierSpline;easing.bezierCurve:[.24,.30,.25,1,1,1]}
         NumberAnimation {target:motion;property:"pageOpacity";to:1;duration:413;easing.type:Easing.BezierSpline;easing.bezierCurve:[.24,.30,.25,1,1,1]}
+        onFinished:motion.finishArrival()
+    }
+    NumberAnimation {
+        id:backArrival
+        target:motion;property:"pageOpacity";to:1;duration:450
+        easing.type:Easing.BezierSpline;easing.bezierCurve:[.24,.30,.25,1,1,1]
         onFinished:motion.finishArrival()
     }
     NumberAnimation {

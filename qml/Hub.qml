@@ -222,7 +222,7 @@ Rectangle {
     }
     function finishHomeMotion(request,target) {
         homeMotionPrep.stop()
-        navigationMotion.reveal(homePageItem(),request.source,target,true)
+        navigationMotion.reveal(homePageItem(),request.source,target,true,"detail-back")
         pendingHomeMotion=null
     }
     function revealHomeMotion() {
