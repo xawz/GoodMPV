@@ -423,7 +423,7 @@ def main():
         item0.devicesChanged.connect(lambda: settings.setDevices(item0.property("audioDevices")))
         together.attach(item0)
         host.grabFrame = item0.grabFrame
-        host.videoSize = item0.drawSize
+        host.videoSize = lambda: None if item0._idle() else tuple(item0._outputPixels())
         subs.attach(item0)
         anime4k.attach(item0)
         logs._anime4k = anime4k

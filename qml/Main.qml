@@ -350,6 +350,7 @@ ApplicationWindow {
         if (openMenu !== "") { openMenu = ""; return }
         var s = fwdStack.slice()
         if ((!video.idle || !!video.loadingPath) && (!hubShown || ((stageAnimating || stageOpening) && !miniMode))) {
+            if (host.windowTransitionBusy) return
             s.push({ kind: "player", path: video.loadingPath || video.loadedPath || video.path, list: video.playlistPaths() })
             backToLibrary(false)
         } else if (!wantHub) {                    // the "open a file" screen
@@ -769,6 +770,10 @@ ApplicationWindow {
         resetPresentation(); video.stop()
     }
     function backToLibrary(remember) {
+        if (host.windowTransitionBusy) return
+        // Do not restart a source capture if this exact mini handoff is
+        // already pending. A fullscreen dblclick is consumed once.
+        if (stagePreparing && stagePrepared && stagePrepared.toMini && !stagePrepared.action) return
         cancelPrepared()
         saveProgress(); library.saveHistory(); openMenu=""; wantHub=true
         if (video.idle && !video.loadingPath) return
@@ -897,6 +902,7 @@ ApplicationWindow {
     Timer { interval: 3000; repeat: true; running: !video.idle; onTriggered: win.saveProgress() }
 
     function toggleFullscreen() {
+        if (host.windowTransitionBusy) return
         if (!video.idle && (miniMode || stageAnimating || stageOpening || stageBridgeActive || stagePreparing)) {
             pendingStartFullscreen=true
             if (miniMode) expandMini()
@@ -905,7 +911,7 @@ ApplicationWindow {
         host.toggleFullscreen()
     }
     // double-click and the square button: fullscreen first goes back to a window
-    function toggleMaximized() { host.toggleMaximized() }
+    function toggleMaximized() { if (!host.windowTransitionBusy && !stagePreparing && !stageBridgeActive && !stageAnimating && !stageOpening) host.toggleMaximized() }
     function toggleMenu(name) { openMenu = openMenu === name ? "" : name; poke() }
 
     Timer { id: hideTimer; interval: cfg.hideDelay === "Never" ? 2147483647 : (parseInt(cfg.hideDelay) || 5) * 1000; onTriggered: if (win.openMenu === "" && !win.overBar && !video.idle && !win.hubShown && !together.startPending && !playbackCloseDialog.opened) win.uiShown = false }
@@ -1005,11 +1011,21 @@ ApplicationWindow {
         }
     }
 
-    // Click shortcuts apply to the video; a left double-click keeps its window action and Z pans/zooms.
+    // Plain click shortcuts remain configurable. A double-LMB enters
+    // fullscreen from a window, or goes straight to Mini-player from fullscreen.
     MouseArea {
         id: surface
+        objectName: "playbackVideoClickSurface"
         anchors.fill: parent
         enabled: !win.hubShown && !win.stageAnimating
+        // While the source frame is being prepared the old video surface is
+        // still receiving native input. Consume repeat pairs instead of
+        // cancelling/restarting an already accepted presentation request.
+        readonly property bool presentationInputBlocked: win.stagePreparing ||
+            win.stageBridgeActive || win.stageAnimating || win.stageOpening ||
+            win.miniMode || (typeof host.windowTransitionBusy==="boolean" && host.windowTransitionBusy)
+        onPresentationInputBlockedChanged: if(presentationInputBlocked) discardPendingClick()
+        onEnabledChanged: if(!enabled) discardPendingClick()
         hoverEnabled: true
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         property double usedAt: 0                            // when scrolling last used the held button: then it isn't a click
@@ -1032,7 +1048,16 @@ ApplicationWindow {
         property bool closing: false
         property bool focusing: false
         property double closedAt: 0
+        // A press begun during a transition remains part of that consumed
+        // gesture even if the frame settles before the second press arrives.
+        property double blockedLeftAt: 0
+        function blockedLeftGesture() {
+            return Date.now()-blockedLeftAt<=Qt.styleHints.mouseDoubleClickInterval
+        }
         onPressed: (m) => {
+            if(m.button===Qt.LeftButton && presentationInputBlocked) {
+                blockedLeftAt=Date.now();used=true;return
+            }
             if (pressedButtons !== m.button) { used = true; return } // no plain click for overlapping buttons
             used = false
             lx = m.x; ly = m.y
@@ -1043,10 +1068,16 @@ ApplicationWindow {
         // Wait for the system double-click interval before dispatching a single click, so
         // double-click fullscreen never also fires the shortcut (which may not be reversible).
         property string pendingClickAction: ""
+        function discardPendingClick() {
+            if(typeof clickAction!=="undefined" && clickAction) clickAction.stop()
+            pendingClickAction=""
+        }
         function runPendingClick() {
             var a = pendingClickAction
             pendingClickAction = ""
-            if (a !== "" && !video.idle && !win.settingsOpen && !win.zHeld &&
+            if (a !== "" && enabled && !presentationInputBlocked && !video.idle &&
+                    !win.settingsOpen && !win.zHeld && !win.consoleOpen &&
+                    !wizardLoader.active && !updatePanel.visible && !welcome.shown &&
                     win.openMenu === "" && !playbackCloseDialog.opened && win.keymap["MouseLeft"] === a) win.doAction(a)
         }
         Timer {
@@ -1068,21 +1099,32 @@ ApplicationWindow {
             if (right && right !== "kZoom") win.doAction(right)
         }
         onClicked: (m) => {
-            if (m.button !== Qt.LeftButton || !isPlainVideoClick(m)) return
+            if (m.button !== Qt.LeftButton || presentationInputBlocked || blockedLeftGesture() ||
+                    !isPlainVideoClick(m) || Date.now()-closedAt<=Qt.styleHints.mouseDoubleClickInterval) return
             var a = win.keymap["MouseLeft"] || ""
             if (a === "" || a === "kZoom") return
             // Qt delivered a separate click, not a double-click (for example at another
             // position). Don't drop the previous single-click shortcut.
             if (clickAction.running) { clickAction.stop(); runPendingClick() }
+            if (!enabled || presentationInputBlocked) return
             pendingClickAction = a
             clickAction.restart()
         }
         onDoubleClicked: (m) => {
             if (m.button !== Qt.LeftButton) { m.accepted = false; return }
-            clickAction.stop()
-            pendingClickAction = ""
-            if (win.zHeld || Date.now() - usedAt < 700) return
-            if (video.idle) win.toggleMaximized(); else win.toggleFullscreen()
+            // An accepted native double-click never also dispatches either
+            // click's configurable single-LMB action.
+            m.accepted = true
+            discardPendingClick()
+            if (presentationInputBlocked || blockedLeftGesture() || used || closing || focusing ||
+                    host.clickScrolled(Qt.LeftButton) || win.zHeld || Date.now() - usedAt < 700 ||
+                    Date.now() - closedAt <= Qt.styleHints.mouseDoubleClickInterval ||
+                    win.settingsOpen || win.consoleOpen || wizardLoader.active ||
+                    updatePanel.visible || welcome.shown || win.openMenu !== "" ||
+                    playbackCloseDialog.opened) return
+            if (video.idle) win.toggleMaximized()
+            else if (win.fullscreen && win.nativeMiniAvailable) win.backToLibrary()
+            else win.toggleFullscreen() // no unsupported mini path that could stop playback
         }
         onWheel: (w) => win.scrollVideo(w, pressedButtons)
     }

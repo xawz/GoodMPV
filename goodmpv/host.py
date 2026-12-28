@@ -244,10 +244,12 @@ class _Curtain(QRasterWindow):
         self._bg = QColor(0, 0, 0)
         self._then = None
         self._rect = None
+        self._generation = 0
 
     # It stays shown but see-through and tiny between uses: a window that is shown again first
     # puts its old picture on screen for a frame (the frame from the last switch).
     def show_at(self, l, t, w, h, img, bg, then, fit=True):
+        self._generation += 1
         self._img, self._bg, self._then, self._rect, self._fit = img, bg, then, (l, t, w, h), fit
         if not self.isVisible():
             self.setOpacity(0.0)
@@ -270,16 +272,25 @@ class _Curtain(QRasterWindow):
         p.end()
         if self._then is not None and self._img is not None:
             then, self._then = self._then, None
-            QTimer.singleShot(0, lambda: self._reveal(then))
+            generation = self._generation
+            QTimer.singleShot(0, lambda: self._reveal(then, generation))
 
-    def _reveal(self, then):
+    def _reveal(self, then, generation):
+        if generation != self._generation:
+            return
         flush = _dwm.DwmFlush if _dwm is not None else (lambda: None)
         flush()                                   # the new picture is in the window
+        if generation != self._generation:
+            return
         self.setOpacity(1.0)
         flush()                                   # ...and on screen: now change the window behind it
-        then()
+        if generation == self._generation:
+            then()
 
     def lift(self):
+        # Invalidate even a reveal already queued by paintEvent.
+        self._generation += 1
+        self._then = None
         self.setOpacity(0.0)
         self._img = None
         _u.SetWindowPos(int(self.winId()), wintypes.HWND(-1), -32000, -32000, 1, 1, 0x0010)
@@ -292,6 +303,7 @@ class Host(QRasterWindow):
     videoRegionPixelsChanged = Signal()
     videoBridgePainted = Signal(int)
     _bridgePaintTick = Signal(int)
+    windowTransitionChanged = Signal()
 
     def __init__(self):
         super().__init__()
@@ -311,6 +323,13 @@ class Host(QRasterWindow):
         self._bridgePaintOverlay = None
         self._bridgePaintCount = 0
         self._bridgePaintTick.connect(self._bridgeFrameOnGui, Qt.QueuedConnection)
+        self._windowTransitionBusy = False
+        self._windowTransitionSerial = 0
+        self._windowTransitionApplied = False
+        self._windowPaintReady = False
+        self._waitSerial = 0
+        self.videoBridgePainted.connect(self._windowPaintSettled)
+        self._childStamp = None
         self._ovHwnd = 0
         self._appActive = True
         self._nativeSizing = False
@@ -607,7 +626,7 @@ class Host(QRasterWindow):
     def leaveFullscreenForLibrary(self):
         # The mini animation owns the visual transition; release all native
         # fullscreen marks and restore the prior maximized/normal placement.
-        if self._fs():
+        if self._fs() and not self._windowTransitionBusy:
             self._leaveFs()
 
     # ------------------------------------------------------------ the interface window
@@ -670,17 +689,42 @@ class Host(QRasterWindow):
         ov.show()
         self._ovHwnd = int(ov.winId())
         self._childSize = (self.width(), self.height())
+        self._childStamp = self._overlaySurfaceStamp()
         self._queueResizeCursorRepair()
         _log("window", f"Interface window made at {self._childSize[0]}×{self._childSize[1]}")
         self._keepOnTop()
         if hadFocus and self.isActive():
             ov.requestActivate()
 
-    def _renewChild(self):
-        # Qt's see-through child window stops being see-through after a size change (the video
-        # turns black under it): a fresh native window fixes that.
-        if self._overlay is not None and self._ovHwnd and self._childSize != (self.width(), self.height()):
-            self._newChild()
+    def _overlaySurfaceStamp(self):
+        rc = wintypes.RECT()
+        physical = None
+        if self._myHwnd and _u.GetClientRect(self._myHwnd, ctypes.byref(rc)):
+            physical = (rc.right - rc.left, rc.bottom - rc.top)
+        return ((self.width(), self.height()), physical, float(self.devicePixelRatio()),
+                bool(self._fs()), bool(self._max()))
+
+    def _renewChild(self, force=False):
+        # A layered Qt child can retain an opaque/black native swapchain
+        # after a native FRAMECHANGED, even when its logical and physical
+        # size didn't change (maximized on a taskbar-free monitor). Qt's own
+        # grabbed alpha may still be correct, while the actual composite
+        # behind it is black. Recreate only the interface HWND, not mpv.
+        if self._fsTransition and not force:
+            return
+        if self.oneWindow and self._overlay is not None and self._ovHwnd:
+            if force or self._childStamp != self._overlaySurfaceStamp():
+                self._newChild()
+
+    def _refreshFullscreenChild(self):
+        # Resize notifications during native fullscreen placement can
+        # describe intermediate rectangles. Refresh once at the final
+        # state, including a same-size maximize/fullscreen change.
+        if self.oneWindow and self._overlay is not None and self._ovHwnd:
+            if hasattr(self, "_resizeT"):
+                self._resizeT.stop()
+            self._syncVideoRegion()
+            self._renewChild(force=True)
 
     def _onWinEvent(self, hook, event, hwnd, idObject, idChild, thread, time):
         if idObject == 0 and hwnd and self._ovHwnd and hwnd != self._ovHwnd and _u.GetParent(hwnd) == self._myHwnd:
@@ -930,6 +974,7 @@ class Host(QRasterWindow):
     def closeEvent(self, ev):
         self.closing.emit()
         self._zClosing = True
+        self._cancelWindowTransition()
         self._cursorRepairT.stop()
         self._cancelFullscreenSettle()
         self._unwatchFullscreen()
@@ -1106,7 +1151,7 @@ class Host(QRasterWindow):
     @Slot()
     def toggleMaximized(self):
         """The square button and double-click. From fullscreen it goes back to a normal window."""
-        if self._fsTransition:
+        if self._fsTransition or self._windowTransitionBusy:
             return
         h = self._hwnd()
         mi = _MONITORINFO(); mi.cbSize = ctypes.sizeof(_MONITORINFO)
@@ -1168,9 +1213,57 @@ class Host(QRasterWindow):
     _still = None
     _curtain = None
 
+    @Property(bool, notify=windowTransitionChanged)
+    def windowTransitionBusy(self):
+        return self._windowTransitionBusy
+
+    def _windowPaintSettled(self, serial):
+        if self._windowTransitionBusy and serial == -1000-self._windowTransitionSerial:
+            self._windowPaintReady = True
+
+    def _finishWindowTransition(self, serial):
+        if serial != self._windowTransitionSerial or not self._windowTransitionBusy:
+            return
+        if hasattr(self, "_waitT"):
+            self._waitT.stop()
+        if self._bridgePaintSerial == -1000-serial:
+            self.cancelBridgePaint()
+        if self._curtain is not None:
+            self._curtain.lift()
+        self._windowTransitionBusy = False
+        self._windowTransitionApplied = False
+        self._waitSerial = 0
+        self.windowTransitionChanged.emit()
+        if not self._zClosing:
+            self._queueResizeCursorRepair()
+            self._updateFullscreenZOrder(force=True)
+            self._cancelFullscreenSettle()
+            self._queueFullscreenZOrder()
+
+    def _cancelWindowTransition(self):
+        if self._windowTransitionBusy:
+            self._finishWindowTransition(self._windowTransitionSerial)
+        self._windowTransitionSerial += 1
+
     def _smooth(self, change, target=None):
+        # Reserve from the first request, not merely the synchronous native
+        # enter/leave. A burst cannot replace the curtain's paint callback
+        # or alternate stale fullscreen changes at the same dimensions.
+        if self._windowTransitionBusy or self._zClosing:
+            return
+        self._windowTransitionSerial += 1
+        serial = self._windowTransitionSerial
+        self._windowTransitionBusy = True
+        self._windowTransitionApplied = False
+        self._windowPaintReady = False
+        self.windowTransitionChanged.emit()
+        if serial != self._windowTransitionSerial or not self._windowTransitionBusy or self._zClosing:
+            return
         if target is None or self._overlay is None:
-            change()
+            try:
+                change()
+            finally:
+                self._finishWindowTransition(serial)
             return
         frame = None
         try:
@@ -1189,53 +1282,79 @@ class Host(QRasterWindow):
             bg = QColor(0x0F, 0x0F, 0x12)
             fit = False
         elif frame is not None and not frame.isNull():
-            img = frame                                   # playing: the frame, scaled to fit, on black
+            img = frame
             bg = QColor(0, 0, 0)
         else:
-            try:                                          # library: the page as it is, from the top left
+            try:
                 img = self._overlay.grabWindow()
             except Exception:
                 img = None
             bg = QColor(0x0F, 0x0F, 0x12)
             fit = False
+        if serial != self._windowTransitionSerial or not self._windowTransitionBusy or self._zClosing:
+            return
         if img is None or img.isNull() or w <= 0 or h <= 0:
-            change()
+            self._afterCurtain(serial, change, w, h)
             return
         if self._curtain is None:
             self._curtain = _Curtain()
-        self._curtain.show_at(l, t, w, h, img, bg, lambda: self._afterCurtain(change, w, h), fit)
+        try:
+            self._curtain.show_at(l, t, w, h, img, bg, lambda: self._afterCurtain(serial, change, w, h), fit)
+        except Exception:
+            self._afterCurtain(serial, change, w, h)
+            return
+        # Unexposed/minimized surfaces may never paint the curtain. Do not
+        # strand a queued action or allow its delayed reveal afterward.
+        QTimer.singleShot(350, self, lambda: self._curtainStartDeadline(serial, change, w, h))
 
-    def _afterCurtain(self, change, w, h):
-        change()
+    def _curtainStartDeadline(self, serial, change, w, h):
+        if serial != self._windowTransitionSerial or not self._windowTransitionBusy or self._windowTransitionApplied:
+            return
+        if self._curtain is not None:
+            self._curtain.lift()
+        self._afterCurtain(serial, change, w, h)
+
+    def _afterCurtain(self, serial, change, w, h):
+        if serial != self._windowTransitionSerial or not self._windowTransitionBusy or self._windowTransitionApplied:
+            return
+        self._windowTransitionApplied = True
+        try:
+            change()
+        except Exception:
+            self._finishWindowTransition(serial)
+            return
+        if serial != self._windowTransitionSerial or not self._windowTransitionBusy or self._zClosing:
+            return
         self._waitN = 0
         self._waitOk = 0
         if not hasattr(self, "_waitT"):
             self._waitT = QTimer(self); self._waitT.setInterval(16); self._waitT.timeout.connect(self._waitTick)
         self._waitWant = (w, h)
+        self._waitSerial = serial
+        self._windowPaintReady = self._overlay is None
+        self.armBridgePaint(-1000-serial)
         self._waitT.start()
 
     def _waitTick(self):
-        """Down with the curtain once mpv draws at the new size (and the interface has caught up)."""
+        """Release only after actual output size and fresh interface frames."""
+        serial = self._waitSerial
+        if serial != self._windowTransitionSerial or not self._windowTransitionBusy:
+            self._waitT.stop()
+            return
         self._waitN += 1
         size = None
         try:
             size = self.videoSize() if self.videoSize is not None else None
         except Exception:
-            size = None
+            # An unavailable size is not evidence of a drawn active video.
+            size = (0,0)
         want = self._waitWant
-        if self._videoTarget is not None and not self._videoTarget.full and self._videoTarget.physical:
+        if self._videoTarget is not None and self._videoTarget.physical:
             want = self._videoTarget.physical[2:]
-        ok = size is None or (abs(size[0] - want[0]) <= 2 and abs(size[1] - want[1]) <= 2)
+        ok = size is None or (size[0] > 0 and size[1] > 0 and abs(size[0]-want[0])<=2 and abs(size[1]-want[1])<=2)
         self._waitOk = self._waitOk + 1 if ok else 0
-        if self._waitOk >= 4 or self._waitN >= 40:        # ~4 frames drawn at the new size, at most 0.65 s
-            self._waitT.stop()
-            self._curtain.lift()
-            self._queueResizeCursorRepair()
-            # The independent transition curtain must stay above the player
-            # until it lifts. Now it is safe to raise the real fullscreen.
-            self._updateFullscreenZOrder(force=True)
-            self._cancelFullscreenSettle()
-            self._queueFullscreenZOrder()
+        if (self._waitOk >= 4 and self._windowPaintReady) or self._waitN >= 75:
+            self._finishWindowTransition(serial)
 
     def _mpvWindows(self):
         out = []
@@ -1295,6 +1414,8 @@ class Host(QRasterWindow):
             _log("window", f"Window {st} · {self.width()}×{self.height()}")
         self.stateChanged.emit()
         self._sync()
+        if self.oneWindow and self._ovHwnd and hasattr(self, "_resizeT") and self._childStamp != self._overlaySurfaceStamp():
+            self._resizeT.start()
         self._queueResizeCursorRepair()
         if self._fsOn and not self._min():
             self._watchFullscreen()
@@ -1322,7 +1443,7 @@ class Host(QRasterWindow):
 
     @Slot()
     def toggleFullscreen(self):
-        if self._fsTransition:
+        if self._fsTransition or self._windowTransitionBusy:
             return
         h = self._hwnd()
         if self._fsOn:
@@ -1413,6 +1534,7 @@ class Host(QRasterWindow):
             if was_maximized:
                 self._noAnim(False)
             self._fsTransition = False
+        self._refreshFullscreenChild()
         self._stateChanged()
 
     def _leaveFs(self):
@@ -1435,6 +1557,7 @@ class Host(QRasterWindow):
             self._fsWasMaximized = False
             self._fsNormalRect = self._fsPlacement = None
             self._fsTransition = False
+        self._refreshFullscreenChild()
         self._stateChanged()
 
     @staticmethod

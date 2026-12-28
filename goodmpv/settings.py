@@ -312,7 +312,7 @@ def schema():
                 ["kMute", "key", "Mute", "Turns the sound off or back on.", ["M"]],
             ]),
             _G("Window and pages", [
-                ["kFull", "key", "Fullscreen", "Enters or leaves fullscreen. Double-clicking the video does the same.", ["F", "F11"]],
+                ["kFull", "key", "Fullscreen", "Enters or leaves fullscreen. A video double-click enters fullscreen, or returns to the Library mini-player when already fullscreen.", ["F", "F11"]],
                 ["kEsc", "key", "Leave fullscreen / close a menu", "Closes an open menu, else leaves fullscreen.", ["Esc"]],
                 ["kBack", "key", "Previous page", "Steps back a page: from the player to the library, from a show to the library. Also closes Settings and menus.", ["MouseBack"]],
                 ["kFwd", "key", "Next page", "Goes forward again to the page you stepped back from; a video carries on where it stopped.", ["MouseForward"]],
