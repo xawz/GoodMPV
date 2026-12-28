@@ -296,13 +296,25 @@ class _Curtain(QRasterWindow):
         _u.SetWindowPos(int(self.winId()), wintypes.HWND(-1), -32000, -32000, 1, 1, 0x0010)
 
 
+class _FramePaintRelay(QObject):
+    def __init__(self, host, serial):
+        super().__init__(host)
+        self.host = host
+        self.serial = serial
+        self.active = True
+
+    @Slot()
+    def swapped(self):
+        if self.active:
+            self.host._bridgeFrameOnGui(self.serial)
+
+
 class Host(QRasterWindow):
     closing = Signal()
     stateChanged = Signal()
     videoRegionChanged = Signal()
     videoRegionPixelsChanged = Signal()
     videoBridgePainted = Signal(int)
-    _bridgePaintTick = Signal(int)
     windowTransitionChanged = Signal()
 
     def __init__(self):
@@ -319,10 +331,10 @@ class Host(QRasterWindow):
         self._videoTargetTried = False
         self._videoRegionFailed = False
         self._bridgePaintSerial = -1
-        self._bridgePaintCallback = None
+        self._bridgePaintRelay = None
         self._bridgePaintOverlay = None
         self._bridgePaintCount = 0
-        self._bridgePaintTick.connect(self._bridgeFrameOnGui, Qt.QueuedConnection)
+        self._bridgePaintEpoch = 0
         self._windowTransitionBusy = False
         self._windowTransitionSerial = 0
         self._windowTransitionApplied = False
@@ -330,6 +342,8 @@ class Host(QRasterWindow):
         self._waitSerial = 0
         self.videoBridgePainted.connect(self._windowPaintSettled)
         self._childStamp = None
+        self._childRefreshPending = False
+        self._childRenewing = False
         self._ovHwnd = 0
         self._appActive = True
         self._nativeSizing = False
@@ -521,34 +535,38 @@ class Host(QRasterWindow):
     @Slot()
     def cancelBridgePaint(self):
         overlay = self._bridgePaintOverlay
-        callback = self._bridgePaintCallback
+        relay = self._bridgePaintRelay
+        self._bridgePaintEpoch += 1
         self._bridgePaintSerial = -1
         self._bridgePaintOverlay = None
-        self._bridgePaintCallback = None
+        self._bridgePaintRelay = None
         self._bridgePaintCount = 0
-        if overlay is not None and callback is not None:
-            try:
-                overlay.frameSwapped.disconnect(callback)
-            except (RuntimeError, TypeError):
-                pass
+        if relay is not None:
+            # Disconnecting does not retract an already queued delivery.
+            # Invalidate this immutable receiver first, before any destroy.
+            relay.active = False
+            if overlay is not None:
+                try:
+                    overlay.frameSwapped.disconnect(relay.swapped)
+                except (RuntimeError, TypeError):
+                    pass
+            relay.deleteLater()
 
     @Slot(int)
     def armBridgePaint(self, serial):
         self.cancelBridgePaint()
         overlay = self._overlay
-        if overlay is None or not overlay.isExposed():
+        if (self._zClosing or self._childRenewing or overlay is None
+                or not overlay.isExposed()):
             return
+        relay = _FramePaintRelay(self, serial)
         self._bridgePaintSerial = serial
         self._bridgePaintOverlay = overlay
-        # frameSwapped can be emitted from the render thread. Use a
-        # separate queued Qt signal, never run window/QML work there.
-        def swapped():
-            try:
-                self._bridgePaintTick.emit(serial)
-            except RuntimeError:
-                pass
-        self._bridgePaintCallback = swapped
-        overlay.frameSwapped.connect(swapped, Qt.DirectConnection)
+        self._bridgePaintRelay = relay
+        # Critical: never execute Python on the QQuick render thread. A
+        # DirectConnection callback can contend for the GIL while the GUI is
+        # inside QQuickWindow.destroy(), which waits for that render thread.
+        overlay.frameSwapped.connect(relay.swapped, Qt.QueuedConnection)
         overlay.update()
 
     @Slot(int)
@@ -678,23 +696,42 @@ class Host(QRasterWindow):
         overlay.requestActivate()
 
     def _newChild(self):
-        """(Re)make the interface's native window as a child of ours, covering our client area."""
+        """(Re)make only the interface's native child, not the video target."""
+        if self._childRenewing or self._zClosing:
+            return
+        self._childRenewing = True
         ov = self._overlay
-        hadFocus = ov.isActive() if self._ovHwnd else True
-        self._retireFullscreenMark(self._ovHwnd)
-        self._ovHwnd = 0
-        ov.destroy()
-        ov.setParent(self)
-        ov.setGeometry(0, 0, self.width(), self.height())
-        ov.show()
-        self._ovHwnd = int(ov.winId())
-        self._childSize = (self.width(), self.height())
-        self._childStamp = self._overlaySurfaceStamp()
-        self._queueResizeCursorRepair()
-        _log("window", f"Interface window made at {self._childSize[0]}×{self._childSize[1]}")
-        self._keepOnTop()
-        if hadFocus and self.isActive():
-            ov.requestActivate()
+        pending = self._bridgePaintSerial
+        # A retiring HWND can never certify a new frame. Disarm BEFORE
+        # Qt waits for its render thread inside destroy/reparent.
+        self.cancelBridgePaint()
+        epoch = self._bridgePaintEpoch
+        if self._windowTransitionBusy:
+            self._windowPaintReady = False
+            self._waitOk = 0
+        try:
+            hadFocus = ov.isActive() if self._ovHwnd else True
+            self._retireFullscreenMark(self._ovHwnd)
+            self._ovHwnd = 0
+            ov.destroy()
+            ov.setParent(self)
+            ov.setGeometry(0, 0, self.width(), self.height())
+            ov.show()
+            self._ovHwnd = int(ov.winId())
+            self._childSize = (self.width(), self.height())
+            self._childStamp = self._overlaySurfaceStamp()
+            self._queueResizeCursorRepair()
+            _log("window", f"Interface window made at {self._childSize[0]}x{self._childSize[1]}")
+            self._keepOnTop()
+            if hadFocus and self.isActive():
+                ov.requestActivate()
+        finally:
+            self._childRenewing = False
+        # Preserve an existing mini prepaint request only if QML did not
+        # cancel/supersede it during the recreation. Native curtain proof is
+        # separately armed by _waitTick after the final child is attached.
+        if pending >= 0 and epoch == self._bridgePaintEpoch and self._ovHwnd and not self._zClosing:
+            self.armBridgePaint(pending)
 
     def _overlaySurfaceStamp(self):
         rc = wintypes.RECT()
@@ -702,29 +739,37 @@ class Host(QRasterWindow):
         if self._myHwnd and _u.GetClientRect(self._myHwnd, ctypes.byref(rc)):
             physical = (rc.right - rc.left, rc.bottom - rc.top)
         return ((self.width(), self.height()), physical, float(self.devicePixelRatio()),
-                bool(self._fs()), bool(self._max()))
+                bool(self._fs()))
+
+    def _childSurfaceStable(self):
+        if not self.oneWindow:
+            return True
+        return bool(self._ovHwnd and not self._childRenewing and not self._fsTransition
+                    and not self._childRefreshPending
+                    and (not hasattr(self, "_resizeT") or not self._resizeT.isActive())
+                    and self._childStamp == self._overlaySurfaceStamp())
 
     def _renewChild(self, force=False):
-        # A layered Qt child can retain an opaque/black native swapchain
-        # after a native FRAMECHANGED, even when its logical and physical
-        # size didn't change (maximized on a taskbar-free monitor). Qt's own
-        # grabbed alpha may still be correct, while the actual composite
-        # behind it is black. Recreate only the interface HWND, not mpv.
-        if self._fsTransition and not force:
+        # The old size-only guard missed actual same-size fullscreen
+        # FRAMECHANGED. Recreate once, from this deferred GUI resize task,
+        # never synchronously inside the native fullscreen placement stack.
+        if self._zClosing or self._childRenewing or self._fsTransition:
             return
         if self.oneWindow and self._overlay is not None and self._ovHwnd:
-            if force or self._childStamp != self._overlaySurfaceStamp():
+            refresh = force or self._childRefreshPending or self._childStamp != self._overlaySurfaceStamp()
+            self._childRefreshPending = False
+            if refresh:
                 self._newChild()
 
     def _refreshFullscreenChild(self):
-        # Resize notifications during native fullscreen placement can
-        # describe intermediate rectangles. Refresh once at the final
-        # state, including a same-size maximize/fullscreen change.
-        if self.oneWindow and self._overlay is not None and self._ovHwnd:
+        # Even identical physical sizes can require a fresh native alpha
+        # surface. Coalesce native resize notifications and explicit
+        # fullscreen refresh in the same zero-delay, GUI-only task.
+        if self.oneWindow and self._overlay is not None and self._ovHwnd and not self._zClosing:
+            self._childRefreshPending = True
+            self._windowPaintReady = False
             if hasattr(self, "_resizeT"):
-                self._resizeT.stop()
-            self._syncVideoRegion()
-            self._renewChild(force=True)
+                self._resizeT.start()
 
     def _onWinEvent(self, hook, event, hwnd, idObject, idChild, thread, time):
         if idObject == 0 and hwnd and self._ovHwnd and hwnd != self._ovHwnd and _u.GetParent(hwnd) == self._myHwnd:
@@ -736,7 +781,7 @@ class Host(QRasterWindow):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
-        if self.oneWindow and self._ovHwnd:
+        if self.oneWindow and self._ovHwnd and not self._childRenewing and not self._zClosing:
             self._overlay.setGeometry(0, 0, self.width(), self.height())
             self._resizeT.start()
 
@@ -975,6 +1020,9 @@ class Host(QRasterWindow):
         self.closing.emit()
         self._zClosing = True
         self._cancelWindowTransition()
+        self.cancelBridgePaint()
+        if hasattr(self, "_resizeT"):
+            self._resizeT.stop()
         self._cursorRepairT.stop()
         self._cancelFullscreenSettle()
         self._unwatchFullscreen()
@@ -1219,7 +1267,19 @@ class Host(QRasterWindow):
 
     def _windowPaintSettled(self, serial):
         if self._windowTransitionBusy and serial == -1000-self._windowTransitionSerial:
+            self._windowPaintReady = self._childSurfaceStable()
+
+    def _armWindowPaintWhenStable(self):
+        if not self._windowTransitionBusy or self._zClosing:
+            return
+        if self._overlay is None:
             self._windowPaintReady = True
+            return
+        if not self._childSurfaceStable():
+            self._windowPaintReady = False
+            return
+        if not self._windowPaintReady and self._bridgePaintSerial == -1:
+            self.armBridgePaint(-1000-self._windowTransitionSerial)
 
     def _finishWindowTransition(self, serial):
         if serial != self._windowTransitionSerial or not self._windowTransitionBusy:
@@ -1332,7 +1392,8 @@ class Host(QRasterWindow):
         self._waitWant = (w, h)
         self._waitSerial = serial
         self._windowPaintReady = self._overlay is None
-        self.armBridgePaint(-1000-serial)
+        # A native state change schedules deferred child renewal. Do not
+        # arm frame proof on that retiring surface, even for idle Library.
         self._waitT.start()
 
     def _waitTick(self):
@@ -1342,6 +1403,7 @@ class Host(QRasterWindow):
             self._waitT.stop()
             return
         self._waitN += 1
+        self._armWindowPaintWhenStable()
         size = None
         try:
             size = self.videoSize() if self.videoSize is not None else None

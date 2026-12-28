@@ -1,4 +1,7 @@
 [
+ {"version": "1.3.7", "date": "2026-12-28", "items": [
+  "Serialize native interface recreation and queue playback-surface readiness on the GUI thread to prevent maximize or fullscreen window changes from hanging the app."
+ ]},
  {"version": "1.3.6", "date": "2026-12-28", "items": [
   "Double-click the playing video in fullscreen to return directly to the Library mini-player, keeping the same video and playback position. Double-clicking in a normal player still enters fullscreen.",
   "Repair the native transparent interface after fullscreen state changes, including same-size maximized transitions, and prevent overlapping fullscreen switches from obscuring settled video."
