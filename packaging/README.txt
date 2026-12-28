@@ -1,7 +1,7 @@
 GoodMPV
 =======
 
-1. Unzip this folder anywhere (for example Documents\GoodMPV). Keep the files together.
+1. Extract the entire ZIP anywhere (for example Documents\GoodMPV). Wait for extraction to finish and keep all files together.
 2. Double-click GoodMPV.exe.
 
 The first time, a short setup asks for your name, the folder with your movies and
@@ -38,8 +38,10 @@ only after you choose it; completed/watched movies and uncertain matches are
 not silently reset. Existing watch history and local files are preserved.
 
 Choose Full, Reduced or Off motion in Settings > Library. Full uses the slower
-Shared element poster-to-detail and first-play entrance; the mini handoff keeps
-its separate faster timing. Full follows Windows'
+Shared element poster-to-detail and first-play entrance. Returning from details
+moves only the selected poster to its original Library card; the rest stays
+stationary and fades in together. The mini handoff keeps its separate faster
+timing. Full follows Windows'
 reduced-animation preference when system animations are disabled. While a video
 is playing, Back to Library keeps playback in a floating mini-player. Drag its
 picture or title area to position it and drag an edge or corner to resize it;
@@ -48,6 +50,9 @@ the mini-player stays within the window and saves its size and location. Its
 Expand button restores the full player at the same position; Close stops the
 video. Selecting another video while the mini-player is active expands that
 same player into the main view and preserves the previous viewing progress.
+Double-click a playing fullscreen video to return directly to the Library
+mini-player; double-click the video in a window to enter fullscreen. The
+explicit fullscreen shortcut and button still toggle fullscreen normally.
 The mini-player uses the existing video decoder, not a second player. While
 the native video region changes size, an in-memory frame briefly bridges the
 transition so the renderer cannot show a clipped or misplaced picture; the

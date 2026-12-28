@@ -100,7 +100,8 @@ def run(base,one_window):
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     from goodmpv import paths, console, host as native
     from goodmpv.version import VERSION
-    (base/"media").mkdir()
+    folder=base/"media"/"TV"/"Quiet Fixture";folder.mkdir(parents=True)
+    (folder/"Quiet Fixture S01E01.mkv").write_bytes(b"synthetic metadata only")
     (base/"settings.json").write_text(json.dumps(dict(firstRun=False,seenVersion=VERSION,autoScan=False,autoUpdate=False,
         libPath=str(base/"media"),posters=False,ssAuto=False,ssSync="Off",ssSave=False,subLang="Off",skAuto=False,skLib=False,
         vol=0,startFull=False,onTop="Never",winW=1280,winH=800,oneWindow=one_window)),encoding="utf-8")
@@ -161,15 +162,29 @@ def run(base,one_window):
             move(QPoint(700,500));yield 40
             stale();client_cursor(w.overlay)
             require(w.cursor==w.handle(IDC_ARROW),"moving from native horizontal edge into ordinary Library background repairs sticky resize cursor")
-            toggle=visible("librarySearchToggle");assert toggle is not None
-            move(center(toggle));yield 60
-            # The offscreen backend cannot propagate an item cursor to a
-            # real platform cursor. Verify QML intent, then supply that
-            # effective QWindow shape for actual native handoff code.
-            assert any(i.property("cursorShape")==Qt.PointingHandCursor for i in walk(toggle))
+            # The redesigned header search button is a standard Qt Button
+            # (not a hand-cursor MouseArea). Use a visible actual Library
+            # card/control with explicit hand intent for that same check.
+            hand=None
+            for _ in range(100):
+                for i in walk(hub):
+                    if not (i.isVisible() and i.isEnabled() and i.width()>0 and i.height()>0
+                            and i.property("cursorShape")==Qt.PointingHandCursor):
+                        continue
+                    p=center(i)
+                    if 10<p.x()<root.width()-10 and 10<p.y()<root.height()-10:
+                        hand=i;break
+                if hand is not None:break
+                yield 25
+            assert hand is not None,"no visible Library control with hand intent"
+            move(center(hand));yield 60
+            # Offscreen cannot propagate the QML item's cursor to the
+            # platform. Verify its real intent before supplying the shape.
+            assert hand.property("cursorShape")==Qt.PointingHandCursor
             root.setCursor(QCursor(Qt.PointingHandCursor))
             stale();client_cursor(w.overlay)
-            require(w.cursor==w.handle(IDC_HAND),"sticky native resize restores the expected Qt hand cursor for Library search button")
+            require(w.cursor==w.handle(IDC_HAND),"sticky native resize restores the expected Qt hand cursor for a Library control")
+            toggle=visible("librarySearchToggle");assert toggle is not None
             QTest.mouseClick(root,Qt.LeftButton,Qt.NoModifier,center(toggle));yield 250
             field=visible("librarySearchField");assert field is not None
             move(center(field));yield 60

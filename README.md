@@ -5,13 +5,29 @@ A compact video player for Windows, based on [mpv](https://mpv.io), with a local
 ## Download
 
 1. Get **GoodMPV-windows.zip** from the [latest release](../../releases/latest).
-2. Unzip it somewhere like Documents and open **GoodMPV.exe**.
+2. Extract the entire ZIP somewhere like Documents. Wait for extraction to finish, keep all files together, and open **GoodMPV.exe**.
 
 Windows may say "Windows protected your PC" because the app isn't signed. Press "More info", then "Run anyway".
 
 GoodMPV checks for updates and can install them in place. To check manually, go to **Settings > General > Check for updates**.
 
 Your settings, accounts and history stay in the `data` folder next to GoodMPV.exe. Keep that folder when updating or moving your installation; share the original download, not your personal app folder.
+
+## What's new in 1.3.7
+
+This cumulative release includes the changes since 1.2.13.
+
+- **Five native Library layouts:** Classic, Sidebar, Cinema, Control Room and Poster Wall in Settings > Library. They share your local Library and connected account data, with no browser engine. The Library header includes Back, Forward, Home and searchable local/online results; Ctrl+F focuses search.
+- **Floating mini-player:** Back to Library keeps the same video playing. Drag or resize the floating 16:9 window; its preferred position and size are remembered. Expand restores playback, Close stops it, and selecting another video expands the existing player while preserving prior progress. Double-click a playing fullscreen video to return directly to the mini-player; double-click in a window enters fullscreen. The explicit fullscreen shortcut and button still toggle fullscreen normally.
+- **Motion:** Full, Reduced and Off are selectable. Full uses a shared poster-to-detail reveal and artwork-to-player entrance. Returning from details moves only the selected poster back to its exact original Library card while the rest of the page stays still and fades in together. A temporary in-memory video frame bridges a native size transition; the same decoder and playback clock continue beneath it.
+- **Watch lists and progress:** Separate Dropped shelf for TV/anime, On hold and Plan to Watch actions for exact supported titles, and optional catch-up when manually marking an episode watched. Released, unwatched premieres can appear in My List; unannounced or undated placeholders do not count as released episodes. Exact anime MyAnimeList rating links are available when known.
+- **Library management:** Rescan & Rename recognizes versioned episode codes and coherent selected series groups. It retains its preview/confirm, conflict protection and local NTFS safeguards.
+- **Account requests:** Shared Simkl request pacing and quota handling avoid repeated idle polling. The Console shows an allowance only when returned by the provider, otherwise Unknown, and reports local request/cache counts separately.
+- **Playback/window reliability:** Repaired maximized fullscreen placement, black video after fullscreen changes, click-overlap races, incorrect video scaling during mini-player handoffs, and an interface-recreation hang during maximize. The transparent native interface is recreated after the final window placement without replacing the video decoder.
+
+The native mini-player requires the Windows video target and GPU Qt rendering. Unsupported configurations keep the existing stop-and-return behavior. A brief transition frame can be static while playback continues.
+
+See the [1.3.7 release notes](../../releases/tag/v1.3.7) for the full cumulative summary.
 
 ## What's new in 1.2.13
 

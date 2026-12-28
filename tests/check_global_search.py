@@ -305,8 +305,8 @@ def run(args, base):
                     "blank outside click leaves empty search expanded but defocused, no online request")
 
             yield from focus_field()
-            settings_button = next(i for i in walk(hub) if i.isVisible() and i.property("icon") == "settings"
-                                   and i.property("tip") == "Settings")
+            settings_button = find("librarySettingsButton")
+            assert settings_button is not None and settings_button.isVisible()
             click(settings_button)
             yield from wait(lambda: bool(root.property("settingsOpen")) and not field_focused(),
                             "empty search click through to Settings")

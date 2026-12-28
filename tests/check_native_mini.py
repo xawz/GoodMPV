@@ -1,5 +1,13 @@
 """Native mini-player regression through the actual GoodMPV entrypoint.
 
+Historical pre-frame-bridge passive-window fixture. Starting with 1.3.4,
+the moving native video cover requires real rendered swap proof, which
+these deliberately invisible windows cannot provide. Use the current
+private-desktop check_recorded_composite_134_ui.py (including --tracks-only
+for selected external silent audio and SRT continuity) and
+check_fullscreen_click_136_ui.py for authoritative live-render regression.
+Retained for historical behavior; existing assertions are unchanged.
+
 Uses only a synthetic silent MKV, a temporary profile, transparent passive
 windows, and local QTest input. The fixture does not touch the desktop focus,
 real taskbar, actual media, or real network. Only initial QML visibility is

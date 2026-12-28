@@ -50,7 +50,7 @@ def setup(base,offline):
         (base/"mal_list.json").write_text(json.dumps(dict(user="SyntheticMAL",items=[malt],at=time.time())),encoding="utf-8")
         cache=base/"simkl_info";cache.mkdir()
         for sid in SK_META:
-            d=skdoc(sid);k="movies" if sid==MOVIE else "tv";eps=[] if sid==MOVIE else [dict(type="episode",season=1,episode=n,title=f"Episode {n}",aired=True) for n in range(1,4)]
+            d=skdoc(sid);k="movies" if sid==MOVIE else "tv";eps=[] if sid==MOVIE else [dict(type="episode",season=1,episode=n,title=f"Episode {n}",aired=True,date="2026-01-01T00:00:00Z") for n in range(1,4)]
             (cache/f"{sid}.json").write_text(json.dumps(dict(at=time.time(),kind=k,show=d,eps=eps)),encoding="utf-8")
         (cache/f"{-MAL}.json").write_text(json.dumps(dict(at=time.time(),kind="anime",show=dict(title=ANIME,year=1998,status="ended",ids={"mal":MAL},poster="",runtime=24),eps=[dict(type="episode",season=1,episode=n,title=f"Episode {n}",aired=True,mal=MAL,malEp=n) for n in range(1,27)])),encoding="utf-8")
     (base/"settings.json").write_text(json.dumps(cfg),encoding="utf-8")
@@ -61,6 +61,7 @@ def phase(base,mode):
     os.environ.update(GOODMPV_HOME=str(base),GOODMPV_SELFTEST=str(base))
     sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
     from goodmpv import paths,console,library,netcache
+    paths.LIB=os.environ.get("GOODMPV_TEST_LIB",paths.LIB)
     media=base/"media";title=OFFLINE_TITLE if offline else TITLE
     p=next(media.rglob("*.mkv"));original={str(v):v.read_bytes() for v in media.rglob("*") if v.is_file()}
     provider_path=base/"fixture-provider.json";statuses=json.loads(provider_path.read_text(encoding="utf-8")) if not offline else {};initial=dict(statuses)
@@ -90,7 +91,7 @@ def phase(base,mode):
                 kind=u.path.rsplit("/",1)[-1];out=[]
                 for r in skremote(statuses):
                     if r["kind"]!=kind:continue
-                    out.append(dict(**({"movie":skdoc(r["ids"]["simkl"])} if kind=="movies" else {"show":skdoc(r["ids"]["simkl"])}),status=r["status"],total_episodes_count=r["total"],watched_episodes_count=r["count"],last_watched=r["last"],next_to_watch=r["next"],last_watched_at=r["lastAt"],seasons=[{"number":1,"episodes":[{"number":1}]}] if r["count"] else []))
+                    out.append(dict(**({"movie":skdoc(r["ids"]["simkl"])} if kind=="movies" else {"show":skdoc(r["ids"]["simkl"])}),status=r["status"],total_episodes_count=r["total"],watched_episodes_count=r["count"],not_aired_episodes_count=r["notAired"],last_watched=r["last"],next_to_watch=r["next"],last_watched_at=r["lastAt"],seasons=[{"number":1,"episodes":[{"number":1}]}] if r["count"] else []))
                 return reply({kind:out})
             if "calendar" in u.path:return reply([])
             if u.path=="/search/file":return reply({"type":"episode","show":skdoc(LOCAL),"episode":{"season":1,"episode":1}})
@@ -99,7 +100,7 @@ def phase(base,mode):
             for sid in SK_META:
                 kind="movies" if sid==MOVIE else "tv"
                 if u.path==f"/{kind}/{sid}":return reply(skdoc(sid))
-                if u.path==f"/{kind}/episodes/{sid}":return reply([dict(type="episode",season=1,episode=n,title=f"Episode {n}",aired=True) for n in range(1,4)])
+                if u.path==f"/{kind}/episodes/{sid}":return reply([dict(type="episode",season=1,episode=n,title=f"Episode {n}",aired=True,date="2026-01-01T00:00:00Z") for n in range(1,4)])
         if u.netloc=="api.myanimelist.net":
             if u.path==f"/v2/anime/{MAL}/my_list_status" and method in ("PUT","PATCH"):
                 data=urllib.parse.parse_qs(raw.decode());writes.append(("mal",data));to=data["status"][0];changed(-MAL,to)

@@ -102,7 +102,7 @@ def run(args, base):
                             show=dict(title="Synthetic Series", year=2020, ids={"simkl": sid},
                                       status="airing", runtime=24, poster=""),
                             eps=[dict(type="episode", season=1, episode=n, title=f"Episode {n}",
-                                      aired=True) for n in range(1, 6)])
+                                      aired=True, date="2026-01-01T00:00:00Z") for n in range(1, 6)])
         simkl.remote = [dict(ids={"simkl": sid}, title="Synthetic Series", kind="shows", year=2020,
                              poster="", status="watching", total=5, count=2, notAired=0,
                              watched=[[1, 1], [1, 2]], next="S01E03", last="S01E02",
@@ -217,12 +217,12 @@ def run(args, base):
             si._remote[sid]["next"] = "S01E03"
             si._makeLists()
             si._bump()
-            yield from wait(lambda: card_ep() == 3 and card() is not None and
-                            not named(card(), "libraryArBadge"), "stale watched Home target suppressed")
+            yield from wait(lambda: card_ep() == 5 and card() is not None,
+                            "stale watched pointer corrected to exact released E05")
             pulse()
             yield 180
-            require(not named(card(), "libraryArBadge") and calls[3] == 1,
-                    "stale watched Home next cannot show cached logo or trigger a new check")
+            require(card_ep() == 5 and calls[3] == 1,
+                    "stale watched Home next cannot show the E03 cached logo or trigger a new E03 check")
             require(calls == Counter({3: 1, 5: 1}) and not probes and not unexpected,
                     "no watched checks, only exact unwatched E03/E05, zero real network")
 

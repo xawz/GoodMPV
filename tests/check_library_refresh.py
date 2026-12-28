@@ -49,7 +49,7 @@ class LibraryRefreshTests(unittest.TestCase):
         lib._prunePictures = prune
         lib._startThumbs = lambda: None
         lib.startPosters = lambda: None
-        lib._readTags = lambda files, root: ({}, {f: 1 for f in files})
+        lib._readTags = lambda files, root, scope=None: ({}, {f: 1 for f in files})
         return lib
 
     def scan(self, lib=None):
@@ -104,8 +104,8 @@ class LibraryRefreshTests(unittest.TestCase):
         previous = self.snapshot()
         walk = self.lib._walk
         offline = self.root.with_name("Disconnected")
-        def disconnect(root, art):
-            files = walk(root, art)
+        def disconnect(root, art, recurse=True):
+            files = walk(root, art, recurse=recurse)
             self.root.rename(offline)
             return files
         try:

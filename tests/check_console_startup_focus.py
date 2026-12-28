@@ -177,7 +177,7 @@ def run(base, one, baseline=False):
             require(opened(),"closing search returns shortcut ownership without click")
             close_if_open();yield 100
             # Settings and rename modal must keep their own shortcut scopes.
-            click(named("Settings"));yield from wait(lambda:root.property("settingsOpen"),"click Settings")
+            click(item("librarySettingsButton"));yield from wait(lambda:root.property("settingsOpen"),"click Settings")
             press();yield 100
             require(not opened(),"ordinary Settings key does not open console through overlay")
             cmd("tab:library");yield 250

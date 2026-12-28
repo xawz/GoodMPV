@@ -1,4 +1,10 @@
 """Expanded episode-placeholder recognition through the real GoodMPV Library UI.
+Historical pre-1.2.11 UI fixture: the editable-title/header-button workflow
+was replaced by exact catalog selection and Settings > Library > Rescan &
+Rename. For the current supported UI use check_versioned_rename_ui.py
+--all-patterns, check_rename_redesign_ui.py, and the pure planner/bridge
+regressions; this older fixture is retained only as historical evidence.
+
 
 Offscreen Qt, actual main.main / QML / Library scanner and rename backend.
 Unique temporary fixtures only; no desktop input, real media/accounts, network,

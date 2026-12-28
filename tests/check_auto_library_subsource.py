@@ -134,7 +134,7 @@ def run(args, base):
         if path=="/sync/all-items/shows":
             return {"shows":[
                 {"show":{"title":TITLE,"year":2020,"ids":{"simkl":SID},"poster":""},
-                 "status":"watching","watched_episodes_count":2,"total_episodes_count":4,
+                 "status":"watching","watched_episodes_count":2,"total_episodes_count":4,"not_aired_episodes_count":0,
                  "next_to_watch":"S01E02","last_watched":"S01E04",
                  "last_watched_at":dt.datetime.now(dt.timezone.utc).isoformat(),
                  "seasons":[{"number":1,"episodes":[{"number":1},{"number":4}]}]}
@@ -231,7 +231,7 @@ def run(args, base):
         svc._stillsBusy=True
         si._mem[SID]=dict(at=time.time(),kind="tv",
             show=dict(title=TITLE,year=2020,ids={"simkl":SID},status="airing",runtime=24,poster=""),
-            eps=[dict(type="episode",season=1,episode=n,title=f"Episode {n}",aired=True) for n in range(1,5)])
+            eps=[dict(type="episode",season=1,episode=n,title=f"Episode {n}",aired=True,date="2026-01-01T00:00:00Z") for n in range(1,5)])
 
         def named(parent,name):
             return [i for i in walk(parent) if i.objectName()==name] if parent is not None else []

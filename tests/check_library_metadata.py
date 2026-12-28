@@ -183,6 +183,7 @@ class PosterJobsTests(unittest.TestCase):
                 _items={"movies": [x, dict(x)]}, _meta={}, _metaDirty=False,
                 _folderArt=lambda _: "", _has=lambda _: False, posterFor=lambda _: out,
                 _metaGet=lambda _: {}, _postersBusy=False, _posterDone=signal,
+                _posterAllowed=frozenset((out,)),
                 _onPoster=lambda: None, posterSource=provider,
             )
 

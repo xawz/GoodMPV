@@ -51,13 +51,15 @@ def run(args):
         console._real_urlopen = no_network
 
         # Distinct local artwork for each route; no URL can escape to a server.
-        def poster(name, color):
+        def poster(name, color, target=None):
             image = QImage(80, 120, QImage.Format_RGB32)
             image.fill(QColor(color))
-            p = base / (name + ".png")
+            p = target if target is not None else base / (name + ".png")
             assert image.save(str(p))
-            return p.as_uri()
-        art_local = poster("local-show", "#266E88")
+            return "file:///" + p.as_posix() if target is not None else p.as_uri()
+        # The startup scan rediscovers actual folder artwork rather than
+        # retaining a cache-only poster outside the fixture library.
+        art_local = poster("local-show", "#266E88", (base / "media" / FILES["e1"]).parent / "poster.png")
         art_recent = poster("remote-recent", "#98395D")
         art_next = poster("remote-next", "#467F39")
         art_by_key = {"local": art_local, "recent": art_recent, "next": art_next}

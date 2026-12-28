@@ -1,4 +1,6 @@
-"""Actual offscreen GoodMPV entrypoint regression for the user's 24-file folder.
+"""Actual offscreen GoodMPV entrypoint regression for the 24-file versioned group.
+Run with --all-patterns for supported older numeric/parenthesized/prefix families
+through the current exact catalog picker, preview, confirm and Undo UI.
 Only synthetic media/profile, local fake catalog responses and Qt window events.
 """
 import io,json,os,sys,tempfile,time,traceback,urllib.parse,urllib.request
@@ -15,7 +17,22 @@ from PySide6.QtTest import QTest
 from check_ar_status_integration import walk,variant
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 
-def run(base):
+# The three historical pre-catalog UI scripts used editable show titles.
+# Exercise their supported numbered families through the current picker instead.
+FAMILIES={
+    'versioned':([f's02E{i}v2.mkv' for i in range(1,25)],'2',2),
+    'bare-26':([f'{i:02d}.mkv' for i in range(1,27)],'',2),
+    '0-parens':([f'0 ({i}).mkv' for i in (1,2,3)],'',2),
+    'season-parens':([f's01 ({i}).mkv' for i in (1,2,3)],'1',1),
+    'parenthesized':([f'({i:02d}).mkv' for i in (1,2,3)],'',2),
+    'letter-prefix':([f'A{i:02d}.mkv' for i in (1,2,3)],'',2),
+    'episode-label':([f'Episode {i}.mkv' for i in (1,2,3)],'',2),
+}
+
+def run(base,family='versioned'):
+    names,season_hint,season=FAMILIES[family]
+    n=len(names)
+    sidecars=[Path(names[0]).with_suffix('.ar.srt').name,Path(names[-1]).with_suffix('.en.ass').name]
     os.environ.update(GOODMPV_HOME=str(base),GOODMPV_SELFTEST=str(base))
     from goodmpv import console,library,netcache,paths
     # Worktrees may omit the untracked bundled mpv DLL; the test runner can
@@ -24,9 +41,9 @@ def run(base):
         paths.LIB=os.environ["GOODMPV_TEST_LIB"]
     from goodmpv.version import VERSION
     rootdir=base/'media'; group=rootdir/'TV'/'New folder'; mixed=rootdir/'TV'/'New folder (2)'; group.mkdir(parents=True);mixed.mkdir(parents=True)
-    for directory,names in [(group,[f's02E{i}v2.mkv' for i in range(1,25)]+['s02E1v2.ar.srt','s02E24v2.en.ass','notes.txt']),
-                           (mixed,['S02E01v2.mkv','S03E02v3.mkv','1917.mkv'])]:
-        for name in names:(directory/name).write_bytes(('synthetic '+name).encode())
+    for directory,entries in [(group,names+sidecars+['notes.txt']),
+                             (mixed,['S02E01v2.mkv','S03E02v3.mkv','1917.mkv'])]:
+        for name in entries:(directory/name).write_bytes(('synthetic '+name).encode())
     def snapshots():return {p:p.read_bytes() for p in rootdir.rglob('*') if p.is_file()}
     original=snapshots()
     cache=[]
@@ -41,8 +58,8 @@ def run(base):
     class Reply(io.BytesIO):
         def __init__(self,data):super().__init__(data);self.headers={'Content-Length':str(len(data))};self.status=200
     def reply(obj):return Reply(json.dumps(obj).encode())
-    sid=87612; title='Fixture Versioned Series'; year=2020
-    doc=dict(title=title,year=year,ids={'simkl':sid,'simkl_id':sid},type='tv',kind='tv',endpoint_type='tv',poster='',status='ended',runtime=24,ratings={'simkl':{'rating':8.5}},total_episodes=24)
+    sid=87612; title='Fixture '+family.replace('-',' ').title()+' Series'; year=2020
+    doc=dict(title=title,year=year,ids={'simkl':sid,'simkl_id':sid},type='tv',kind='tv',endpoint_type='tv',poster='',status='ended',runtime=24,ratings={'simkl':{'rating':8.5}},total_episodes=n)
     def urlopen(req,*args,**kwargs):
         url=req.full_url if hasattr(req,'full_url') else str(req);u=urllib.parse.urlsplit(url);method=req.get_method() if hasattr(req,'get_method') else 'GET';q=urllib.parse.parse_qs(u.query)
         if u.netloc=='api.simkl.com':
@@ -50,7 +67,7 @@ def run(base):
             if u.path.startswith('/search/'):
                 queries.append(q.get('q',[''])[0]);return reply([doc] if q.get('q',[''])[0]==title else [])
             if u.path==f'/tv/{sid}':return reply(doc)
-            if u.path==f'/tv/episodes/{sid}':return reply([dict(type='episode',season=2,episode=e,title=f'Episode {e}',aired=True) for e in range(1,25)])
+            if u.path==f'/tv/episodes/{sid}':return reply([dict(type='episode',season=season,episode=e,title=f'Episode {e}',aired=True) for e in range(1,n+1)])
             if u.path=='/sync/activities':return reply({'all':'synthetic'})
             if u.path.startswith('/sync/all-items/'):return reply({u.path.rsplit('/',1)[-1]:[]})
             if u.path.startswith('/calendar/'):return reply([])
@@ -94,7 +111,7 @@ def run(base):
             QTest.mouseClick(win,Qt.LeftButton,Qt.NoModifier,o.mapToScene(QPointF(o.width()/2,o.height()/2)).toPoint())
         def cases():
             yield from wait(lambda:not lib.scanning and lib.scanState=='ready','initial real library scan')
-            require(sum(r['folder']==str(group) for r in lib.unresolvedVideos)==24,'actual startup scanner identifies all 24 versioned files')
+            require(sum(r['folder']==str(group) for r in lib.unresolvedVideos)==n,f'actual startup scanner identifies all {n} {family} files')
             require({x['title'] for x in lib._items['movies']}=={'1917'},'stale individual movie cards replaced, real film remains')
             win.setProperty('selftestCmd','settings');yield from wait(lambda:win.property('settingsOpen') and item('shortcutSettingsPanel') is not None,'settings')
             win.setProperty('selftestCmd','tab:library');yield from wait(lambda:item('libraryRenameSettingsAction') is not None,'rename settings action');click(item('libraryRenameSettingsAction'))
@@ -104,19 +121,20 @@ def run(base):
             require(any(r['fileName']=='1917.mkv' for r in val(dlg(),'displayedFiles')),'unrelated movie still individually selectable')
             evaluate(dlg(),'browseFolder('+json.dumps(str(group))+')');yield 150
             groups=val(dlg(),'displayedGroups');ix=next(i for i,r in enumerate(groups) if r['folder']==str(group))
-            require(groups[ix]['count']==24 and groups[ix]['season']=='2','manual Choose Folder shows exactly one coherent 24-video season group')
+            require(groups[ix]['count']==n and groups[ix]['season']==season_hint,f'manual Choose Folder shows exactly one coherent {n}-video {family} group')
             yield from wait(lambda:item(f'libraryRenameCandidate-{ix}') is not None,'group card');click(item(f'libraryRenameCandidate-{ix}'));yield 120
-            require(dlg().property('stage')=='identify' and len(val(dlg(),'selectedRows'))==24,'group card selects every existing episode in one action')
+            require(dlg().property('stage')=='identify' and len(val(dlg(),'selectedRows'))==n,'group card selects every existing episode in one action')
             item('libraryRenameCatalogQuery').setProperty('text',title);click(item('libraryRenameCatalogSearch'));yield from wait(lambda:catalog.property('state')=='ready' and bool(val(dlg(),'resultRows')),'mocked catalog result');yield 100
             click(item('libraryRenameCatalogResult-0'));yield from wait(lambda:item('libraryRenameFileSeason') is not None,'mapping season')
-            require(str(item('libraryRenameFileSeason').property('text'))=='2' and item('libraryRenameFileEpisode') is None,'shared exact season is prefilled; no individual numbering field')
+            require(str(item('libraryRenameFileSeason').property('text'))==season_hint and item('libraryRenameFileEpisode') is None,'appropriate explicit season prompt or exact season prefill; no individual numbering field')
+            if not season_hint:item('libraryRenameFileSeason').setProperty('text',str(season))
             click(item('libraryRenameAddFile'));yield 150
-            require(len(val(dlg(),'drafts'))==24,'one selected Simkl identity adds 24 exact episode mappings')
+            require(len(val(dlg(),'drafts'))==n,f'one selected Simkl identity adds {n} exact episode mappings')
             click(item('libraryRenamePreview'));yield from wait(lambda:item('libraryRenameApply') is not None and item('libraryRenameApply').isEnabled(),'preview')
             preview=val(dlg(),'preview');mapping={row['oldName']:row['newName'] for row in preview['rows']}
-            expected={f's02E{i}v2.mkv':f'{title} ({year}) S02E{i:02d}.mkv' for i in range(1,25)}
-            expected.update({'s02E1v2.ar.srt':f'{title} ({year}) S02E01.ar.srt','s02E24v2.en.ass':f'{title} ({year}) S02E24.en.ass'})
-            require(preview['videos']==24 and preview['sidecars']==2 and mapping==expected and snapshots()==original,'exact QML preview covers 24 files and two companions with no disk writes')
+            expected={old:f'{title} ({year}) S{season:02d}E{i:02d}.mkv' for i,old in enumerate(names,1)}
+            expected.update({sidecars[0]:f'{title} ({year}) S{season:02d}E01.ar.srt',sidecars[1]:f'{title} ({year}) S{season:02d}E{n:02d}.en.ass'})
+            require(preview['videos']==n and preview['sidecars']==2 and mapping==expected and snapshots()==original,f'exact QML preview covers {n} files and two companions with no disk writes')
             click(item('libraryRenameApply'));yield from wait(lambda:dlg().property('stage')=='result' and not lib.scanning,'confirmed result')
             require((val(dlg(),'outcome') or {}).get('ok') and all((group/new).read_bytes()==original[group/old] for old,new in expected.items()),'actual QML confirm completes precise temporary rename')
             require(all(p.read_bytes()==data for p,data in original.items() if p.parent==mixed or p.name=='notes.txt'),'mixed folder and unrelated notes unchanged')
@@ -130,7 +148,19 @@ def run(base):
             except Exception:errors.append(traceback.format_exc());print(errors[-1],flush=True);QGuiApplication.instance().quit()
         QTimer.singleShot(250,step)
     with patch.object(main,'_selftest',selftest),patch.object(main,'Host',OffscreenHost),patch.object(main.player.mpv,'MPV',NullOutputs),patch.object(library.Library,'_startThumbs',lambda self:None),patch.object(library.Library,'wantStills',lambda *a:None),patch.object(console,'_real_urlopen',urlopen),patch.object(urllib.request,'urlopen',urlopen),patch.object(netcache._Manager,'createRequest',qreq):rc=main.main()
-    print(len(checks),'actual entrypoint versioned group UI checks passed',flush=True)
+    print(len(checks),f'actual entrypoint {family} group UI checks passed',flush=True)
     return bool(rc or errors or unexpected or writes or not checks)
 if __name__=='__main__':
-    with tempfile.TemporaryDirectory(prefix='GoodMPV-versioned-UI-',ignore_cleanup_errors=True) as tmp:sys.exit(int(run(Path(tmp))))
+    import argparse,subprocess
+    args=argparse.ArgumentParser(description=__doc__)
+    args.add_argument('--family',choices=FAMILIES,default='versioned')
+    args.add_argument('--all-patterns',action='store_true')
+    arg=args.parse_args()
+    if arg.all_patterns:
+        for family in FAMILIES:
+            code=subprocess.call([sys.executable,'-B',str(Path(__file__).resolve()),'--family',family])
+            if code:sys.exit(code)
+        print(f'{len(FAMILIES)} current catalog group UI families passed',flush=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix='GoodMPV-group-UI-',ignore_cleanup_errors=True) as tmp:
+            sys.exit(int(run(Path(tmp),arg.family)))

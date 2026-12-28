@@ -471,6 +471,25 @@ def worker(a):
             e=row(old_path);yield from fit_art(e);origin=art_rect(e)
             yield from playframes(lambda:click(e),'first-play',None,'A',origin,True)
             require(samepath(video.property('loadedPath'),old_path),'actual exact S02E05 loaded')
+            if a.tracks_only:
+                # This focused replay uses the actual rendered native bridge,
+                # not the earlier passive-window mini fixture that cannot paint.
+                import wave
+                silence=p/'qa-silent-track.wav';subtitle=p/'qa-track.srt'
+                with wave.open(str(silence),'wb') as wav:
+                    wav.setnchannels(1);wav.setsampwidth(2);wav.setframerate(8000)
+                    wav.writeframes(bytes(8000*60*2))
+                subtitle.write_text('1\n00:00:00,000 --> 00:00:55,000\nSynthetic track continuity\n',encoding='utf-8')
+                video.mpv.command('audio-add',str(silence),'select')
+                video.mpv.command('sub-add',str(subtitle),'select')
+                def selected():
+                    return (video.mpv._get_property('aid'),video.mpv._get_property('sid'))
+                yield from wait(lambda:all(isinstance(v,int) and v>0 for v in selected()),'selected external test tracks')
+                track_ids=selected()
+                tracks=video.mpv._get_property('track-list')
+                require(all(any(t.get('type')==kind and t.get('id')==ident and t.get('selected') and t.get('external') for t in tracks) for kind,ident in zip(('audio','sub'),track_ids)),'exact externally supplied silent audio and subtitle tracks selected')
+                require(str(video.mpv._get_property('current-ao'))=='null','actual selected audio routes to null output')
+
             video.seekTo(9.);yield from wait(lambda:8.5<float(video.property('position'))<11,'old seek exact')
             def minimize():
                 root.setProperty('uiShown',True);yield 180
@@ -488,6 +507,17 @@ def worker(a):
             drag(find('miniResize-NW'),-76,-43);yield 200;mini2=stage()
             require(abs(mini2[2]-mini1[2])>30,'actual mini corner resize changes width')
             im=own_native('mini-drag-resize');require(marker(im,mini2)[0]=='A','actual resized mini shows accurate native quadrants')
+            if a.tracks_only:
+                require(selected()==track_ids,'same exact selected audio/subtitle IDs through minimize/drag/resize')
+                before=float(video.property('position'));expand=find('miniExpand')
+                QTest.mouseMove(root,expand.mapToScene(QPointF(expand.width()/2,expand.height()/2)).toPoint());yield 150
+                yield from playframes(lambda:click(expand),'selected-track-expand','A','A',mini2,False)
+                require(selected()==track_ids,'same exact selected audio/subtitle IDs through full expansion')
+                require(samepath(video.property('loadedPath'),old_path) and float(video.property('position'))>=before-.2,'same playback file and unreset clock after actual native expansion')
+                require(str(video.mpv._get_property('current-ao'))=='null','audio stays on null output after expansion')
+                require(not requests,'no external network or account mutation')
+                return
+
             # Navigate while old mini remains live; exact lower airing title.
             if hub.property('page')=='show':
                 yield from navframes(lambda:click(find('libraryBackTitle')),'mini-home')
@@ -570,6 +600,7 @@ def supervise(a):
             if a.alt_play_only:args.append('--alt-play-only')
             if a.shots:args.extend(['--shots',a.shots])
             if a.switch_only:args.append('--switch-only')
+            if a.tracks_only:args.append('--tracks-only')
             si=STARTUP();si.cb=C.sizeof(si);si.lpDesktop=name;pi=PROCINFO();cmd=C.create_unicode_buffer(subprocess.list2cmdline(args))
             if not k.CreateProcessW(sys.executable,cmd,None,None,False,0x08000400,None,a.source,C.byref(si),C.byref(pi)):raise C.WinError(C.get_last_error())
             handle=pi.hProcess;k.CloseHandle(pi.hThread)
@@ -593,6 +624,6 @@ def supervise(a):
 def main():
     ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--source',required=True);ap.add_argument('--preview',required=True)
     ap.add_argument('--lib-dir',required=True);ap.add_argument('--one-window',action='store_true');ap.add_argument('--shots')
-    ap.add_argument('--worker',action='store_true');ap.add_argument('--profile');ap.add_argument('--layout-only',action='store_true');ap.add_argument('--alt-play-only',action='store_true');ap.add_argument('--switch-only',action='store_true')
+    ap.add_argument('--worker',action='store_true');ap.add_argument('--profile');ap.add_argument('--layout-only',action='store_true');ap.add_argument('--alt-play-only',action='store_true');ap.add_argument('--switch-only',action='store_true');ap.add_argument('--tracks-only',action='store_true',help='Exercise selected external silent audio/SRT through the actual painted native mini bridge')
     a=ap.parse_args();return worker(a) if a.worker else supervise(a)
 if __name__=='__main__':sys.exit(main())

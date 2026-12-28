@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import QCoreApplication
@@ -38,6 +39,9 @@ class FakeMPV:
         return register
 
     def __getitem__(self, name):
+        return self.values.get(name)
+
+    def _get_property(self, name):
         return self.values.get(name)
 
     def command(self, *args):
@@ -121,10 +125,25 @@ class SizeNotifyTests(unittest.TestCase):
         self.apply("video-params", {"w": 1920, "h": 1080})
         self.assertEqual([[1920, 1080]], self.dimensions)
 
-        def loaded():
+        serial = 0
+
+        def loaded(stale=False):
+            # The real mpv event stream provides an exact start-file playlist
+            # ID before file-loaded. The current native playlist may already
+            # have advanced by the time a queued worker callback arrives.
+            nonlocal serial
+            serial += 1
+            self.core.values.update({"playlist": [{"id": serial}], "playlist-pos": 0})
+            entry = serial - 1 if stale else serial
+
+            def worker():
+                self.core.events["start-file"](
+                    SimpleNamespace(data=SimpleNamespace(playlist_entry_id=entry)))
+                self.core.events["file-loaded"](None)
+
             # Real registration through the mpv decorator on MpvItem; event
             # callback executes on a worker, fit must be emitted on Qt thread.
-            th = threading.Thread(target=lambda: self.core.events["file-loaded"](None))
+            th = threading.Thread(target=worker)
             th.start()
             th.join(2)
             self.assertFalse(th.is_alive())
@@ -143,6 +162,10 @@ class SizeNotifyTests(unittest.TestCase):
         self.core.values.update(path="fixture-three.mkv", **{"video-params": {"w": 1280, "h": 720}})
         loaded()
         self.assertEqual((gui, 1280, 720), self.fits[-1])
+        self.assertEqual(3, len(self.fits))
+        # Same filename can now be a different playlist entry. A stale
+        # file-loaded callback must not certify/fit the new entry.
+        loaded(stale=True)
         self.assertEqual(3, len(self.fits))
         # No valid active video: no fit despite a file-loaded callback.
         self.core.values["idle-active"] = True

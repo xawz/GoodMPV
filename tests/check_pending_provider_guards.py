@@ -99,7 +99,9 @@ class GuardTests(unittest.TestCase):
         self.paths.clear()
         sim = SimpleNamespace(_lib=self.lib, _connected=lambda: True,
                               _matches={}, _asked=set(), _picked=lambda p: None,
-                              _bg=Mock(), _refreshCur=Mock())
+                              _bg=Mock(), _refreshCur=Mock(), _cid=lambda: "fixture-client",
+                              _token=lambda: "fixture-token", _matchRetry={})
+        sim._canIdentify = lambda p: Simkl._canIdentify(sim, p)
         self.assertEqual(Simkl.matchFor(sim, path), "")
         self.paths.add(path)
         _, callback = sim._bg.call_args.args
