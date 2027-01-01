@@ -54,6 +54,9 @@ def decode(raw):
                 except UnicodeDecodeError:
                     continue
             return raw.decode("utf-8", "replace"), "utf-8"
+    # ASCII maps to the same characters in both legacy code pages.
+    if text.isascii():
+        return text, how
     # valid UTF-8 – but is it Arabic that was turned into gibberish and saved again?
     if not _ARABIC.search(text[:20000]):
         b = _cp1252_bytes(text)
