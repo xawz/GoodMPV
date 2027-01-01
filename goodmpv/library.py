@@ -1952,6 +1952,16 @@ class Library(QObject):
             sid = self._providerIdFromIds(r.get("ids"))
             if sid:
                 by_id[sid] = r
+        # Rows selected by exact ID and by title can differ, even if their IDs
+        # match. Reuse membership only for the same row in this refresh.
+        watched_by_row = {}
+
+        def watched_episodes(row):
+            identity = id(row)
+            if identity not in watched_by_row:
+                watched_by_row[identity] = {tuple(episode) for episode in row.get("watched") or []}
+            return watched_by_row[identity]
+
         changed = False
         sure = self._sure            # file -> what Simkl says about exactly this one
         for pth, m in (matches or {}).items():
@@ -1978,7 +1988,7 @@ class Library(QObject):
                         continue
                 else:
                     key = (int(ep.get("season") or 1), int(ep["episode"]))
-                sure[os.path.normcase(pth)] = r["status"] == "completed" or key in {tuple(w) for w in r.get("watched") or []}
+                sure[os.path.normcase(pth)] = r["status"] == "completed" or key in watched_episodes(r)
                 if sure[os.path.normcase(pth)]:
                     h = self._hist.setdefault(os.path.normcase(pth), {})
                     if not h.get("watched"):
@@ -2022,7 +2032,7 @@ class Library(QObject):
                     if r["status"] == "completed":
                         targets = [e["path"] for e in x["eps"]]
                     else:
-                        seen = {tuple(w) for w in r.get("watched") or []}
+                        seen = watched_episodes(r)
                         eps = [e for e in x["eps"] if e["kind"] == "episode"]
                         targets = [e["path"] for e in eps if (e["season"], e["episode"]) in seen
                                    and sure.get(os.path.normcase(e["path"])) is not False]
