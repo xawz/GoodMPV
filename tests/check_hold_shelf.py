@@ -103,6 +103,40 @@ class HoldShelfTests(unittest.TestCase):
         self.assertEqual(held[-30]["localId"],"")
         self.assertEqual(held[-32]["localId"],"")
 
+    def test_extra_shelves_resolve_local_groups_without_per_card_lookup(self):
+        show = Fixture()
+        exact_group = show._lib._items["tv"][0]
+        group_id = exact_group["id"]
+        first_group = {"id": group_id, "title": "First group"}
+        show._lib._items["movies"].append(first_group)
+        show._lib._art = lambda group: group["title"]
+        original_find = show._lib._find
+
+        def reject_scan(group_id):
+            self.fail(f"Extra shelf performed a per-card lookup for {group_id}")
+
+        show._lib._find = reject_scan
+        # Keep the existing category traversal order for duplicate IDs.
+        self.assertIs(original_find(group_id), exact_group)
+        show._remote[10].update(status="completed", added="2026-01-02T12:00:00Z")
+        rows = show._extraListRows()
+        for shelf in ("completed", "added"):
+            card, = rows[shelf]
+            self.assertEqual(card["localId"], group_id)
+            self.assertEqual(card["poster"], exact_group["title"])
+
+        # A library rebuild after a failed refresh can retain the account
+        # snapshot while replacing or removing the current local groups.
+        show._lib._items = {
+            "movies": [first_group],
+            "tv": [dict(exact_group, title="Updated group")],
+        }
+        self.assertEqual(show._extraListRows()["added"][0]["poster"], "First group")
+        show._lib._items = {"movies": [], "tv": []}
+        card, = show._extraListRows()["added"]
+        self.assertEqual(card["localId"], "")
+        self.assertEqual(card["poster"], "")
+
     def test_offline_local_and_unlisted_catalogue_shelf_without_sign_in(self):
         s=Fixture()
         s.online=False

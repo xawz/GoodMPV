@@ -2310,9 +2310,19 @@ class ShowInfo(QObject):
         completed = [(sid, it, kind) for sid, it, kind in everyone if it.get("status") == "completed"]
         added = [(sid, it, kind) for sid, it, kind in everyone if _ts(it.get("added")) > 0]
         exact = self._holdLocalIndex({(sid, kind) for sid, it, kind in dropped + completed + added})
+        groups_by_id = dict.fromkeys(exact.values())
+        if groups_by_id:
+            # Match Library._find's first result and read the current groups
+            # once for all three shelves.
+            for groups in getattr(self._lib, "_items", {}).values():
+                for group in groups:
+                    gid = group.get("id")
+                    if gid in groups_by_id and groups_by_id[gid] is None:
+                        groups_by_id[gid] = group
+
         def card(sid, it, kind, mode):
             gid = exact.get((sid, kind), "")
-            group = self._lib._find(gid) if gid else None
+            group = groups_by_id.get(gid)
             if not group:
                 gid = ""
             cap = it.get("title", "") if mode == "dropped" else (
